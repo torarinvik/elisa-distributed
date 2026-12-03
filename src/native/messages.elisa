@@ -1,0 +1,101 @@
+"""
+The text a caller reads when a call fails. Every entry point takes a view
+of bytes to write it into, and writes as much as fits followed by a zero
+byte, so C and Python can read it as a string.
+"""
+
+module Messages:
+    public:
+        # One where `fault` is none, an entry point's success; else `failure`.
+        def reported(message: mutable view[u8], fault: Faults::Fault) -> i32 can[Unsafe.PointerCast]:
+            1 if Faults::succeeded(fault) else failure(message, fault)
+
+        # Writes what `fault` says into `message` and returns zero, an entry point's failure.
+        def failure(message: mutable view[u8], fault: Faults::Fault) -> i32 can[Unsafe.PointerCast]:
+            finish(message, described(message, fault))
+            0
+
+        # Writes `text` into `message` and returns zero, an entry point's failure.
+        def refusal(message: mutable view[u8], text: sview) -> i32:
+            finish(message, append(message, 0, text))
+            0
+
+    private:
+        extern strerror(number: i32) -> u8&
+
+        # Writes the sentence `fault` says from the start of `message`, and returns where it ends.
+        def described(message: mutable view[u8], fault: Faults::Fault) -> usize can[Unsafe.PointerCast]:
+            match fault.kind:
+                Faults::Kind.Nothing: append(message, 0, "nothing failed")
+                Faults::Kind.SocketRefused: with_system(message, append(message, 0, "the system would not set up a socket"), fault)
+                Faults::Kind.ListenRefused: with_system(message, append(message, 0, "rank 0 could not listen on the group's port, which another process may hold"), fault)
+                Faults::Kind.AcceptFailed: with_system(message, append(message, 0, "rank 0 could not take a connection"), fault)
+                Faults::Kind.AcceptTimedOut: arrivals(message, fault)
+                Faults::Kind.ConnectTimedOut: with_system(message, append(message, 0, "could not reach rank 0 before the timeout"), fault)
+                Faults::Kind.SendFailed: with_system(message, append(message, with_peer(message, append(message, 0, "sending to "), fault.peer), " failed"), fault)
+                Faults::Kind.ReceiveFailed: with_system(message, append(message, with_peer(message, append(message, 0, "receiving from "), fault.peer), " failed"), fault)
+                Faults::Kind.TimedOut: append(message, with_peer(message, 0, fault.peer), " did not answer before the timeout")
+                Faults::Kind.PeerClosed: append(message, with_peer(message, 0, fault.peer), " closed its connection, so it has probably stopped")
+                Faults::Kind.ForeignMessage: append(message, with_peer(message, 0, fault.peer), " sent bytes that are not a message of this transport")
+                Faults::Kind.WrongOperation: wrong_operation(message, fault)
+                Faults::Kind.WrongLength: wrong_length(message, fault)
+                Faults::Kind.WrongGroupSize: with_number(message, append(message, with_number(message, append(message, 0, "a process joined as one of "), fault.found), " processes, but this group has "), fault.expected)
+                Faults::Kind.RankOutOfRange: with_number(message, append(message, with_number(message, append(message, 0, "a process claimed rank "), fault.found), ", which a group of its size does not have: "), fault.expected)
+                Faults::Kind.RankTakenTwice: with_number(message, append(message, 0, "two processes claimed rank "), fault.found)
+
+        # "only F of the E other processes connected ...".
+        def arrivals(message: mutable view[u8], fault: Faults::Fault) -> usize:
+            counted: usize = with_number(message, append(message, with_number(message, append(message, 0, "only "), fault.found), " of the "), fault.expected)
+            append(message, counted, " other processes connected to rank 0 before the timeout")
+
+        def wrong_operation(message: mutable view[u8], fault: Faults::Fault) -> usize:
+            named: usize = append(message, append(message, append(message, with_peer(message, 0, fault.peer), " is in "), Wire::name_of(fault.found)), " while this process is in ")
+            append(message, append(message, named, Wire::name_of(fault.expected)), "; every process must call the same collectives in the same order")
+
+        def wrong_length(message: mutable view[u8], fault: Faults::Fault) -> usize:
+            counted: usize = with_number(message, append(message, with_number(message, append(message, with_peer(message, 0, fault.peer), " sent "), fault.found), " bytes where this process expected "), fault.expected)
+            append(message, counted, "; every process must pass the same sizes")
+
+        # Appends "rank N", or "a process that connected" where the rank is not known yet.
+        def with_peer(message: mutable view[u8], offset: usize, peer: u32) -> usize:
+            return append(message, offset, "a process that connected") if peer == Faults::UNKNOWN_PEER
+            with_number(message, append(message, offset, "rank "), peer.u64())
+
+        # Appends ": <the system's description> (error N)" where the fault carries the system's number for a failure.
+        def with_system(message: mutable view[u8], offset: usize, fault: Faults::Fault) -> usize can[Unsafe.PointerCast]:
+            return offset if fault.error_number == 0
+            described: usize = append_c_text(message, append(message, offset, ": "), strerror(fault.error_number))
+            append(message, with_number(message, append(message, described, " (error "), fault.error_number.u64()), ")")
+
+        # Appends `value` in decimal.
+        def with_number(message: mutable view[u8], offset: usize, value: u64) -> usize:
+            digits: u8[20] =
+                for position in 0..<20 |written: u8[20] = zeroed, rest: u64 = value| -> written:
+                    written[19 - position] <- (rest % 10).u8() + 48
+                    rest <- rest / 10
+            first: usize =
+                for position in 0..<19 |first: usize = 19| -> first:
+                    break position if digits[position] != 48
+            for position in first..<20 |offset: usize = offset| -> offset:
+                offset <- append_byte(message, offset, digits[position])
+
+        # Copies as much of `text` to `message` at `offset` as leaves room for the closing zero, and returns the offset after it.
+        def append(message: mutable view[u8], offset: usize, text: sview) -> usize:
+            for index in 0..<text.len |position: usize = offset| -> position:
+                position <- append_byte(message, position, text[index])
+
+        # As `append`, for the zero-terminated C text at `text`.
+        def append_c_text(message: mutable view[u8], offset: usize, text: u8&) -> usize:
+            while text[position - offset] != 0 and position + 1 < message.len |position: usize = offset| -> position:
+                position <- append_byte(message, position, text[position - offset])
+
+        # Writes `byte` at `offset` where it leaves room for the closing zero, and returns the next offset.
+        def append_byte(message: mutable view[u8], offset: usize, byte: u8) -> usize:
+            return offset if offset + 1 >= message.len
+            message[offset] <- byte
+            offset + 1
+
+        # Ends the text at `offset` with a zero byte.
+        def finish(message: mutable view[u8], offset: usize) -> void:
+            if message.len != 0:
+                message[offset if offset < message.len else message.len - 1] <- 0

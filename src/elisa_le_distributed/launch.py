@@ -1,0 +1,129 @@
+"""Start several processes of one training script on this machine, as one group.
+
+    python -m elisa_le_distributed.launch --processes 4 train.py --epochs 10
+    python -m elisa_le_distributed.launch --processes 4 -m examples.distributed_ensemble
+
+Each process runs the script with RANK, WORLD_SIZE, LOCAL_RANK,
+LOCAL_WORLD_SIZE, MASTER_ADDR and MASTER_PORT set, which
+`ProcessGroup.from_environment()` reads. Once a process fails, the others
+are stopped and the launcher exits with the failed process's status. On a
+cluster, Slurm or Kubernetes starts the processes instead; the README says
+how.
+"""
+import argparse
+import os
+import socket
+import subprocess
+import sys
+import time
+
+# How long the processes that are still running get to stop once another has failed.
+_STOP_SECONDS = 5.0
+_POLL_SECONDS = 0.05
+
+
+def main(arguments=None):
+    """Run the launcher with `arguments`, those of the command line by default, and return its exit status."""
+    own, target = _split(sys.argv[1:] if arguments is None else list(arguments))
+    options = _parser().parse_args(own)
+    if not target:
+        _parser().error("name a script, or -m and a module, to run")
+    command = [sys.executable, *target]
+    port = options.port or _free_port()
+    processes = [subprocess.Popen(command, env=_environment(rank, options.processes, port, options.gpu_per_process))
+                 for rank in range(options.processes)]
+    try:
+        return _waited(processes)
+    except KeyboardInterrupt:
+        _stopped(processes)
+        return 130
+
+
+def _parser():
+    parser = argparse.ArgumentParser(prog="python -m elisa_le_distributed.launch",
+                                     description="Run a training script as a group of processes on this machine.")
+    parser.add_argument("--processes", type=_positive, required=True, help="how many processes to start")
+    parser.add_argument("--port", type=int, default=None,
+                        help="the port rank 0 listens on; a free one by default")
+    parser.add_argument("--gpu-per-process", action="store_true",
+                        help="show each process only the GPU numbered by its rank, through CUDA_VISIBLE_DEVICES "
+                             "and HIP_VISIBLE_DEVICES")
+    parser.epilog = "Everything after these options is the command each process runs with Python: a script and its " \
+                    "arguments, or -m, a module and its arguments."
+    return parser
+
+
+# The launcher's options that take a value, and those that take none.
+_VALUED = ("--processes", "--port")
+_FLAGS = ("--gpu-per-process", "-h", "--help")
+
+
+def _split(arguments):
+    """The launcher's own options, and the command that follows them: everything from the first argument that is
+    not one of the launcher's."""
+    position = 0
+    while position < len(arguments):
+        token = arguments[position]
+        if token in _VALUED:
+            position += 2
+        elif token in _FLAGS or token.startswith(tuple(option + "=" for option in _VALUED)):
+            position += 1
+        else:
+            break
+    return arguments[:position], arguments[position:]
+
+
+def _positive(text):
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return value
+
+
+def _free_port():
+    """A port no process on this machine listens on now."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def _environment(rank, size, port, gpu_per_process):
+    """The environment of the process of rank `rank`: this one's, with its place in the group added."""
+    placed = dict(os.environ, RANK=str(rank), WORLD_SIZE=str(size), LOCAL_RANK=str(rank), LOCAL_WORLD_SIZE=str(size),
+                  MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
+    if gpu_per_process:
+        placed.update(CUDA_VISIBLE_DEVICES=str(rank), HIP_VISIBLE_DEVICES=str(rank))
+    return placed
+
+
+def _waited(processes):
+    """Wait for every process; once one fails, stop the rest and return its status."""
+    while True:
+        statuses = [process.poll() for process in processes]
+        failed = next((rank for rank, status in enumerate(statuses) if status not in (None, 0)), None)
+        if failed is not None:
+            print(f"launch: rank {failed} exited with status {statuses[failed]}; stopping the other processes",
+                  file=sys.stderr)
+            _stopped(processes)
+            return statuses[failed]
+        if all(status == 0 for status in statuses):
+            return 0
+        time.sleep(_POLL_SECONDS)
+
+
+def _stopped(processes):
+    """Ask every running process to stop, and end those that have not after a few seconds."""
+    for process in processes:
+        if process.poll() is None:
+            process.terminate()
+    deadline = time.monotonic() + _STOP_SECONDS
+    for process in processes:
+        try:
+            process.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

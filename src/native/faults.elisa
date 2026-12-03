@@ -1,0 +1,77 @@
+"""
+What went wrong in a call of the transport, kept as a value that each step
+hands to the next. A fault names its kind; the rank of the process on the
+other end, where there is one; the operating system's number for the
+failure, where it gave one; and, for something that did not match, what
+was expected and what was found. `Messages` turns a fault into the text a
+caller reads.
+"""
+
+module Faults:
+    public:
+        enum Kind:
+            # Nothing went wrong.
+            Nothing
+            # The system would not give the transport a socket, or would not set one up.
+            SocketRefused
+            # The first process could not listen on the group's port.
+            ListenRefused
+            # The first process could not take a connection that arrived.
+            AcceptFailed
+            # Fewer processes connected to the first one than the group has, before the timeout.
+            AcceptTimedOut
+            # The first process could not be reached before the timeout.
+            ConnectTimedOut
+            # Bytes could not be sent to a process, or received from it.
+            SendFailed
+            ReceiveFailed
+            # A process sent nothing, or took nothing, before the timeout.
+            TimedOut
+            # A process closed its connection, usually because it stopped.
+            PeerClosed
+            # What arrived is not a message of this transport.
+            ForeignMessage
+            # A process called another collective than this one, or sent another number of bytes.
+            WrongOperation
+            WrongLength
+            # A process that connected belongs to a group of another size, claims a rank the group
+            # does not have, or claims a rank another process already holds.
+            WrongGroupSize
+            RankOutOfRange
+            RankTakenTwice
+
+        # The rank a fault names when the process on the other end has not said which it is.
+        const UNKNOWN_PEER: u32 = 4294967295
+
+        struct Fault:
+            kind: Kind
+            peer: u32
+            error_number: i32
+            expected: u64
+            found: u64
+
+        # No fault: what a step that went well hands on.
+        def none() -> Fault:
+            Fault{kind: Kind.Nothing, peer: UNKNOWN_PEER, error_number: 0, expected: 0, found: 0}
+
+        def failed(fault: Fault) -> bool:
+            fault.kind is not Kind.Nothing
+
+        def succeeded(fault: Fault) -> bool:
+            not failed(fault)
+
+        # A fault of `kind` with the process of rank `peer`.
+        def of(kind: Kind, peer: u32) -> Fault:
+            Fault{kind: kind, peer: peer, error_number: 0, expected: 0, found: 0}
+
+        # A fault of `kind` with the process of rank `peer`, carrying the system's number for the last failure.
+        def from_system(kind: Kind, peer: u32) -> Fault:
+            with_number(kind, peer, Platform::last_error())
+
+        # A fault of `kind` with the process of rank `peer`, carrying the system's number `number` for the failure.
+        def with_number(kind: Kind, peer: u32, number: i32) -> Fault:
+            Fault{kind: kind, peer: peer, error_number: number, expected: 0, found: 0}
+
+        # A fault of `kind` where `found` arrived from the process of rank `peer` and `expected` was wanted.
+        def mismatch(kind: Kind, peer: u32, expected: u64, found: u64) -> Fault:
+            Fault{kind: kind, peer: peer, error_number: 0, expected: expected, found: found}

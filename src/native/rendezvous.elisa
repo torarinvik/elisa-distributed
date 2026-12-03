@@ -1,0 +1,98 @@
+"""
+How a group's processes connect. Every process knows its rank, the size of
+the group, and the address and port where the process of rank 0 listens.
+Each other process connects there and says hello with its rank and the
+group's size; rank 0 checks both and welcomes it. The group then forms a
+star: rank 0 holds a connection to every other process, and every other
+process holds one to rank 0.
+"""
+
+module Rendezvous:
+    public:
+        """
+        Connects this process, of rank `rank`, to its group, whose size is the
+        length of `sockets`, where rank 0 listens on `port` of `host`. Leaves in
+        `sockets` each connection under the rank of the process at its other
+        end, every other rank's for rank 0 and rank 0's for the others, and -1
+        everywhere else. On a fault the connections made so far stay in
+        `sockets` for the caller to close.
+        """
+        def joined(rank: u32, host: u32, port: u16, timeout: Sockets::Seconds, sockets: mutable view[i32]) -> Faults::Fault can[Unsafe.PointerCast, Thread.Sleep]:
+            requires rank.usize() < sockets.len
+            for position in 0..<sockets.len:
+                sockets[position] <- -1
+            hosted(port, timeout, sockets) if rank == 0 else reached(rank, host, port, timeout, sockets)
+
+    private:
+        # What a connecting process says first: its rank and the size of its group.
+        struct Hello layout(c):
+            rank: u32
+            size: u32
+
+        # What rank 0 heard from a process that connected: the rank it claims, or why it was turned away.
+        struct Heard:
+            rank: u32
+            fault: Faults::Fault
+
+        # Rank 0's part: listen, then accept and welcome every other process.
+        def hosted(port: u16, timeout: Sockets::Seconds, sockets: mutable view[i32]) -> Faults::Fault can[Unsafe.PointerCast]:
+            return Faults::none() if sockets.len == 1
+            listened(Sockets::listening(port), timeout, sockets)
+
+        # Accepts and welcomes every other process on `listener`, then closes it.
+        def listened(listener: Sockets::Opened, timeout: Sockets::Seconds, sockets: mutable view[i32]) -> Faults::Fault can[Unsafe.PointerCast]:
+            return listener.fault if Faults::failed(listener.fault)
+            closed_after(listener.socket, welcomed_all(listener.socket, timeout, sockets))
+
+        # Closes `socket` and hands on `fault`.
+        def closed_after(socket: i32, fault: Faults::Fault) -> Faults::Fault:
+            Sockets::release(socket)
+            fault
+
+        def welcomed_all(listener: i32, timeout: Sockets::Seconds, sockets: mutable view[i32]) -> Faults::Fault can[Unsafe.PointerCast]:
+            for arrival in 1..<sockets.len |fault: Faults::Fault = Faults::none()| -> fault:
+                fault <- welcomed(listener, timeout, sockets, arrival)
+                break fault if Faults::failed(fault)
+
+        """
+        Accepts the `arrival`-th process to connect, checks its hello, keeps
+        its connection under the rank it claims, and welcomes it.
+        """
+        def welcomed(listener: i32, timeout: Sockets::Seconds, sockets: mutable view[i32], arrival: usize) -> Faults::Fault can[Unsafe.PointerCast]:
+            accepted: Sockets::Opened = Sockets::accepted(listener, timeout)
+            return arrivals_short(accepted.fault, sockets.len, arrival) if Faults::failed(accepted.fault)
+            heard: Heard = hello_from(accepted.socket, sockets)
+            if Faults::failed(heard.fault):
+                Sockets::release(accepted.socket)
+                return heard.fault
+            sockets[heard.rank.usize()] <- accepted.socket
+            Wire::sent(accepted.socket, heard.rank, Wire::Operation.Welcome, 0, 0)
+
+        # The hello of the process that connected on `socket`, checked against the group whose connections `sockets` holds.
+        def hello_from(socket: i32, sockets: view[i32]) -> Heard can[Unsafe.PointerCast]:
+            hello: mutable Hello = Hello{rank: 0, size: 0}
+            said: Faults::Fault = Wire::received(socket, Faults::UNKNOWN_PEER, Wire::Operation.Hello, Memory::address_of[Hello](&hello), size_of(Hello))
+            Heard{rank: hello.rank, fault: said if Faults::failed(said) else admitted(hello, sockets)}
+
+        # No fault where `hello` comes from a process of this group whose rank no other process holds.
+        def admitted(hello: Hello, sockets: view[i32]) -> Faults::Fault:
+            return Faults::mismatch(Faults::Kind.WrongGroupSize, Faults::UNKNOWN_PEER, sockets.len.u64(), hello.size.u64()) if hello.size.usize() != sockets.len
+            return Faults::mismatch(Faults::Kind.RankOutOfRange, Faults::UNKNOWN_PEER, sockets.len.u64(), hello.rank.u64()) if hello.rank == 0 or hello.rank.usize() >= sockets.len
+            return Faults::mismatch(Faults::Kind.RankTakenTwice, Faults::UNKNOWN_PEER, sockets.len.u64(), hello.rank.u64()) if sockets[hello.rank.usize()] >= 0
+            Faults::none()
+
+        # A timed-out accept counts how many of the other processes connected; any other fault stays as it is.
+        def arrivals_short(fault: Faults::Fault, size: usize, arrival: usize) -> Faults::Fault:
+            match fault.kind:
+                Faults::Kind.AcceptTimedOut: Faults::mismatch(Faults::Kind.AcceptTimedOut, Faults::UNKNOWN_PEER, (size - 1).u64(), (arrival - 1).u64())
+                _: fault
+
+        # The part of every rank but 0: connect to rank 0, say hello and wait to be welcomed.
+        def reached(rank: u32, host: u32, port: u16, timeout: Sockets::Seconds, sockets: mutable view[i32]) -> Faults::Fault can[Unsafe.PointerCast, Thread.Sleep]:
+            connected: Sockets::Opened = Sockets::connected(host, port, 0, timeout)
+            return connected.fault if Faults::failed(connected.fault)
+            sockets[0] <- connected.socket
+            said: Faults::Fault =
+                hello: Hello = Hello{rank: rank, size: sockets.len.u32()}
+                Wire::sent(connected.socket, 0, Wire::Operation.Hello, Memory::address_of[Hello](&hello), size_of(Hello))
+            said if Faults::failed(said) else Wire::received(connected.socket, 0, Wire::Operation.Welcome, 0, 0)

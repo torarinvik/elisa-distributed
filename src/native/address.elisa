@@ -1,0 +1,57 @@
+"""
+IPv4 addresses written as four numbers from 0 to 255 joined by dots, such
+as 10.0.0.1. Python resolves host names to this form before it connects,
+so the transport needs no name lookup of its own.
+"""
+
+module Address:
+    public:
+        # Whether some text is an IPv4 address, and if so the address, first number in the lowest byte: network order on the supported little-endian systems.
+        struct Parsed:
+            valid: bool
+            host: u32
+
+        # The address `text` writes, or an invalid one.
+        def parsed(text: view[u8]) -> Parsed:
+            read: Reading =
+                for position in 0..<text.len |reading: Reading = Reading{host: 0, number: 0, digits: 0, dots: 0, valid: text.len != 0}| -> reading:
+                    reading <- with_character(reading, text[position])
+                    break reading if not reading.valid
+            finished(read)
+
+    private:
+        const DOT: u8 = 46
+        const ZERO: u8 = 48
+        const NINE: u8 = 57
+        const LARGEST_NUMBER: u32 = 255
+        const MOST_DIGITS: u32 = 3
+        const MOST_DOTS: u32 = 3
+
+        """
+        How far reading an address has come: the numbers finished so far, put in
+        place in `host`; the number being read and how many digits it has; how
+        many dots have passed; and whether the text is still an address.
+        """
+        struct Reading:
+            host: u32
+            number: u32
+            digits: u32
+            dots: u32
+            valid: bool
+
+        # `reading` after one more character.
+        def with_character(reading: Reading, character: u8) -> Reading:
+            return with_dot(reading) if character == DOT
+            return Reading{..reading, valid: false} if character < ZERO or character > NINE
+            number: u32 = reading.number * 10 + (character - ZERO).u32()
+            Reading{..reading, number: number, digits: reading.digits + 1, valid: number <= LARGEST_NUMBER and reading.digits < MOST_DIGITS}
+
+        # `reading` after a dot, which ends a number that has at least one digit.
+        def with_dot(reading: Reading) -> Reading:
+            return Reading{..reading, valid: false} if reading.digits == 0 or reading.dots == MOST_DOTS
+            Reading{host: reading.host | (reading.number << (8 * reading.dots)), number: 0, digits: 0, dots: reading.dots + 1, valid: true}
+
+        # The address a complete reading found: four numbers, the last with at least one digit.
+        def finished(reading: Reading) -> Parsed:
+            valid: bool = reading.valid and reading.dots == MOST_DOTS and reading.digits != 0
+            Parsed{valid: valid, host: (reading.host | (reading.number << 24)) if valid else 0}

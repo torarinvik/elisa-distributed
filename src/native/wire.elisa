@@ -1,0 +1,67 @@
+"""
+The messages a group's processes exchange. Every message is a header and
+then its bytes. The header says that the message belongs to this
+transport, which collective sent it and how many bytes follow, so a
+process that expects another message stops with a fault that says what
+arrived instead of reading the wrong bytes.
+"""
+
+module Wire:
+    public:
+        # What sent a message: joining a group, or one of the collectives.
+        const enum Operation of u32:
+            Hello = 1
+            Welcome = 2
+            Barrier = 3
+            Broadcast = 4
+            Gather = 5
+            AllGather = 6
+            AllReduce = 7
+
+        # Sends the `count` bytes at `data` to the process of rank `peer` on `socket`, as a message of `operation`.
+        def sent(socket: i32, peer: u32, operation: Operation, data: uintptr, count: usize) -> Faults::Fault can[Unsafe.PointerCast]:
+            fault: Faults::Fault =
+                header: Header = Header{magic: MAGIC, operation: operation.u32(), length: count.u64()}
+                Sockets::sent(socket, peer, Memory::address_of[Header](&header), size_of(Header))
+            fault if Faults::failed(fault) else Sockets::sent(socket, peer, data, count)
+
+        """
+        Receives a message of `operation` from the process of rank `peer` on
+        `socket` into the `count` bytes at `data`. A message of another
+        operation, or with another number of bytes, is a fault.
+        """
+        def received(socket: i32, peer: u32, operation: Operation, data: uintptr, count: usize) -> Faults::Fault can[Unsafe.PointerCast]:
+            fault: Faults::Fault =
+                header: mutable Header = Header{magic: 0, operation: 0, length: 0}
+                arrived: Faults::Fault = Sockets::received(socket, peer, Memory::address_of[Header](&header), size_of(Header))
+                arrived if Faults::failed(arrived) else checked(header, peer, operation, count)
+            fault if Faults::failed(fault) else Sockets::received(socket, peer, data, count)
+
+        # The operation numbered `number`, as a sentence names it: "rank 1 is in <name>".
+        def name_of(number: u64) -> sview:
+            match number:
+                1: "the step that joins the group"
+                2: "the step that joins the group"
+                3: "a barrier"
+                4: "a broadcast"
+                5: "a gather"
+                6: "an all-gather"
+                7: "an all-reduce"
+                _: "a message of no known collective"
+
+    private:
+        # "ELDT" read as a little-endian number: the first four bytes of every message.
+        const MAGIC: u32 = 0x54444C45
+
+        # What comes before a message's bytes, the same on every supported system.
+        struct Header layout(c):
+            magic: u32
+            operation: u32
+            length: u64
+
+        # No fault where `header` starts a message of `operation` with `count` bytes from the process of rank `peer`.
+        def checked(header: Header, peer: u32, operation: Operation, count: usize) -> Faults::Fault:
+            return Faults::mismatch(Faults::Kind.ForeignMessage, peer, MAGIC.u64(), header.magic.u64()) if header.magic != MAGIC
+            return Faults::mismatch(Faults::Kind.WrongOperation, peer, operation.u32().u64(), header.operation.u64()) if header.operation != operation.u32()
+            return Faults::mismatch(Faults::Kind.WrongLength, peer, count.u64(), header.length) if header.length != count.u64()
+            Faults::none()

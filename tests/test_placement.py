@@ -1,0 +1,44 @@
+"""Where a process stands in its group, from its environment, and which networks it trains."""
+import unittest
+
+from elisa_le_distributed import DEFAULT_PORT, Placement, placement_from_environment, shard_bounds
+
+
+class PlacementTest(unittest.TestCase):
+    def test_no_variables_make_a_group_of_one(self):
+        self.assertEqual(placement_from_environment({}), Placement(0, 1, 0, "127.0.0.1", DEFAULT_PORT))
+
+    def test_a_launchers_variables_are_read(self):
+        environment = {"RANK": "3", "WORLD_SIZE": "8", "LOCAL_RANK": "1", "MASTER_ADDR": "node-1", "MASTER_PORT": "4000"}
+        self.assertEqual(placement_from_environment(environment), Placement(3, 8, 1, "node-1", 4000))
+
+    def test_misfits_are_explained(self):
+        for environment, pattern in (({"RANK": "0"}, "WORLD_SIZE is missing"),
+                                     ({"RANK": "2", "WORLD_SIZE": "2", "MASTER_ADDR": "a"}, "RANK must lie"),
+                                     ({"RANK": "1", "WORLD_SIZE": "2"}, "MASTER_ADDR is missing"),
+                                     ({"RANK": "one", "WORLD_SIZE": "2"}, "RANK must be a whole number")):
+            with self.subTest(environment=environment), self.assertRaisesRegex(ValueError, pattern):
+                placement_from_environment(environment)
+
+
+class ShardTest(unittest.TestCase):
+    def test_shards_cover_the_population_in_rank_order_and_differ_by_at_most_one(self):
+        for count in range(1, 12):
+            for size in range(1, count + 1):
+                shards = [shard_bounds(count, size, rank) for rank in range(size)]
+                with self.subTest(count=count, size=size):
+                    self.assertEqual([network for shard in shards for network in shard], list(range(count)))
+                    self.assertLessEqual(max(map(len, shards)) - min(map(len, shards)), 1)
+                    self.assertGreaterEqual(len(shards[0]), len(shards[-1]))
+
+    def test_every_process_needs_a_network(self):
+        with self.assertRaisesRegex(ValueError, "cannot be shared by 3 processes"):
+            shard_bounds(2, 3, 0)
+
+    def test_the_rank_must_belong_to_the_group(self):
+        with self.assertRaisesRegex(ValueError, "rank must lie"):
+            shard_bounds(4, 2, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

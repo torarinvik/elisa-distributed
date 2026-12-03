@@ -1,0 +1,106 @@
+"""
+The C interface of the transport, which the Python process group calls
+through ctypes. A group is this process's rank and one socket per process
+of the group. The caller keeps the sockets in memory of its own between
+calls and lends them to each call as a view; the transport holds no state
+of its own. Every entry point that can fail returns one on success, and on
+failure zero, with `message` describing what went wrong.
+"""
+include "std:elisacore_runtime_prelude.elisa"
+include "std:elisacore_runtime_concurrency.elisa"
+include "./platform.elisa"
+include "./faults.elisa"
+include "./memory.elisa"
+include "./sockets.elisa"
+include "./address.elisa"
+include "./wire.elisa"
+include "./messages.elisa"
+include "./rendezvous.elisa"
+include "./collectives.elisa"
+
+module Group:
+    public:
+        """
+        Connects this process, of rank `rank`, to a group whose size is the
+        length of `sockets`, where rank 0 listens on `port` at `address`, an
+        IPv4 address such as 10.0.0.1. Every wait ends within `timeout`
+        seconds: for the other processes to connect, and later for each
+        message. On failure the caller closes whatever `sockets` holds.
+        """
+        def connect(rank: u32, address: view[u8], port: u16, timeout: u32, sockets: mutable view[i32], message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Thread.Sleep]:
+            return Messages::refusal(message, "a group has at least one process, and this process's rank must be below its size") if sockets.len == 0 or rank.usize() >= sockets.len
+            return Messages::refusal(message, "the port of rank 0 must not be zero") if port == 0
+            return Messages::refusal(message, "the timeout must be at least one second") if timeout == 0
+            parsed: Address::Parsed = Address::parsed(address)
+            return Messages::refusal(message, "the address of rank 0 must be an IPv4 address such as 10.0.0.1") if not parsed.valid
+            Messages::reported(message, Rendezvous::joined(rank, parsed.host, port, timeout, sockets))
+
+        # Closes every socket of the group and marks it closed.
+        def close(sockets: mutable view[i32]) -> void:
+            for position in 0..<sockets.len:
+                Sockets::release(sockets[position])
+                sockets[position] <- -1
+
+        def barrier(rank: u32, sockets: view[i32], message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
+            return Messages::refusal(message, NOT_CONNECTED) if not connected(rank, sockets)
+            Messages::reported(message, Collectives::barrier(Collectives::Group{rank: rank, sockets: sockets}))
+
+        # Gives every process the bytes `values` holds on rank `root`.
+        def broadcast(rank: u32, sockets: view[i32], root: u32, values: mutable view[u8], message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
+            return Messages::refusal(message, NOT_CONNECTED) if not connected(rank, sockets)
+            return Messages::refusal(message, "the root of a broadcast must be a rank of the group") if root.usize() >= sockets.len
+            Messages::reported(message, Collectives::broadcast(Collectives::Group{rank: rank, sockets: sockets}, root, values))
+
+        """
+        Gathers every process's `local` bytes into rank 0's `gathered`, rank
+        after rank; `lengths` holds how many bytes each rank sends, and only
+        rank 0's `gathered` needs room for them all.
+        """
+        def gather(rank: u32, sockets: view[i32], local: view[u8], gathered: mutable view[u8], lengths: view[u64], message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
+            return Messages::refusal(message, NOT_CONNECTED) if not connected(rank, sockets)
+            return Messages::refusal(message, LENGTHS_MISFIT) if not lengths_fit(rank, sockets, local, gathered.len if rank == 0 else total_of(lengths), lengths)
+            Messages::reported(message, Collectives::gather(Collectives::Group{rank: rank, sockets: sockets}, local, gathered, lengths))
+
+        # As `gather`, and then every process's `gathered`, which has room for every rank's bytes, holds them all.
+        def all_gather(rank: u32, sockets: view[i32], local: view[u8], gathered: mutable view[u8], lengths: view[u64], message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
+            return Messages::refusal(message, NOT_CONNECTED) if not connected(rank, sockets)
+            return Messages::refusal(message, LENGTHS_MISFIT) if not lengths_fit(rank, sockets, local, gathered.len, lengths)
+            Messages::reported(message, Collectives::all_gather(Collectives::Group{rank: rank, sockets: sockets}, local, gathered, lengths))
+
+        """
+        Replaces each of `values` by its sum over every process, the same bits
+        on every process. Rank 0 receives the other processes' values into
+        `arrivals`, which has room for as many; the transport allocates
+        nothing, so the caller lends it.
+        """
+        def all_reduce_sum(rank: u32, sockets: view[i32], values: mutable view[f64], arrivals: mutable view[f64], message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
+            return Messages::refusal(message, NOT_CONNECTED) if not connected(rank, sockets)
+            return Messages::refusal(message, "the arrivals of a sum must have room for as many values as it adds") if rank == 0 and arrivals.len != values.len
+            Messages::reported(message, Collectives::all_reduce_sum(Collectives::Group{rank: rank, sockets: sockets}, values, arrivals))
+
+    private:
+        const NOT_CONNECTED: sview = "the group is not connected, or has been closed"
+        const LENGTHS_MISFIT: sview = "lengths must hold one length per process, this process's own the length of its bytes, and the gathered bytes must have room for all of them"
+
+        # Whether `rank` belongs to the group and holds open every connection it uses: all of them for rank 0, and rank 0's for the others.
+        def connected(rank: u32, sockets: view[i32]) -> bool:
+            return false if rank.usize() >= sockets.len
+            return sockets[0] >= 0 if rank != 0
+            for peer in 1..<sockets.len |open: bool = true| -> open:
+                open <- open and sockets[peer] >= 0
+
+        # Whether `lengths` names one length per process, this process's that of `local`, and `room` bytes hold them all.
+        def lengths_fit(rank: u32, sockets: view[i32], local: view[u8], room: usize, lengths: view[u64]) -> bool:
+            lengths.len == sockets.len and lengths[rank.usize()] == local.len.u64() and room.u64() == total_of(lengths)
+
+        def total_of(lengths: view[u64]) -> u64:
+            for position in 0..<lengths.len |total: u64 = 0| -> total:
+                total <- total + lengths[position]
+
+export fn elisa_group_connect(rank: u32, address: view[u8], port: u16, timeout: u32, sockets: mutable view[i32], message: mutable view[u8]) -> i32 = Group::connect
+export fn elisa_group_close(sockets: mutable view[i32]) -> void = Group::close
+export fn elisa_group_barrier(rank: u32, sockets: view[i32], message: mutable view[u8]) -> i32 = Group::barrier
+export fn elisa_group_broadcast(rank: u32, sockets: view[i32], root: u32, values: mutable view[u8], message: mutable view[u8]) -> i32 = Group::broadcast
+export fn elisa_group_gather(rank: u32, sockets: view[i32], local: view[u8], gathered: mutable view[u8], lengths: view[u64], message: mutable view[u8]) -> i32 = Group::gather
+export fn elisa_group_all_gather(rank: u32, sockets: view[i32], local: view[u8], gathered: mutable view[u8], lengths: view[u64], message: mutable view[u8]) -> i32 = Group::all_gather
+export fn elisa_group_all_reduce_sum(rank: u32, sockets: view[i32], values: mutable view[f64], arrivals: mutable view[f64], message: mutable view[u8]) -> i32 = Group::all_reduce_sum

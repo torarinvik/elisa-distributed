@@ -1,0 +1,124 @@
+"""
+What differs between the operating systems the transport runs on: the
+first two bytes of a socket address, a few option numbers, the number a
+timed-out call fails with, how the last failure's number is read, and how a
+write to a closed connection is kept from stopping the process. Linux and
+macOS agree on everything else the transport uses.
+
+Both systems the transport supports run on little-endian processors, so a
+value is sent as the bytes it is kept in, and an IPv4 address's four bytes
+read as a `u32` put its first byte lowest.
+"""
+
+module Platform:
+    public:
+        # IPv4, and a reliable stream of bytes: TCP. The numbers are the same on every supported system.
+        const INTERNET: i32 = 2
+        const STREAM: i32 = 1
+        # The TCP level of options, and its option that sends a small message at once rather than waiting for more.
+        const TCP_LEVEL: i32 = 6
+        const NO_DELAY: i32 = 1
+        # The failure of a call that a signal interrupted, which is simply made again.
+        const INTERRUPTED: i32 = 4
+
+        """
+        An IPv4 address and port as C lays out `sockaddr_in`, with the port and
+        the address in network order. Its first two bytes differ: macOS puts the
+        address's length and then its family there, and Linux the family alone
+        as a 16-bit number, so `prefix` holds them as `address_prefix` gives.
+        """
+        struct SocketAddress layout(c):
+            prefix: u16
+            port: u16
+            host: u32
+            padding: u64
+
+        """
+        A duration of whole seconds as C lays out `timeval`. Linux keeps the
+        microseconds in 64 bits and macOS in 32 followed by 32 of padding; with
+        no microseconds both read these bytes alike.
+        """
+        struct TimeValue layout(c):
+            seconds: i64
+            microseconds: i64
+
+        # The address of `host` and `port`, both already in network order.
+        def socket_address(host: u32, port: u16) -> SocketAddress:
+            SocketAddress{prefix: address_prefix(), port: port, host: host, padding: 0}
+
+        def time_value(seconds: u32) -> TimeValue:
+            TimeValue{seconds: seconds.i64(), microseconds: 0}
+
+        static if ELISA_TARGET_OS_MACOS:
+            # A `sockaddr_in`'s length, 16, then its family, IPv4, read as one little-endian number.
+            def address_prefix() -> u16:
+                528
+
+            # The level of the options every socket has, and the ones the transport sets.
+            def socket_level() -> i32:
+                65535
+
+            def reuse_address() -> i32:
+                4
+
+            def send_timeout() -> i32:
+                4101
+
+            def receive_timeout() -> i32:
+                4102
+
+            # The socket option that makes a write to a closed connection fail rather than raise SIGPIPE, or zero where the system has none.
+            def no_broken_pipe_signal() -> i32:
+                4130
+
+            # What `send` is told: nothing, since each socket refuses the broken-pipe signal itself.
+            def send_flags() -> i32:
+                0
+
+            # The failure of a send or a receive whose timeout passed.
+            def would_block() -> i32:
+                35
+
+            # The number of the last failure of a system call on this thread.
+            def last_error() -> i32:
+                error_location()[0]
+
+        static if ELISA_TARGET_OS_LINUX:
+            # A `sockaddr_in`'s family, IPv4, as Linux keeps it in 16 bits.
+            def address_prefix() -> u16:
+                2
+
+            def socket_level() -> i32:
+                1
+
+            def reuse_address() -> i32:
+                2
+
+            def send_timeout() -> i32:
+                21
+
+            def receive_timeout() -> i32:
+                20
+
+            # Linux has no such socket option: each send asks for it instead, through `send_flags`.
+            def no_broken_pipe_signal() -> i32:
+                0
+
+            # MSG_NOSIGNAL: a write to a closed connection fails rather than raise SIGPIPE.
+            def send_flags() -> i32:
+                16384
+
+            def would_block() -> i32:
+                11
+
+            def last_error() -> i32:
+                error_location()[0]
+
+    private:
+        static if ELISA_TARGET_OS_MACOS:
+            @link_name(__error)
+            extern error_location() -> i32&
+
+        static if ELISA_TARGET_OS_LINUX:
+            @link_name(__errno_location)
+            extern error_location() -> i32&

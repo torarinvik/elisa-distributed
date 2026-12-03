@@ -1,0 +1,72 @@
+"""A group that cannot form, or whose processes disagree, raises GroupError with a message that says why."""
+import unittest
+
+from elisa_le_distributed import GroupError, ProcessGroup
+from harness import TIMEOUT, free_port, in_threads
+
+
+class JoiningTest(unittest.TestCase):
+    def test_rank_zero_reports_processes_that_never_arrive(self):
+        with self.assertRaisesRegex(GroupError, r"rank 0 of 3: only 0 of the 2 other processes connected"):
+            ProcessGroup(0, 3, port=free_port(), timeout=1)
+
+    def test_a_process_reports_a_rank_zero_it_cannot_reach(self):
+        with self.assertRaisesRegex(GroupError, r"rank 1 of 2: could not reach rank 0 before the timeout"):
+            ProcessGroup(1, 2, port=free_port(), timeout=1)
+
+    def test_processes_of_groups_of_different_sizes_do_not_join(self):
+        port = free_port()
+        outcomes = in_threads(2, lambda rank: ProcessGroup(rank, 2 if rank == 0 else 3, port=port, timeout=2))
+        self.assertRegex(str(outcomes[0]), r"a process joined as one of 3 processes, but this group has 2")
+
+    def test_two_processes_cannot_claim_one_rank(self):
+        port = free_port()
+        outcomes = in_threads(3, lambda rank: ProcessGroup(min(rank, 1), 3, port=port, timeout=2))
+        self.assertRegex(str(outcomes[0]), r"two processes claimed rank 1")
+
+    def test_arguments_are_checked_before_connecting(self):
+        for arguments, pattern in (((2, 2), "rank must lie"), ((0, 0), "size must be at least 1"),
+                                   ((0, 1, "127.0.0.1", 0), "port must lie")):
+            with self.subTest(arguments=arguments), self.assertRaisesRegex(ValueError, pattern):
+                ProcessGroup(*arguments)
+        with self.assertRaisesRegex(ValueError, "timeout"):
+            ProcessGroup(0, 1, timeout=0)
+
+
+class DisagreementTest(unittest.TestCase):
+    def joined(self, size, work):
+        port = free_port()
+
+        def run(rank):
+            with ProcessGroup(rank, size, port=port, timeout=TIMEOUT) as group:
+                return work(group)
+
+        return in_threads(size, run)
+
+    def test_another_collective_is_named(self):
+        outcomes = self.joined(2, lambda group: group.broadcast_bytes(b"x") if group.is_root else group.barrier())
+        self.assertRegex(str(outcomes[1]), r"rank 0 is in a broadcast while this process is in a barrier")
+        outcomes = self.joined(2, lambda group: group.all_reduce_sum([1.0]) if group.is_root else group.barrier())
+        self.assertRegex(str(outcomes[0]), r"rank 1 is in a barrier while this process is in an all-reduce")
+
+    def test_another_size_is_named(self):
+        outcomes = self.joined(2, lambda group: group.all_reduce_sum([1.0] * (1 + group.rank)))
+        self.assertRegex(str(outcomes[0]), r"rank 1 sent 16 bytes where this process expected 8")
+
+    def test_a_process_that_stops_is_noticed(self):
+        outcomes = self.joined(3, lambda group: None if group.rank == 2 else group.barrier())
+        self.assertRegex(str(outcomes[0]), r"rank 2 closed its connection")
+
+    def test_a_closed_group_refuses_collectives(self):
+        with ProcessGroup(0, 1, port=free_port()) as group:
+            pass
+        with self.assertRaisesRegex(GroupError, "has been closed"):
+            group.barrier()
+
+    def test_a_broadcast_root_must_be_a_rank(self):
+        with ProcessGroup(0, 1, port=free_port()) as group, self.assertRaisesRegex(ValueError, "root must be a rank"):
+            group.broadcast_bytes(b"x", root=1)
+
+
+if __name__ == "__main__":
+    unittest.main()

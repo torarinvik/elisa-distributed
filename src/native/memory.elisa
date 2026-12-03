@@ -1,0 +1,21 @@
+"""
+The addresses of memory the transport sends from or receives into. A view
+carries its length, so a send or a receive of a view never reaches past
+it; these helpers give the address and byte count that the system's calls
+take for a view or a single record. They hold the transport's only casts.
+"""
+
+module Memory:
+    public:
+        # The address of the first of `values`, or zero where there are none.
+        def start_of[Element](values: view[Element]) -> uintptr can[Unsafe.PointerCast]:
+            return 0 if values.len == 0
+            (&values[0]).cast[uintptr] can Unsafe.PointerCast
+
+        # How many bytes `values` spans.
+        def bytes_of[Element](values: view[Element]) -> usize:
+            values.len * size_of(Element)
+
+        # The address of `record`.
+        def address_of[Record](record: Record&) -> uintptr can[Unsafe.PointerCast]:
+            record.cast[uintptr] can Unsafe.PointerCast
