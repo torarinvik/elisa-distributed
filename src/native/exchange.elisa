@@ -1,0 +1,79 @@
+"""
+Moving bytes two ways at once: sending to one process while receiving from
+another. A ring all-reduce does this at every step, and a process that
+only sent, or only received, until done could wait on a neighbour that
+waits on it. `poll` watches both connections, and each side moves what it
+can whenever it can. Both connections must have been kept from waiting,
+through `Platform::kept_from_waiting`: a connection that waits takes all
+of a long send before it returns, however little room it had.
+"""
+
+module Exchange:
+    public:
+        # Bytes on their way through a connection: the socket, the rank at its other end, where they lie and how many.
+        struct Transfer:
+            socket: i32
+            peer: u32
+            data: uintptr
+            count: usize
+
+        # How far an exchange has got: how many bytes it has sent, and how many it has received.
+        struct Progress:
+            sent: usize
+            received: usize
+
+        # The progress of an exchange that has not started.
+        def started() -> Progress:
+            Progress{sent: 0, received: 0}
+
+        # The progress of an exchange of `outgoing` and `incoming` that has finished.
+        def finished(outgoing: Transfer, incoming: Transfer) -> Progress:
+            Progress{sent: outgoing.count, received: incoming.count}
+
+        # Sends `outgoing` and receives `incoming` at the same time, waiting at most `milliseconds` at a time for either connection.
+        def exchanged(outgoing: Transfer, incoming: Transfer, milliseconds: i32) -> void error[Faults::Fault]:
+            _ = try advanced(outgoing, incoming, started(), finished(outgoing, incoming), milliseconds)
+
+        """
+        Carries on an exchange of `outgoing` and `incoming` that has got as far
+        as `progress` until it has got at least as far as `goal`, and returns
+        how far it got. Both connections move what they can all the while, so
+        the exchange may get further than `goal` asks.
+        """
+        def advanced(outgoing: Transfer, incoming: Transfer, progress: Progress, goal: Progress, milliseconds: i32) -> Progress error[Faults::Fault]:
+            requires goal.sent <= outgoing.count and goal.received <= incoming.count
+            while reached.sent < goal.sent or reached.received < goal.received |reached: Progress = progress| -> reached:
+                watched: Watched = watched_for(outgoing.socket if reached.sent < outgoing.count else -1, incoming.socket if reached.received < incoming.count else -1, milliseconds)
+                raise Faults::Fault.TimedOut(incoming.peer if reached.received < goal.received else outgoing.peer) if watched.ready == 0
+                raise Faults::Fault.ReceiveFailed(incoming.peer, SystemErrors::last_error()) if watched.ready < 0 and not SystemErrors::interrupted()
+                reached <- Progress{sent: reached.sent + (try pushed(outgoing, reached.sent) if watched.writable else 0), received: reached.received + (try pulled(incoming, reached.received) if watched.readable else 0)}
+
+    private:
+        # What one `poll` found: how many sockets are ready, negative on failure, and which way each can move.
+        struct Watched:
+            ready: i32
+            writable: bool
+            readable: bool
+
+        """
+        Waits for `sending` to take bytes or `receiving` to have some, where
+        each is not negative. A failure or a hang-up counts as ready, so the
+        next send or receive reports it.
+        """
+        def watched_for(sending: i32, receiving: i32, milliseconds: i32) -> Watched:
+            pair: mutable Platform::PollPair = Platform::PollPair{sending: Platform::watched(sending, Platform::writable()), receiving: Platform::watched(receiving, Platform::readable())}
+            ready: i32 = Platform::polled_two(&pair, milliseconds)
+            Watched{ready: ready, writable: ready > 0 and Platform::ready_for(pair.sending.returned, Platform::writable()), readable: ready > 0 and Platform::ready_for(pair.receiving.returned, Platform::readable())}
+
+        # Sends what the connection takes at once of `outgoing`'s bytes from `done` on, and returns how many it took, which may be none.
+        def pushed(outgoing: Transfer, done: usize) -> usize error[Faults::Fault]:
+            moved: isize = Platform::sent(outgoing.socket, outgoing.data + done, outgoing.count - done, Platform::send_flags())
+            raise Sockets::transfer_fault(Faults::Fault.SendFailed(outgoing.peer, SystemErrors::last_error()), outgoing.peer) if moved < 0 and not SystemErrors::would_wait()
+            moved.usize() if moved > 0 else 0
+
+        # Receives what has arrived of `incoming`'s bytes from `done` on, and returns how many, which may be none.
+        def pulled(incoming: Transfer, done: usize) -> usize error[Faults::Fault]:
+            moved: isize = Platform::received(incoming.socket, incoming.data + done, incoming.count - done, 0)
+            raise Faults::Fault.PeerClosed(incoming.peer) if moved == 0
+            raise Sockets::transfer_fault(Faults::Fault.ReceiveFailed(incoming.peer, SystemErrors::last_error()), incoming.peer) if moved < 0 and not SystemErrors::would_wait()
+            moved.usize() if moved > 0 else 0

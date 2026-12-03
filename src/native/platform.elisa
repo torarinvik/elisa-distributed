@@ -1,31 +1,36 @@
 """
-What differs between the operating systems the transport runs on: the
-first two bytes of a socket address, a few option numbers, the number a
-timed-out call fails with, how the last failure's number is read, and how a
-write to a closed connection is kept from stopping the process. Linux and
-macOS agree on everything else the transport uses.
+The operating system's side of the transport: every system call it makes,
+and the numbers and layouts that differ between systems. Each call here
+takes the same arguments on every system, with a socket held as an `i32`,
+so the rest of the transport is written once.
 
-Both systems the transport supports run on little-endian processors, so a
-value is sent as the bytes it is kept in, and an IPv4 address's four bytes
-read as a `u32` put its first byte lowest.
+macOS, Linux and FreeBSD offer the same calls, which differ only in a few
+numbers: the first two bytes of a socket address, some option numbers, the
+number a timed-out call fails with, and how a write to a closed connection
+is kept from stopping the process. Windows offers the same calls through
+Winsock, with its own types: a socket there is a 64-bit handle, which keeps
+its value in its low 32 bits, timeouts are counted in milliseconds, and
+`poll` is `WSAPoll`, with its own layout and event numbers.
+
+The wire carries every number least significant byte first, which is how
+x86-64 and ARM64 processors keep numbers in memory, so a value is sent as
+the bytes it is kept in, and an IPv4 address's four bytes read as a `u32`
+put its first byte lowest. A build for a processor that keeps numbers the
+other way round stops with an error rather than send numbers the other
+processes would misread.
 """
 
 module Platform:
     public:
-        # IPv4, and a reliable stream of bytes: TCP. The numbers are the same on every supported system.
-        const INTERNET: i32 = 2
-        const STREAM: i32 = 1
-        # The TCP level of options, and its option that sends a small message at once rather than waiting for more.
-        const TCP_LEVEL: i32 = 6
-        const NO_DELAY: i32 = 1
-        # The failure of a call that a signal interrupted, which is simply made again.
-        const INTERRUPTED: i32 = 4
+        static if ELISA_TARGET_BIG_ENDIAN:
+            static error("the transport sends numbers least significant byte first, as they lie in memory, which this processor does not do")
 
         """
         An IPv4 address and port as C lays out `sockaddr_in`, with the port and
-        the address in network order. Its first two bytes differ: macOS puts the
-        address's length and then its family there, and Linux the family alone
-        as a 16-bit number, so `prefix` holds them as `address_prefix` gives.
+        the address in network order. Its first two bytes differ: macOS and
+        FreeBSD put the address's length and then its family there, and Linux
+        and Windows the family alone as a 16-bit number, so `prefix` holds them
+        as `address_prefix` gives.
         """
         struct SocketAddress layout(c):
             prefix: u16
@@ -33,30 +38,401 @@ module Platform:
             host: u32
             padding: u64
 
-        """
-        A duration of whole seconds as C lays out `timeval`. Linux keeps the
-        microseconds in 64 bits and macOS in 32 followed by 32 of padding; with
-        no microseconds both read these bytes alike.
-        """
-        struct TimeValue layout(c):
-            seconds: i64
-            microseconds: i64
-
         # The address of `host` and `port`, both already in network order.
         def socket_address(host: u32, port: u16) -> SocketAddress:
             SocketAddress{prefix: address_prefix(), port: port, host: host, padding: 0}
 
-        def time_value(seconds: u32) -> TimeValue:
-            TimeValue{seconds: seconds.i64(), microseconds: 0}
+        """
+        A Unix-domain socket's address as C lays out `sockaddr_un`: two bytes
+        that `local_prefix` gives, then a path of at most `LONGEST_PATH` bytes
+        and the zero byte that ends it. macOS and FreeBSD keep the address's
+        length and then its family in the first two bytes, and Linux and
+        Windows the family alone as a 16-bit number.
+        """
+        struct LocalAddress layout(c):
+            prefix: u16
+            path: u8[104]
+
+        const LONGEST_PATH: usize = 103
+
+        # An empty Unix-domain socket's address, for a path to be written into.
+        def local_address() -> LocalAddress:
+            LocalAddress{prefix: local_prefix(), path: zeroed}
+
+        # A new Unix-domain stream socket, or a negative number.
+        def local_socket_opened() -> i32:
+            socket_of(open_socket(LOCAL, STREAM, 0))
+
+        def bound_locally(socket: i32, address: LocalAddress) -> bool:
+            bind_local(handle_of(socket), &address, address_length(local_length(address))) == 0
+
+        def connected_locally(socket: i32, address: LocalAddress) -> bool:
+            connect_local(handle_of(socket), &address, address_length(local_length(address))) == 0
+
+        # Removes the file that a Unix-domain socket bound at `address` leaves behind, where there is one.
+        def removed(address: LocalAddress) -> void:
+            _ = remove_file(&address.path)
+
+        # Gives `socket` room for `bytes` on their way out and as many on their way in, as far as the system allows.
+        def buffers_widened(socket: i32, bytes: i32) -> bool:
+            set_number_option(handle_of(socket), socket_level(), send_buffer(), &bytes, 4) == 0 and set_number_option(handle_of(socket), socket_level(), receive_buffer(), &bytes, 4) == 0
+
+        # The longest wait `poll` takes for `seconds`, in milliseconds: no longer than an `i32` holds.
+        def milliseconds_in(seconds: u32) -> i32:
+            wanted: u64 = seconds.u64() * 1000
+            (wanted if wanted < MOST_MILLISECONDS else MOST_MILLISECONDS).i32()
+
+        # Whether the process at the other end of `socket` has closed its end, as `poll` tells without waiting.
+        def hung_up(socket: i32) -> bool:
+            entry: mutable PollEntry = watched(socket, READABLE)
+            polled_one(&entry, 0) > 0 and (entry.returned & HUNG_UP) != 0
+
+        # Sends a small message on `socket` at once rather than waiting for more to send with it.
+        def without_delay(socket: i32) -> bool:
+            flag_set(socket, TCP_LEVEL, NO_DELAY)
+
+        # Lets a listener take a port whose last connections are still closing, on systems where that is safe to ask.
+        def address_reused(socket: i32) -> bool:
+            reuse_address() == 0 or flag_set(socket, socket_level(), reuse_address())
+
+        # Makes a write to a closed connection fail rather than stop the process, on systems where that is an option of the socket.
+        def broken_pipes_refused(socket: i32) -> bool:
+            no_broken_pipe_signal() == 0 or flag_set(socket, socket_level(), no_broken_pipe_signal())
+
+        # The `poll` events a socket that has data to read, or room to write, is watched for.
+        def readable() -> i16:
+            READABLE
+
+        def writable() -> i16:
+            WRITABLE
+
+        # Whether `returned`, the events `poll` found for a socket watched for `wanted`, lets it move: `wanted` itself, a failure or a hang-up, so that the next call reports what happened.
+        def ready_for(returned: i16, wanted: i16) -> bool:
+            (returned & (wanted | FAILED | HUNG_UP)) != 0
+
+        # A socket `poll` watches for `events`; a negative socket is not watched.
+        def watched(socket: i32, events: i16) -> PollEntry:
+            PollEntry{descriptor: handle_of(socket), events: events, returned: 0}
+
+        # Waits `milliseconds` at most for one socket, and returns how many are ready, negative on failure.
+        def polled_one(entry: mutable PollEntry&, milliseconds: i32) -> i32:
+            poll_one(entry, 1, milliseconds)
+
+        # Waits `milliseconds` at most for either of two sockets.
+        def polled_two(pair: mutable PollPair&, milliseconds: i32) -> i32:
+            poll_two(pair, 2, milliseconds)
+
+        # Two sockets side by side, as `poll` reads an array of them.
+        struct PollPair layout(c):
+            sending: PollEntry
+            receiving: PollEntry
+
+        static if ELISA_TARGET_OS_WINDOWS:
+            # One socket that `WSAPoll` watches, as C lays out `WSAPOLLFD`.
+            struct PollEntry layout(c):
+                descriptor: u64
+                events: i16
+                returned: i16
+
+            # What every send is told: nothing, since Windows raises no signal for a closed connection.
+            def send_flags() -> i32:
+                0
+
+            # Bounds every send and receive on `socket` by `seconds`, which Winsock counts in milliseconds.
+            def timeouts_set(socket: i32, seconds: u32) -> bool:
+                limit: i32 = milliseconds_in(seconds)
+                set_number_option(handle_of(socket), socket_level(), SEND_TIMEOUT, &limit, 4) == 0 and set_number_option(handle_of(socket), socket_level(), RECEIVE_TIMEOUT, &limit, 4) == 0
+
+            # Makes every call on `socket` return at once rather than wait, through `ioctlsocket`'s FIONBIO.
+            def kept_from_waiting(socket: i32) -> bool:
+                enabled: mutable u32 = 1
+                control_socket(handle_of(socket), NOT_WAITING, &enabled) == 0
+
+            # Starts Winsock for this process; each start is counted, and the system ends them when the process ends.
+            def sockets_started() -> bool:
+                data: mutable WinsockData = WinsockData{bytes: zeroed}
+                start_winsock(WINSOCK_VERSION, &data) == 0
+
+        static else:
+            # One socket that `poll` watches, as C lays out `pollfd`.
+            struct PollEntry layout(c):
+                descriptor: i32
+                events: i16
+                returned: i16
+
+            # Bounds every send and receive on `socket` by `seconds`.
+            def timeouts_set(socket: i32, seconds: u32) -> bool:
+                limit: TimeValue = TimeValue{seconds: seconds.i64(), microseconds: 0}
+                set_time_option(socket, socket_level(), send_timeout(), &limit, size_of(TimeValue).u32()) == 0 and set_time_option(socket, socket_level(), receive_timeout(), &limit, size_of(TimeValue).u32()) == 0
+
+            # Makes every call on `socket` return at once rather than wait, through `fcntl`'s O_NONBLOCK.
+            def kept_from_waiting(socket: i32) -> bool:
+                flags: i32 = control_descriptor(socket, GET_FLAGS)
+                flags >= 0 and control_descriptor(socket, SET_FLAGS, flags | not_waiting()) == 0
+
+            # POSIX systems need nothing started before sockets open.
+            def sockets_started() -> bool:
+                true
+
+        static if ELISA_TARGET_OS_MACOS or ELISA_TARGET_OS_FREEBSD:
+            # Each socket refuses the broken-pipe signal itself, so `send` is told nothing.
+            def send_flags() -> i32:
+                0
+
+        static if ELISA_TARGET_OS_LINUX:
+            # MSG_NOSIGNAL: a write to a closed connection fails rather than raise SIGPIPE.
+            def send_flags() -> i32:
+                16384
+
+        # A new TCP socket over IPv4, or a negative number.
+        def socket_opened() -> i32:
+            socket_of(open_socket(INTERNET, STREAM, 0))
+
+        def bound(socket: i32, address: SocketAddress) -> bool:
+            bind(handle_of(socket), &address, ADDRESS_BYTES) == 0
+
+        def listening(socket: i32) -> bool:
+            listen(handle_of(socket), BACKLOG) == 0
+
+        # The connection that waits on `socket`, or a negative number, and where it came from.
+        def accepted(socket: i32, address: mutable SocketAddress&) -> i32:
+            length: mutable AddressLength = ADDRESS_BYTES
+            socket_of(accept(handle_of(socket), address, &length))
+
+        def connected(socket: i32, address: SocketAddress) -> bool:
+            connect(handle_of(socket), &address, ADDRESS_BYTES) == 0
+
+        # The address and port `socket` is bound to, which the system picked where it was asked for port zero.
+        def named(socket: i32, address: mutable SocketAddress&) -> bool:
+            length: mutable AddressLength = ADDRESS_BYTES
+            socket_name(handle_of(socket), address, &length) == 0
+
+        # Sends what the system takes of the `count` bytes at `data`, and returns how many, or a negative number.
+        def sent(socket: i32, data: uintptr, count: usize, flags: i32) -> isize:
+            send(handle_of(socket), data, counted(count), flags).isize()
+
+        # Receives up to `count` bytes into `data`, and returns how many, zero where the peer closed, or a negative number.
+        def received(socket: i32, data: uintptr, count: usize, flags: i32) -> isize:
+            recv(handle_of(socket), data, counted(count), flags).isize()
+
+        def close(socket: i32) -> void:
+            _ = close_descriptor(handle_of(socket))
+
+        # Pauses this thread for `microseconds`.
+        def paused(microseconds: u64) -> void can[Thread.Sleep]:
+            thread_sleep_usec(microseconds)
+
+    private:
+        # IPv4, Unix-domain sockets, and a reliable stream of bytes. The numbers are the same on every supported system.
+        const INTERNET: i32 = 2
+        const LOCAL: i32 = 1
+        const STREAM: i32 = 1
+        # The TCP level of options, and its option that sends a small message at once rather than waiting for more.
+        const TCP_LEVEL: i32 = 6
+        const NO_DELAY: i32 = 1
+        # How many connections may wait for a process to accept them.
+        const BACKLOG: i32 = 128
+        const ADDRESS_BYTES: u32 = 16
+        # The longest wait `poll` takes, in milliseconds: the most an `i32` holds.
+        const MOST_MILLISECONDS: u64 = 2147483647
+
+        # Turns on the option `option` of `socket` at `level`: whether the system agreed.
+        def flag_set(socket: i32, level: i32, option: i32) -> bool:
+            enabled: i32 = 1
+            set_number_option(handle_of(socket), level, option, &enabled, 4) == 0
+
+        # The bytes of `address` that C reads: its first two, its path and the zero byte that ends the path.
+        def local_length(address: LocalAddress) -> usize:
+            ended: usize =
+                for position in 0..<LONGEST_PATH |ended: usize = LONGEST_PATH| -> ended:
+                    break position if address.path[position] == 0
+            2 + ended + 1
+
+        static if ELISA_TARGET_OS_WINDOWS:
+            # Winsock counts an address's bytes as an `int`.
+            type AddressLength = i32
+
+            # POLLRDNORM, POLLWRNORM, POLLERR and POLLHUP as Winsock numbers them.
+            const READABLE: i16 = 256
+            const WRITABLE: i16 = 16
+            const FAILED: i16 = 1
+            const HUNG_UP: i16 = 2
+            # FIONBIO, as the `long` that `ioctlsocket` takes.
+            const NOT_WAITING: i32 = -2147195266
+            # Winsock 2.2, which `WSAStartup` is asked for.
+            const WINSOCK_VERSION: u16 = 514
+
+            # Room for `WSADATA`, which Winsock fills in when it starts and the transport never reads.
+            struct WinsockData layout(c):
+                bytes: u8[512]
+
+            def handle_of(socket: i32) -> u64:
+                socket.i64().u64()
+
+            def socket_of(handle: u64) -> i32:
+                handle.i32()
+
+            def counted(count: usize) -> i32:
+                (count if count < 2147483647 else 2147483647).i32()
+
+            def address_length(bytes: usize) -> AddressLength:
+                bytes.i32()
+
+            # A `sockaddr_in`'s family, IPv4, in 16 bits.
+            def address_prefix() -> u16:
+                2
+
+            # A `sockaddr_un`'s family, AF_UNIX, in 16 bits.
+            def local_prefix() -> u16:
+                1
+
+            # SO_SNDBUF and SO_RCVBUF.
+            def send_buffer() -> i32:
+                4097
+
+            def receive_buffer() -> i32:
+                4098
+
+            def socket_level() -> i32:
+                65535
+
+            # Winsock's SO_REUSEADDR lets another process take a port in use, so the transport leaves it off.
+            def reuse_address() -> i32:
+                0
+
+            def no_broken_pipe_signal() -> i32:
+                0
+
+            const SEND_TIMEOUT: i32 = 4101
+            const RECEIVE_TIMEOUT: i32 = 4102
+
+            @callconv(winapi)
+            @link_name(socket)
+            extern open_socket(domain: i32, kind: i32, protocol: i32) -> u64
+            @callconv(winapi)
+            @link_name(setsockopt)
+            extern set_number_option(socket: u64, level: i32, option: i32, value: i32&, length: i32) -> i32
+            @callconv(winapi)
+            extern bind(socket: u64, address: SocketAddress&, length: AddressLength) -> i32
+            @callconv(winapi)
+            @link_name(bind)
+            extern bind_local(socket: u64, address: LocalAddress&, length: AddressLength) -> i32
+            @callconv(winapi)
+            extern listen(socket: u64, backlog: i32) -> i32
+            @callconv(winapi)
+            extern accept(socket: u64, address: mutable SocketAddress&, length: mutable AddressLength&) -> u64
+            @callconv(winapi)
+            extern connect(socket: u64, address: SocketAddress&, length: AddressLength) -> i32
+            @callconv(winapi)
+            @link_name(connect)
+            extern connect_local(socket: u64, address: LocalAddress&, length: AddressLength) -> i32
+            # The C library's removal of a file by its path.
+            @link_name(_unlink)
+            extern remove_file(path: u8[104]&) -> i32
+            @callconv(winapi)
+            @link_name(getsockname)
+            extern socket_name(socket: u64, address: mutable SocketAddress&, length: mutable AddressLength&) -> i32
+            @callconv(winapi)
+            extern send(socket: u64, data: uintptr, length: i32, flags: i32) -> i32
+            @callconv(winapi)
+            extern recv(socket: u64, data: uintptr, length: i32, flags: i32) -> i32
+            @callconv(winapi)
+            @link_name(closesocket)
+            extern close_descriptor(socket: u64) -> i32
+            @callconv(winapi)
+            @link_name(ioctlsocket)
+            extern control_socket(socket: u64, command: i32, value: mutable u32&) -> i32
+            @callconv(winapi)
+            @link_name(WSAPoll)
+            extern poll_one(entries: mutable PollEntry&, count: u32, milliseconds: i32) -> i32
+            @callconv(winapi)
+            @link_name(WSAPoll)
+            extern poll_two(entries: mutable PollPair&, count: u32, milliseconds: i32) -> i32
+            @callconv(winapi)
+            @link_name(WSAStartup)
+            extern start_winsock(version: u16, data: mutable WinsockData&) -> i32
+
+        static else:
+            type AddressLength = u32
+
+            # POLLIN, POLLOUT, POLLERR and POLLHUP, the same on every POSIX system the transport supports.
+            const READABLE: i16 = 1
+            const WRITABLE: i16 = 4
+            const FAILED: i16 = 8
+            const HUNG_UP: i16 = 16
+
+            def handle_of(socket: i32) -> i32:
+                socket
+
+            def socket_of(handle: i32) -> i32:
+                handle
+
+            def counted(count: usize) -> usize:
+                count
+
+            def address_length(bytes: usize) -> AddressLength:
+                bytes.u32()
+
+            """
+            A duration of whole seconds as C lays out `timeval`. Linux and
+            FreeBSD keep the microseconds in 64 bits and macOS in 32 followed by
+            32 of padding; with no microseconds all read these bytes alike.
+            """
+            struct TimeValue layout(c):
+                seconds: i64
+                microseconds: i64
+
+            # F_GETFL and F_SETFL: read and set a descriptor's flags, numbered alike on every POSIX system the transport supports.
+            const GET_FLAGS: i32 = 3
+            const SET_FLAGS: i32 = 4
+
+            extern send(socket: i32, data: uintptr, length: usize, flags: i32) -> isize
+            extern recv(socket: i32, data: uintptr, length: usize, flags: i32) -> isize
+            @link_name(socket)
+            extern open_socket(domain: i32, kind: i32, protocol: i32) -> i32
+            @link_name(setsockopt)
+            extern set_number_option(socket: i32, level: i32, option: i32, value: i32&, length: u32) -> i32
+            @link_name(setsockopt)
+            extern set_time_option(socket: i32, level: i32, option: i32, value: TimeValue&, length: u32) -> i32
+            extern bind(socket: i32, address: SocketAddress&, length: u32) -> i32
+            @link_name(bind)
+            extern bind_local(socket: i32, address: LocalAddress&, length: u32) -> i32
+            extern listen(socket: i32, backlog: i32) -> i32
+            extern accept(socket: i32, address: mutable SocketAddress&, length: mutable u32&) -> i32
+            extern connect(socket: i32, address: SocketAddress&, length: u32) -> i32
+            @link_name(connect)
+            extern connect_local(socket: i32, address: LocalAddress&, length: u32) -> i32
+            @link_name(unlink)
+            extern remove_file(path: u8[104]&) -> i32
+            @link_name(getsockname)
+            extern socket_name(socket: i32, address: mutable SocketAddress&, length: mutable u32&) -> i32
+            @link_name(close)
+            extern close_descriptor(socket: i32) -> i32
+            @link_name(poll)
+            extern poll_one(entries: mutable PollEntry&, count: u32, milliseconds: i32) -> i32
+            @link_name(poll)
+            extern poll_two(entries: mutable PollPair&, count: u32, milliseconds: i32) -> i32
+            @link_name(fcntl)
+            extern control_descriptor(descriptor: i32, command: i32, ...) -> i32
 
         static if ELISA_TARGET_OS_MACOS:
             # A `sockaddr_in`'s length, 16, then its family, IPv4, read as one little-endian number.
             def address_prefix() -> u16:
                 528
 
-            # The level of the options every socket has, and the ones the transport sets.
+            # A `sockaddr_un`'s length, 106, then its family, AF_UNIX: the system puts the length it is given in its place.
+            def local_prefix() -> u16:
+                362
+
             def socket_level() -> i32:
                 65535
+
+            # SO_SNDBUF and SO_RCVBUF.
+            def send_buffer() -> i32:
+                4097
+
+            def receive_buffer() -> i32:
+                4098
 
             def reuse_address() -> i32:
                 4
@@ -67,29 +443,62 @@ module Platform:
             def receive_timeout() -> i32:
                 4102
 
-            # The socket option that makes a write to a closed connection fail rather than raise SIGPIPE, or zero where the system has none.
+            # SO_NOSIGPIPE: a write to a closed connection fails rather than raise SIGPIPE.
             def no_broken_pipe_signal() -> i32:
                 4130
 
-            # What `send` is told: nothing, since each socket refuses the broken-pipe signal itself.
-            def send_flags() -> i32:
-                0
+            # O_NONBLOCK: every call on the descriptor returns at once rather than wait.
+            def not_waiting() -> i32:
+                4
 
-            # The failure of a send or a receive whose timeout passed.
-            def would_block() -> i32:
-                35
+        static if ELISA_TARGET_OS_FREEBSD:
+            def address_prefix() -> u16:
+                528
 
-            # The number of the last failure of a system call on this thread.
-            def last_error() -> i32:
-                error_location()[0]
+            def local_prefix() -> u16:
+                362
+
+            def socket_level() -> i32:
+                65535
+
+            def send_buffer() -> i32:
+                4097
+
+            def receive_buffer() -> i32:
+                4098
+
+            def reuse_address() -> i32:
+                4
+
+            def send_timeout() -> i32:
+                4101
+
+            def receive_timeout() -> i32:
+                4102
+
+            def no_broken_pipe_signal() -> i32:
+                2048
+
+            def not_waiting() -> i32:
+                4
 
         static if ELISA_TARGET_OS_LINUX:
             # A `sockaddr_in`'s family, IPv4, as Linux keeps it in 16 bits.
             def address_prefix() -> u16:
                 2
 
+            # A `sockaddr_un`'s family, AF_UNIX.
+            def local_prefix() -> u16:
+                1
+
             def socket_level() -> i32:
                 1
+
+            def send_buffer() -> i32:
+                7
+
+            def receive_buffer() -> i32:
+                8
 
             def reuse_address() -> i32:
                 2
@@ -104,21 +513,5 @@ module Platform:
             def no_broken_pipe_signal() -> i32:
                 0
 
-            # MSG_NOSIGNAL: a write to a closed connection fails rather than raise SIGPIPE.
-            def send_flags() -> i32:
-                16384
-
-            def would_block() -> i32:
-                11
-
-            def last_error() -> i32:
-                error_location()[0]
-
-    private:
-        static if ELISA_TARGET_OS_MACOS:
-            @link_name(__error)
-            extern error_location() -> i32&
-
-        static if ELISA_TARGET_OS_LINUX:
-            @link_name(__errno_location)
-            extern error_location() -> i32&
+            def not_waiting() -> i32:
+                2048

@@ -21,7 +21,7 @@ def transport():
 
 
 def _opened():
-    extension = ".dylib" if sys.platform == "darwin" else ".so"
+    extension = {"darwin": ".dylib", "win32": ".dll"}.get(sys.platform, ".so")
     library = Path(__file__).with_name("_transport" + extension)
     try:
         return CDLL(str(library))
@@ -32,15 +32,27 @@ def _opened():
 def _declared(native):
     """`native` with every entry point's C signature: the rank, the group's sockets as a view, what the call
     moves, and the room for a failure's message, a view too."""
-    native.elisa_group_connect.argtypes = [c_uint32, *VIEW, c_uint16, c_uint32, *VIEW, *VIEW]
+    native.elisa_group_protocol_version.argtypes = []
+    native.elisa_group_protocol_version.restype = c_uint32
+    native.elisa_group_connect.argtypes = [c_uint32, *VIEW, c_uint16, *VIEW, c_uint32, *VIEW, *VIEW, *VIEW, *VIEW]
     native.elisa_group_close.argtypes = [*VIEW]
     native.elisa_group_close.restype = None
     native.elisa_group_barrier.argtypes = [c_uint32, *VIEW, *VIEW]
     native.elisa_group_broadcast.argtypes = [c_uint32, *VIEW, c_uint32, *VIEW, *VIEW]
     for name in ("elisa_group_gather", "elisa_group_all_gather"):
         getattr(native, name).argtypes = [c_uint32, *VIEW, *VIEW, *VIEW, *VIEW, *VIEW]
-    native.elisa_group_all_reduce_sum.argtypes = [c_uint32, *VIEW, *VIEW, *VIEW, *VIEW]
+    for name in ("elisa_group_star_sum_f32", "elisa_group_star_sum_f64"):
+        getattr(native, name).argtypes = [c_uint32, *VIEW, *VIEW, *VIEW, *VIEW]
+    for name in ("elisa_group_ring_sum_f32", "elisa_group_ring_sum_f64"):
+        getattr(native, name).argtypes = [c_uint32, *VIEW, *VIEW, c_uint32, *VIEW, *VIEW, *VIEW]
     for name in ("elisa_group_connect", "elisa_group_barrier", "elisa_group_broadcast", "elisa_group_gather",
-                 "elisa_group_all_gather", "elisa_group_all_reduce_sum"):
+                 "elisa_group_all_gather", "elisa_group_star_sum_f32", "elisa_group_star_sum_f64",
+                 "elisa_group_ring_sum_f32", "elisa_group_ring_sum_f64"):
         getattr(native, name).restype = c_int
     return native
+
+
+def protocol_version():
+    """The version of the wire protocol this transport speaks. Processes of a group must all speak the same one;
+    a process of another version is turned away when it joins."""
+    return transport().elisa_group_protocol_version()

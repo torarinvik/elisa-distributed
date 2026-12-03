@@ -8,6 +8,8 @@
 *.o
 *.so
 *.dylib
+*.dll
+*.pdb
 *.dSYM/
 
 # Python bytecode and tool caches

@@ -1,10 +1,11 @@
 """
-TCP sockets through the operating system's C interface: listen on the
-group's port, take the connections that arrive, reach another process, and
-move whole runs of bytes both ways. Every connection sends small messages
-at once, gives up on a send or a receive once the group's timeout passes,
-and reports a peer that closed its end as a fault rather than letting the
-system stop the process with a broken-pipe signal.
+Sockets through the operating system's C interface: listen, take the
+connections that arrive, reach another process, and move whole runs of
+bytes both ways. A connection is TCP over the network, or a Unix-domain
+socket between processes of one machine, which carries bytes several
+times faster. Every connection gives up on a send or a receive once the
+group's timeout passes, and reports a peer that closed its end as a fault
+rather than letting the system stop the process with a broken-pipe signal.
 """
 
 module Sockets:
@@ -13,167 +14,206 @@ module Sockets:
         # A timeout in whole seconds; every wait of the transport ends within one.
         type Seconds = u32 is Positive
 
-        # A socket, or the fault that kept one from opening, in which case `socket` is -1.
-        struct Opened:
+        # A connection that arrived at a listener, and the IPv4 address it came from, kept as `Platform` keeps addresses, or zero for a Unix-domain socket.
+        struct Arrival:
             socket: i32
-            fault: Faults::Fault
+            host: u32
 
-        # `port` with its two bytes swapped into network order, which puts the high byte first.
+        # What carries a connection: TCP over the network, or a Unix-domain socket between processes of one machine.
+        enum Medium:
+            Network
+            Local
+
+        """
+        Where a process listens, or is reached: an IPv4 address and port over
+        the network, or the path of a Unix-domain socket, as `medium` says.
+        """
+        struct Endpoint:
+            medium: Medium
+            network: Platform::SocketAddress
+            local: Platform::LocalAddress
+
+        # Port `port` of the IPv4 address `host`, kept as `Platform` keeps addresses; to listen, `host` is zero, for every address of this machine.
+        def network_endpoint(host: u32, port: u16) -> Endpoint:
+            Endpoint{medium: Medium.Network, network: Platform::socket_address(host, network_order(port)), local: Platform::local_address()}
+
+        # The Unix-domain socket at `address`.
+        def local_endpoint(address: Platform::LocalAddress) -> Endpoint:
+            Endpoint{medium: Medium.Local, network: Platform::socket_address(0, 0), local: address}
+
+        # `port` with its two bytes swapped into network order, which puts the high byte first. Swapping again undoes it.
         def network_order(port: u16) -> u16:
             ((port & 255) << 8) | (port >> 8)
 
-        # A listener on `port` of every IPv4 address of this machine.
-        def listening(port: u16) -> Opened:
-            created: i32 = open_socket(Platform::INTERNET, Platform::STREAM, 0)
-            return refused(Faults::from_system(Faults::Kind.SocketRefused, Faults::UNKNOWN_PEER)) if created < 0
-            fault: Faults::Fault =
-                bound: bool =
-                    address: Platform::SocketAddress = Platform::socket_address(0, network_order(port))
-                    set_flag(created, Platform::socket_level(), Platform::reuse_address()) == 0 and bind(created, &address, ADDRESS_BYTES) == 0
-                Faults::none() if bound and listen(created, BACKLOG) == 0 else Faults::from_system(Faults::Kind.ListenRefused, Faults::UNKNOWN_PEER)
-            kept(created, fault)
+        """
+        A listener at `endpoint`: over the network, on its port of every IPv4
+        address of this machine, or on a free port the system picks where the
+        port is zero; else at its path. A path where another process listens
+        is a fault, and a file a listener that stopped left there is removed.
+        """
+        def listening(endpoint: Endpoint) -> i32 error[Faults::Fault]:
+            raise Faults::Fault.Occupied if endpoint.medium == Medium.Local and answered(endpoint.local)
+            created: i32 = try opened(endpoint.medium, Faults::UNKNOWN_PEER)
+            raise after_closing[Faults::Fault](created, listen_fault(endpoint)) if not bound_to(created, endpoint)
+            created
 
-        # The next connection that reaches `listener` within `timeout` seconds, set up as every connection is.
-        def accepted(listener: i32, timeout: Sockets::Seconds) -> Opened:
-            taken(listener, ready_within(listener, timeout), timeout)
+        # The port `listener` listens on, which the system picked where it was asked for port zero.
+        def port_of(listener: i32) -> u16 error[Faults::Fault]:
+            found: i32 =
+                address: mutable Platform::SocketAddress = Platform::socket_address(0, 0)
+                network_order(address.port).i32() if Platform::named(listener, &address) else -1
+            raise Faults::Fault.RingRefused(SystemErrors::last_error()) if found < 0
+            found.u16()
 
         """
-        A connection to `port` of `host`, both in the order `Platform` keeps
-        them, with the process of rank `peer` there. A refused attempt is made
-        again every tenth of a second, since that process may not listen yet,
-        until `timeout` seconds of attempts have passed.
+        The next connection that reaches `listener` within `timeout` seconds,
+        set up as every connection is. A timeout is a fault that names `peer`,
+        the rank of the process expected to connect.
         """
-        def connected(host: u32, port: u16, peer: u32, timeout: Sockets::Seconds) -> Opened can[Thread.Sleep]:
-            address: Platform::SocketAddress = Platform::socket_address(host, network_order(port))
-            for attempt in 0..<timeout.usize() * ATTEMPTS_PER_SECOND |opened: Opened = refused(Faults::of(Faults::Kind.ConnectTimedOut, peer))| -> opened:
-                opened <- attempted(address, peer, timeout)
-                break opened if Faults::succeeded(opened.fault)
-                _ = usleep(RETRY_MICROSECONDS)
+        def accepted(listener: i32, medium: Medium, timeout: Sockets::Seconds, peer: u32) -> Arrival error[Faults::Fault]:
+            try awaited(listener, timeout, peer)
+            arrival: Arrival =
+                address: mutable Platform::SocketAddress = Platform::socket_address(0, 0)
+                socket: i32 = Platform::accepted(listener, &address)
+                Arrival{socket: socket, host: address.host if medium == Medium.Network else 0}
+            raise Faults::Fault.AcceptFailed(SystemErrors::last_error()) if arrival.socket < 0
+            try configured(arrival.socket, medium, timeout, peer)
+            arrival
+
+        """
+        A connection to `endpoint`, with the process of rank `peer` there. A
+        refused attempt is made again every tenth of a second, since that
+        process may not listen yet, until `timeout` seconds have passed since
+        the first.
+        """
+        def connected(endpoint: Endpoint, peer: u32, timeout: Sockets::Seconds) -> i32 error[Faults::Fault] can[Thread.Sleep]:
+            attempt: Attempt =
+                deadline: u64 = monotonic_microseconds() + timeout.u64() * MICROSECONDS_PER_SECOND
+                while true |last: Attempt = Attempt{socket: -1, number: 0}| -> last:
+                    last <- try attempted(endpoint, peer, timeout)
+                    break last if last.socket >= 0 or monotonic_microseconds() >= deadline
+                    Platform::paused(RETRY_MICROSECONDS)
+            raise Faults::Fault.ConnectTimedOut(peer, attempt.number) if attempt.socket < 0
+            attempt.socket
 
         # Sends the `count` bytes from address `data` to the process of rank `peer` on `socket`, however many sends that takes.
-        def sent(socket: i32, peer: u32, data: uintptr, count: usize) -> Faults::Fault:
-            while done < count |done: usize = 0, fault: Faults::Fault = Faults::none()| -> fault:
-                moved: isize = send(socket, data + done, count - done, Platform::send_flags())
-                break transfer_fault(Faults::Kind.SendFailed, peer, Platform::last_error()) if moved < 0 and not interrupted()
+        def sent(socket: i32, peer: u32, data: uintptr, count: usize) -> void error[Faults::Fault]:
+            while done < count |done: usize = 0|:
+                moved: isize = Platform::sent(socket, data + done, count - done, Platform::send_flags())
+                raise transfer_fault(Faults::Fault.SendFailed(peer, SystemErrors::last_error()), peer) if moved < 0 and not SystemErrors::interrupted()
                 done <- done + (moved.usize() if moved > 0 else 0)
 
         # Receives `count` bytes from the process of rank `peer` on `socket` into address `data`, however many receives that takes.
-        def received(socket: i32, peer: u32, data: uintptr, count: usize) -> Faults::Fault:
-            while done < count |done: usize = 0, fault: Faults::Fault = Faults::none()| -> fault:
-                moved: isize = recv(socket, data + done, count - done, 0)
-                break Faults::of(Faults::Kind.PeerClosed, peer) if moved == 0
-                break transfer_fault(Faults::Kind.ReceiveFailed, peer, Platform::last_error()) if moved < 0 and not interrupted()
+        def received(socket: i32, peer: u32, data: uintptr, count: usize) -> void error[Faults::Fault]:
+            while done < count |done: usize = 0|:
+                moved: isize = Platform::received(socket, data + done, count - done, 0)
+                raise Faults::Fault.PeerClosed(peer) if moved == 0
+                raise transfer_fault(Faults::Fault.ReceiveFailed(peer, SystemErrors::last_error()), peer) if moved < 0 and not SystemErrors::interrupted()
                 done <- done + (moved.usize() if moved > 0 else 0)
+
+        # The fault of a send or a receive that failed: a timeout where the system says the wait ran out, a closed connection where the process of rank `peer` closed its end, else `failure`.
+        def transfer_fault(failure: Faults::Fault, peer: u32) -> Faults::Fault:
+            return Faults::Fault.TimedOut(peer) if SystemErrors::timed_out()
+            return Faults::Fault.PeerClosed(peer) if SystemErrors::peer_gone()
+            failure
 
         # Closes `socket`, where it is open.
         def release(socket: i32) -> void:
             if socket >= 0:
-                _ = close_descriptor(socket)
+                Platform::close(socket)
+
+        # Closes `listener`, which listens at `endpoint`, and removes the file a Unix-domain socket's listener leaves behind.
+        def listener_released(listener: i32, endpoint: Endpoint) -> void:
+            release(listener)
+            if endpoint.medium == Medium.Local:
+                Platform::removed(endpoint.local)
+
+        """
+        Closes `socket` and hands on `value`, which was worked out before the
+        socket closed: for a step that gives up on a socket it opened, the
+        fault that says why, with the system's number for the failure read
+        before closing could change it.
+        """
+        def after_closing[Value](socket: i32, value: Value) -> Value:
+            release(socket)
+            value
 
     private:
-        @link_name(socket)
-        extern open_socket(domain: i32, kind: i32, protocol: i32) -> i32
-        @link_name(setsockopt)
-        extern set_number_option(socket: i32, level: i32, option: i32, value: i32&, length: u32) -> i32
-        @link_name(setsockopt)
-        extern set_time_option(socket: i32, level: i32, option: i32, value: Platform::TimeValue&, length: u32) -> i32
-        extern bind(socket: i32, address: Platform::SocketAddress&, length: u32) -> i32
-        extern listen(socket: i32, backlog: i32) -> i32
-        extern accept(socket: i32, address: uintptr, length: uintptr) -> i32
-        extern connect(socket: i32, address: Platform::SocketAddress&, length: u32) -> i32
-        extern send(socket: i32, data: uintptr, length: usize, flags: i32) -> isize
-        extern recv(socket: i32, data: uintptr, length: usize, flags: i32) -> isize
-        extern poll(entries: mutable PollEntry&, count: u32, milliseconds: i32) -> i32
-        @link_name(close)
-        extern close_descriptor(socket: i32) -> i32
+        # One attempt to reach a process: the connection, or -1 and the system's number for why it failed.
+        struct Attempt:
+            socket: i32
+            number: i32
 
-        # One socket that `poll` watches, as C lays out `pollfd`, which is the same on every supported system.
-        struct PollEntry layout(c):
-            descriptor: i32
-            events: i16
-            returned: i16
+        const MICROSECONDS_PER_SECOND: u64 = 1000000
+        const RETRY_MICROSECONDS: u64 = 100000
+        """
+        The room a Unix-domain socket is given for bytes on their way out and
+        as many on their way in. macOS starts it at 8 KiB, which makes a large
+        message take thousands of sends; 1 MiB moved the most bytes a second
+        between processes of one machine.
+        """
+        const LOCAL_BUFFER_BYTES: i32 = 1048576
 
-        # The `poll` event of a socket with something to read, which for a listener is a connection to accept.
-        const READABLE: i16 = 1
-        # How many connections may wait for the first process to accept them.
-        const BACKLOG: i32 = 128
-        const ADDRESS_BYTES: u32 = 16
-        const ATTEMPTS_PER_SECOND: usize = 10
-        const RETRY_MICROSECONDS: u32 = 100000
-        # The longest wait `poll` takes, in milliseconds: the most an `i32` holds.
-        const MOST_MILLISECONDS: u64 = 2147483647
+        # A new socket for `medium`, for a connection with the process of rank `peer` where it will reach one.
+        def opened(medium: Medium, peer: u32) -> i32 error[Faults::Fault]:
+            created: i32 = Platform::socket_opened() if medium == Medium.Network else Platform::local_socket_opened()
+            raise Faults::Fault.SocketRefused(peer, SystemErrors::last_error()) if created < 0
+            created
 
-        # No socket, and the fault that kept it from opening.
-        def refused(fault: Faults::Fault) -> Opened:
-            Opened{socket: -1, fault: fault}
+        # Why no listener could be bound to `endpoint`: a path another process bound first, or the system refused.
+        def listen_fault(endpoint: Endpoint) -> Faults::Fault:
+            Faults::Fault.Occupied if endpoint.medium == Medium.Local and SystemErrors::address_taken() else Faults::Fault.ListenRefused(SystemErrors::last_error())
 
-        # `socket` where `fault` is none; else `socket` closed and the fault.
-        def kept(socket: i32, fault: Faults::Fault) -> Opened:
-            return Opened{socket: socket, fault: fault} if Faults::succeeded(fault)
-            release(socket)
-            refused(fault)
-
-        # Turns on the option `option` of `socket` at `level`, and returns what the system returned.
-        def set_flag(socket: i32, level: i32, option: i32) -> i32:
-            enabled: i32 = 1
-            set_number_option(socket, level, option, &enabled, 4)
-
-        # Makes a write to a closed connection fail on systems where that is an option of the socket.
-        def refuse_broken_pipe_signal(socket: i32) -> i32:
-            set_flag(socket, Platform::socket_level(), Platform::no_broken_pipe_signal()) if Platform::no_broken_pipe_signal() != 0 else 0
+        # Whether a process listens at `address`, rather than having stopped and left its file there.
+        def answered(address: Platform::LocalAddress) -> bool:
+            probe: i32 = Platform::local_socket_opened()
+            after_closing[bool](probe, probe >= 0 and Platform::connected_locally(probe, address))
 
         """
-        `socket` set up as every connection of the transport is: small
-        messages sent at once, sends and receives bounded by `timeout`, and no
-        broken-pipe signal. A socket that cannot be set up is closed.
+        Binds `socket` to `endpoint` and listens there: whether the system
+        agreed. The connections a listener takes start with its refusal of the
+        broken-pipe signal and, on a Unix-domain socket, its room for large
+        messages, so a connection that closed before it was taken has them
+        too.
         """
-        def configured(socket: i32, timeout: Sockets::Seconds) -> Opened:
-            fault: Faults::Fault =
+        def bound_to(socket: i32, endpoint: Endpoint) -> bool:
+            return Platform::address_reused(socket) and Platform::broken_pipes_refused(socket) and Platform::bound(socket, endpoint.network) and Platform::listening(socket) if endpoint.medium == Medium.Network
+            Platform::removed(endpoint.local)
+            Platform::broken_pipes_refused(socket) and Platform::buffers_widened(socket, LOCAL_BUFFER_BYTES) and Platform::bound_locally(socket, endpoint.local) and Platform::listening(socket)
+
+        """
+        Sets `socket` up as every connection of the transport is: sends and
+        receives bounded by `timeout`, and no broken-pipe signal; over the
+        network small messages are sent at once, and a Unix-domain socket gets
+        room for large ones. A connection whose other end has closed already,
+        which macOS will not set up, is left as it is: what was sent on it can
+        still be read without waiting, and the next send reports the close. A
+        socket that cannot be set up otherwise is closed.
+        """
+        def configured(socket: i32, medium: Medium, timeout: Sockets::Seconds, peer: u32) -> void error[Faults::Fault]:
+            failure: i32 =
                 set_up: bool =
-                    limit: Platform::TimeValue = Platform::time_value(timeout)
-                    set_flag(socket, Platform::TCP_LEVEL, Platform::NO_DELAY) == 0 and set_time_option(socket, Platform::socket_level(), Platform::send_timeout(), &limit, size_of(Platform::TimeValue).u32()) == 0 and set_time_option(socket, Platform::socket_level(), Platform::receive_timeout(), &limit, size_of(Platform::TimeValue).u32()) == 0 and refuse_broken_pipe_signal(socket) == 0
-                Faults::none() if set_up else Faults::from_system(Faults::Kind.SocketRefused, Faults::UNKNOWN_PEER)
-            kept(socket, fault)
+                    carried: bool = Platform::without_delay(socket) if medium == Medium.Network else Platform::buffers_widened(socket, LOCAL_BUFFER_BYTES)
+                    carried and Platform::timeouts_set(socket, timeout) and Platform::broken_pipes_refused(socket)
+                0 if set_up else SystemErrors::last_error()
+            raise after_closing[Faults::Fault](socket, Faults::Fault.SocketRefused(peer, failure)) if failure != 0 and not Platform::hung_up(socket)
 
-        # One attempt to reach `address`, where the process of rank `peer` listens.
-        def attempted(address: Platform::SocketAddress, peer: u32, timeout: Sockets::Seconds) -> Opened:
-            created: i32 = open_socket(Platform::INTERNET, Platform::STREAM, 0)
-            return refused(Faults::from_system(Faults::Kind.SocketRefused, peer)) if created < 0
-            joined_to(created, connect(created, &address, ADDRESS_BYTES), peer, timeout)
+        # One attempt to reach `endpoint`, where the process of rank `peer` listens, with a socket set up before it connects; a refused attempt closes its socket.
+        def attempted(endpoint: Endpoint, peer: u32, timeout: Sockets::Seconds) -> Attempt error[Faults::Fault]:
+            created: i32 = try opened(endpoint.medium, peer)
+            try configured(created, endpoint.medium, timeout, peer)
+            reached: bool = Platform::connected(created, endpoint.network) if endpoint.medium == Medium.Network else Platform::connected_locally(created, endpoint.local)
+            Attempt{socket: created, number: 0} if reached else after_closing[Attempt](created, Attempt{socket: -1, number: SystemErrors::last_error()})
 
-        # `created` set up, where `connect` returned `status` zero for it; else `created` closed and the fault.
-        def joined_to(created: i32, status: i32, peer: u32, timeout: Sockets::Seconds) -> Opened:
-            return kept(created, Faults::from_system(Faults::Kind.ConnectTimedOut, peer)) if status != 0
-            configured(created, timeout)
-
-        # The connection `accept` gives `listener` once `poll` returned `ready` for it, set up as every connection is.
-        def taken(listener: i32, ready: i32, timeout: Sockets::Seconds) -> Opened:
-            return refused(Faults::from_system(Faults::Kind.AcceptFailed, Faults::UNKNOWN_PEER)) if ready < 0
-            return refused(Faults::of(Faults::Kind.AcceptTimedOut, Faults::UNKNOWN_PEER)) if ready == 0
-            arrival(accept(listener, 0, 0), timeout)
-
-        # The connection `accept` returned as `arrived`, set up, or the fault where there is none.
-        def arrival(arrived: i32, timeout: Sockets::Seconds) -> Opened:
-            return refused(Faults::from_system(Faults::Kind.AcceptFailed, Faults::UNKNOWN_PEER)) if arrived < 0
-            configured(arrived, timeout)
-
-        # Whether the last failed call was interrupted by a signal, and so is simply made again.
-        def interrupted() -> bool:
-            Platform::last_error() == Platform::INTERRUPTED
-
-        # How many of `poll`'s results say a connection waits on `listener`: zero once `timeout` seconds pass first, negative on failure.
-        def ready_within(listener: i32, timeout: Sockets::Seconds) -> i32:
-            milliseconds: i32 =
-                wanted: u64 = timeout.u64() * 1000
-                (wanted if wanted < MOST_MILLISECONDS else MOST_MILLISECONDS).i32()
-            # A signal that interrupts the wait starts it again.
-            while true |ready: i32 = -1| -> ready:
-                ready <-
-                    entry: mutable PollEntry = PollEntry{descriptor: listener, events: READABLE, returned: 0}
-                    poll(&entry, 1, milliseconds)
-                break ready if ready >= 0 or Platform::last_error() != Platform::INTERRUPTED
-
-        # The fault of a send or a receive that failed with the system's number `number`: a timeout, or a failure of `kind`.
-        def transfer_fault(kind: Faults::Kind, peer: u32, number: i32) -> Faults::Fault:
-            return Faults::of(Faults::Kind.TimedOut, peer) if number == Platform::would_block()
-            Faults::with_number(kind, peer, number)
+        # Waits until a connection reaches `listener`, for at most `timeout` seconds; a timeout is a fault that names `peer`.
+        def awaited(listener: i32, timeout: Sockets::Seconds, peer: u32) -> void error[Faults::Fault]:
+            ready: i32 =
+                milliseconds: i32 = Platform::milliseconds_in(timeout)
+                # A signal that interrupts the wait starts it again.
+                while true |ready: i32 = -1| -> ready:
+                    ready <-
+                        entry: mutable Platform::PollEntry = Platform::watched(listener, Platform::readable())
+                        Platform::polled_one(&entry, milliseconds)
+                    break ready if ready >= 0 or not SystemErrors::interrupted()
+            raise Faults::Fault.AcceptFailed(SystemErrors::last_error()) if ready < 0
+            raise Faults::Fault.TimedOut(peer) if ready == 0

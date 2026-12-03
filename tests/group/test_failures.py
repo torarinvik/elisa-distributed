@@ -20,9 +20,15 @@ class JoiningTest(unittest.TestCase):
         self.assertRegex(str(outcomes[0]), r"a process joined as one of 3 processes, but this group has 2")
 
     def test_two_processes_cannot_claim_one_rank(self):
-        port = free_port()
-        outcomes = in_threads(3, lambda rank: ProcessGroup(min(rank, 1), 3, port=port, timeout=2))
-        self.assertRegex(str(outcomes[0]), r"two processes claimed rank 1")
+        """Over TCP rank 0 finds out when both greet it; on one machine the second finds the first listening at its
+        ring socket's path, and stops before it greets rank 0."""
+        for unix_sockets in (False, True):
+            with self.subTest(unix_sockets=unix_sockets):
+                port = free_port()
+                outcomes = in_threads(3, lambda rank: ProcessGroup(min(rank, 1), 3, port=port, timeout=2,
+                                                                   unix_sockets=unix_sockets))
+                self.assertTrue(any("two processes claimed rank 1" in str(outcome) for outcome in outcomes),
+                                outcomes)
 
     def test_arguments_are_checked_before_connecting(self):
         for arguments, pattern in (((2, 2), "rank must lie"), ((0, 0), "size must be at least 1"),
@@ -34,11 +40,14 @@ class JoiningTest(unittest.TestCase):
 
 
 class DisagreementTest(unittest.TestCase):
+    """Run by processes of one machine, which meet through Unix-domain sockets."""
+    UNIX_SOCKETS = True
+
     def joined(self, size, work):
         port = free_port()
 
         def run(rank):
-            with ProcessGroup(rank, size, port=port, timeout=TIMEOUT) as group:
+            with ProcessGroup(rank, size, port=port, timeout=TIMEOUT, unix_sockets=self.UNIX_SOCKETS) as group:
                 return work(group)
 
         return in_threads(size, run)
@@ -66,6 +75,11 @@ class DisagreementTest(unittest.TestCase):
     def test_a_broadcast_root_must_be_a_rank(self):
         with ProcessGroup(0, 1, port=free_port()) as group, self.assertRaisesRegex(ValueError, "root must be a rank"):
             group.broadcast_bytes(b"x", root=1)
+
+
+class DisagreementOverTcpTest(DisagreementTest):
+    """The same disagreements over TCP, as processes of several machines meet."""
+    UNIX_SOCKETS = False
 
 
 if __name__ == "__main__":

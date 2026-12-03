@@ -1,0 +1,89 @@
+"""
+Where a group's processes find each other. Over the network, rank 0
+listens on the group's port, and every process on a ring port of its own,
+which the system picks. When every process runs on one machine, they meet
+through Unix-domain sockets instead, which carry bytes between processes of
+one machine several times faster than TCP. Each such socket's path starts
+with a prefix every process is given, such as /tmp/elisa-501-29500: rank 0
+listens at the prefix followed by `-star`, and each process's ring listener
+at the prefix followed by `-ring-` and its rank, so every process knows
+where every other listens.
+"""
+
+module Meeting:
+    public:
+        # The longest prefix a path may start with: room for the longest name that follows it, `-ring-` and a rank of ten digits.
+        const LONGEST_PREFIX: usize = 87
+
+        """
+        How a group's processes reach each other: rank 0's IPv4 address and
+        the group's port, kept as `Platform` keeps them, and the prefix of the
+        paths of their Unix-domain sockets, `prefix_length` bytes long, or
+        empty where they meet over the network.
+        """
+        struct Point:
+            host: u32
+            port: u16
+            prefix: Platform::LocalAddress
+            prefix_length: usize
+
+        def point(host: u32, port: u16, prefix: view[u8]) -> Point:
+            requires prefix.len <= LONGEST_PREFIX
+            Point{host: host, port: port, prefix: with_bytes(Platform::local_address(), 0, prefix), prefix_length: prefix.len}
+
+        # What carries the group's connections.
+        def medium_of(point: Point) -> Sockets::Medium:
+            Sockets::Medium.Local if point.prefix_length > 0 else Sockets::Medium.Network
+
+        # Where rank 0 listens for the other processes to join.
+        def star_listener(point: Point) -> Sockets::Endpoint:
+            return Sockets::network_endpoint(0, point.port) if point.prefix_length == 0
+            Sockets::local_endpoint(with_text(point.prefix, point.prefix_length, "-star"))
+
+        # Where the other processes reach rank 0 to join.
+        def star(point: Point) -> Sockets::Endpoint:
+            return Sockets::network_endpoint(point.host, point.port) if point.prefix_length == 0
+            star_listener(point)
+
+        # Where the process of rank `rank` listens for its left-hand neighbour: over the network, on a port the system picks.
+        def ring_listener(point: Point, rank: u32) -> Sockets::Endpoint:
+            return Sockets::network_endpoint(0, 0) if point.prefix_length == 0
+            Sockets::local_endpoint(ring_path(point, rank))
+
+        # Where the left-hand neighbour reaches the process of rank `rank`: over the network, at the address and port rank 0 told it.
+        def ring_neighbour(point: Point, rank: u32, host: u32, port: u16) -> Sockets::Endpoint:
+            return Sockets::network_endpoint(host, port) if point.prefix_length == 0
+            Sockets::local_endpoint(ring_path(point, rank))
+
+    private:
+        const RING_NAME: sview = "-ring-"
+
+        # The path of the ring listener of the process of rank `rank`.
+        def ring_path(point: Point, rank: u32) -> Platform::LocalAddress:
+            with_number(with_text(point.prefix, point.prefix_length, RING_NAME), point.prefix_length + RING_NAME.len, rank)
+
+        # `address` with `text` written into its path from `offset` on.
+        def with_text(address: Platform::LocalAddress, offset: usize, text: sview) -> Platform::LocalAddress:
+            requires offset + text.len <= Platform::LONGEST_PATH
+            for index in 0..<text.len |written: Platform::LocalAddress = address| -> written:
+                written.path[offset + index] <- text[index]
+
+        # As `with_text`, for bytes.
+        def with_bytes(address: Platform::LocalAddress, offset: usize, bytes: view[u8]) -> Platform::LocalAddress:
+            requires offset + bytes.len <= Platform::LONGEST_PATH
+            for index in 0..<bytes.len |written: Platform::LocalAddress = address| -> written:
+                written.path[offset + index] <- bytes[index]
+
+        # `address` with `value` written into its path in decimal from `offset` on.
+        def with_number(address: Platform::LocalAddress, offset: usize, value: u32) -> Platform::LocalAddress:
+            requires offset + 10 <= Platform::LONGEST_PATH
+            digits: usize = digits_in(value)
+            for position in 0..<digits |written: Platform::LocalAddress = address, rest: u32 = value| -> written:
+                written.path[offset + digits - 1 - position] <- (rest % 10).u8() + 48
+                rest <- rest / 10
+
+        # How many decimal digits `value` has.
+        def digits_in(value: u32) -> usize:
+            while rest > 0 |count: usize = 1, rest: u32 = value / 10| -> count:
+                count <- count + 1
+                rest <- rest / 10

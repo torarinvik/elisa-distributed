@@ -9,43 +9,43 @@ Every process must call the same collectives in the same order, with the
 same sizes. A message that does not match stops the call with a fault that
 says what arrived.
 
-The star suits the small messages a population exchanges, and joining
-faster transports later: rank 0 moves every byte, so a large tensor takes
-as long as the group has processes.
+The star suits small messages: rank 0 moves every byte, so a large sum
+takes as long as the group has processes. `Ring` sums large ones, after
+`agreed` has checked on the star that every process passes the same size.
 """
 
 module Collectives:
     public:
-        # This process's rank, and its connections, each under the rank of the process at its other end.
+        # This process's rank, and its star's connections, each under the rank of the process at its other end.
         struct Group:
             rank: u32
             sockets: view[i32]
 
         # Returns once every process of the group has called it.
-        def barrier(group: Group) -> Faults::Fault can[Unsafe.PointerCast]:
+        def barrier(group: Group) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
             requires group.rank.usize() < group.sockets.len
-            arrived: Faults::Fault = arrived_at_hub(group, Wire::Operation.Barrier)
-            arrived if Faults::failed(arrived) else broadcast_as(group, Wire::Operation.Barrier, 0, 0, 0)
+            try arrived_at_hub(group, Wire::Operation.Barrier)
+            try broadcast_as(group, Wire::Operation.Barrier, 0, 0, 0)
 
         # Gives every process the bytes `values` holds on rank `root`; every process passes a view of the same length.
-        def broadcast(group: Group, root: u32, values: mutable view[u8]) -> Faults::Fault can[Unsafe.PointerCast]:
+        def broadcast(group: Group, root: u32, values: mutable view[u8]) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
             requires root.usize() < group.sockets.len
-            broadcast_as(group, Wire::Operation.Broadcast, root, Memory::start_of[u8](values), values.len)
+            try broadcast_as(group, Wire::Operation.Broadcast, root, Memory::start_of[u8](values), values.len)
 
         """
         Puts every process's `local` bytes into rank 0's `gathered`, rank after
         rank, where rank `r` sends `lengths[r]` bytes. Only rank 0's
         `gathered` is written.
         """
-        def gather(group: Group, local: view[u8], gathered: mutable view[u8], lengths: view[u64]) -> Faults::Fault can[Unsafe.PointerCast]:
+        def gather(group: Group, local: view[u8], gathered: mutable view[u8], lengths: view[u64]) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
             requires lengths.len == group.sockets.len
-            gathered_as(group, Wire::Operation.Gather, local, gathered, lengths)
+            try gathered_as(group, Wire::Operation.Gather, local, gathered, lengths)
 
         # As `gather`, and then every process's `gathered` holds what rank 0's does.
-        def all_gather(group: Group, local: view[u8], gathered: mutable view[u8], lengths: view[u64]) -> Faults::Fault can[Unsafe.PointerCast]:
+        def all_gather(group: Group, local: view[u8], gathered: mutable view[u8], lengths: view[u64]) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
             requires lengths.len == group.sockets.len
-            fault: Faults::Fault = gathered_as(group, Wire::Operation.AllGather, local, gathered, lengths)
-            fault if Faults::failed(fault) else broadcast_as(group, Wire::Operation.AllGather, 0, Memory::start_of[u8](gathered), gathered.len)
+            try gathered_as(group, Wire::Operation.AllGather, local, gathered, lengths)
+            try broadcast_as(group, Wire::Operation.AllGather, 0, Memory::start_of[u8](gathered), gathered.len)
 
         """
         Replaces each of `values` by its sum over every process. Rank 0 adds
@@ -53,31 +53,47 @@ module Collectives:
         total, so the sums are the same bits everywhere. Rank 0 receives each
         other process's values into `arrivals`, which has room for as many.
         """
-        def all_reduce_sum(group: Group, values: mutable view[f64], arrivals: mutable view[f64]) -> Faults::Fault can[Unsafe.PointerCast]:
+        def all_reduce_sum[Element](group: Group, values: mutable view[Element], arrivals: mutable view[Element]) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
             requires group.rank != 0 or arrivals.len == values.len
-            fault: Faults::Fault = summed_on_hub(group, values, arrivals)
-            fault if Faults::failed(fault) else broadcast_as(group, Wire::Operation.AllReduce, 0, Memory::start_of[f64](values), Memory::bytes_of[f64](values))
+            try summed_on_hub[Element](group, values, arrivals)
+            try broadcast_as(group, Wire::Operation.AllReduce, 0, Memory::start_of[Element](values), Memory::bytes_of[Element](values))
+
+        """
+        Checks that every process passes `count` bytes to the sum that
+        follows. Each sends its count to rank 0, which tells every process the
+        first rank whose count differs from its own, if any; then every
+        process stops with the same fault, rather than some of them waiting on
+        neighbours that stopped.
+        """
+        def agreed(group: Group, count: u64) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
+            requires group.rank.usize() < group.sockets.len
+            verdict: Verdict = try verdict_of(group, count)
+            raise Faults::Fault.WrongLength(verdict.peer.u32(), verdict.expected, verdict.found) if verdict.peer != Faults::UNKNOWN_PEER.u64()
 
     private:
+        # What rank 0 found when it compared every process's count with its own: the first rank whose count differs, or no rank, and the two counts.
+        struct Verdict layout(c):
+            peer: u64
+            expected: u64
+            found: u64
+
         # Rank 0 hears an empty message of `operation` from every other process, which sends one.
-        def arrived_at_hub(group: Group, operation: Wire::Operation) -> Faults::Fault can[Unsafe.PointerCast]:
-            return Wire::sent(group.sockets[0], 0, operation, 0, 0) if group.rank != 0
-            for peer in 1..<group.sockets.len |fault: Faults::Fault = Faults::none()| -> fault:
-                fault <- Wire::received(group.sockets[peer], peer.u32(), operation, 0, 0)
-                break fault if Faults::failed(fault)
+        def arrived_at_hub(group: Group, operation: Wire::Operation) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
+            return try Wire::sent(group.sockets[0], 0, operation, 0, 0) if group.rank != 0
+            for peer in 1..<group.sockets.len:
+                try Wire::received(group.sockets[peer], peer.u32(), operation, 0, 0)
 
         """
         Rank 0's `local` bytes go to the start of `gathered`, and every other
         rank's follow from rank 1 up, rank `r`'s `lengths[r]` bytes after all
         of the ranks below it. Every other rank sends its bytes to rank 0.
         """
-        def gathered_as(group: Group, operation: Wire::Operation, local: view[u8], gathered: mutable view[u8], lengths: view[u64]) -> Faults::Fault can[Unsafe.PointerCast]:
+        def gathered_as(group: Group, operation: Wire::Operation, local: view[u8], gathered: mutable view[u8], lengths: view[u64]) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
             requires lengths.len == group.sockets.len
-            return Wire::sent(group.sockets[0], 0, operation, Memory::start_of[u8](local), local.len) if group.rank != 0
+            return try Wire::sent(group.sockets[0], 0, operation, Memory::start_of[u8](local), local.len) if group.rank != 0
             copy_into(gathered, local)
-            for peer in 1..<group.sockets.len |offset: usize = local.len, fault: Faults::Fault = Faults::none()| -> fault:
-                fault <- Wire::received(group.sockets[peer], peer.u32(), operation, Memory::start_of[u8](gathered) + offset, lengths[peer].usize())
-                break fault if Faults::failed(fault)
+            for peer in 1..<group.sockets.len |offset: usize = local.len|:
+                try Wire::received(group.sockets[peer], peer.u32(), operation, Memory::start_of[u8](gathered) + offset, lengths[peer].usize())
                 offset <- offset + lengths[peer].usize()
 
         """
@@ -85,36 +101,52 @@ module Collectives:
         other than 0 sends them to rank 0, which passes them on to every other
         process.
         """
-        def broadcast_as(group: Group, operation: Wire::Operation, root: u32, data: uintptr, count: usize) -> Faults::Fault can[Unsafe.PointerCast]:
-            return sent_to_others(group, operation, data, count, root) if group.rank == root and root == 0
-            return Wire::sent(group.sockets[0], 0, operation, data, count) if group.rank == root
-            return Wire::received(group.sockets[0], 0, operation, data, count) if group.rank != 0
-            fault: Faults::Fault = Wire::received(group.sockets[root.usize()], root, operation, data, count)
-            fault if Faults::failed(fault) else sent_to_others(group, operation, data, count, root)
+        def broadcast_as(group: Group, operation: Wire::Operation, root: u32, data: uintptr, count: usize) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
+            return try sent_to_others(group, operation, data, count, root) if group.rank == root and root == 0
+            return try Wire::sent(group.sockets[0], 0, operation, data, count) if group.rank == root
+            return try Wire::received(group.sockets[0], 0, operation, data, count) if group.rank != 0
+            try Wire::received(group.sockets[root.usize()], root, operation, data, count)
+            try sent_to_others(group, operation, data, count, root)
 
         # Rank 0 sends the `count` bytes at `data` to every process but itself and the one of rank `skipped`.
-        def sent_to_others(group: Group, operation: Wire::Operation, data: uintptr, count: usize, skipped: u32) -> Faults::Fault can[Unsafe.PointerCast]:
-            for peer in 1..<group.sockets.len |fault: Faults::Fault = Faults::none()| -> fault:
-                fault <- Wire::sent(group.sockets[peer], peer.u32(), operation, data, count) if peer.u32() != skipped else fault
-                break fault if Faults::failed(fault)
+        def sent_to_others(group: Group, operation: Wire::Operation, data: uintptr, count: usize, skipped: u32) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
+            for peer in 1..<group.sockets.len:
+                if peer.u32() != skipped:
+                    try Wire::sent(group.sockets[peer], peer.u32(), operation, data, count)
 
         """
         Rank 0's `values` become every process's sum, added in rank order, with
         each other process's values received into `arrivals` first; every
         other rank sends its values to rank 0.
         """
-        def summed_on_hub(group: Group, values: mutable view[f64], arrivals: mutable view[f64]) -> Faults::Fault can[Unsafe.PointerCast]:
-            return Wire::sent(group.sockets[0], 0, Wire::Operation.AllReduce, Memory::start_of[f64](values), Memory::bytes_of[f64](values)) if group.rank != 0
-            for peer in 1..<group.sockets.len |fault: Faults::Fault = Faults::none()| -> fault:
-                fault <- Wire::received(group.sockets[peer], peer.u32(), Wire::Operation.AllReduce, Memory::start_of[f64](arrivals), Memory::bytes_of[f64](arrivals))
-                break fault if Faults::failed(fault)
-                add_into(values, arrivals)
+        def summed_on_hub[Element](group: Group, values: mutable view[Element], arrivals: mutable view[Element]) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
+            return try Wire::sent(group.sockets[0], 0, Wire::Operation.AllReduce, Memory::start_of[Element](values), Memory::bytes_of[Element](values)) if group.rank != 0
+            for peer in 1..<group.sockets.len:
+                try Wire::received(group.sockets[peer], peer.u32(), Wire::Operation.AllReduce, Memory::start_of[Element](arrivals), Memory::bytes_of[Element](arrivals))
+                for position in 0..<values.len:
+                    values[position] <- values[position] + arrivals[position]
 
-        # Adds each of `addends` to the value in the same place of `values`.
-        def add_into(values: mutable view[f64], addends: view[f64]) -> void:
-            requires addends.len == values.len
-            for position in 0..<values.len:
-                values[position] <- values[position] + addends[position]
+        # Every process's copy of rank 0's verdict on the counts that every process passed as `count`.
+        def verdict_of(group: Group, count: u64) -> Verdict error[Faults::Fault] can[Unsafe.PointerCast]:
+            verdict: mutable Verdict = try (counts_compared(group, count) if group.rank == 0 else count_told(group, count))
+            try broadcast_as(group, Wire::Operation.RingAllReduce, 0, Memory::address_of[Verdict](&verdict), size_of(Verdict))
+            verdict
+
+        # Rank 0 hears every other process's count and finds the first that differs from its own `count`.
+        def counts_compared(group: Group, count: u64) -> Verdict error[Faults::Fault] can[Unsafe.PointerCast]:
+            for peer in 1..<group.sockets.len |verdict: Verdict = Verdict{peer: Faults::UNKNOWN_PEER.u64(), expected: count, found: count}| -> verdict:
+                found: u64 =
+                    heard: mutable u64 = 0
+                    try Wire::received(group.sockets[peer], peer.u32(), Wire::Operation.RingAllReduce, Memory::address_of[u64](&heard), size_of(u64))
+                    heard
+                verdict <- Verdict{peer: peer.u64(), expected: count, found: found} if found != count and verdict.peer == Faults::UNKNOWN_PEER.u64() else verdict
+
+        # Every other rank tells rank 0 its count, and holds no verdict until rank 0 sends one.
+        def count_told(group: Group, count: u64) -> Verdict error[Faults::Fault] can[Unsafe.PointerCast]:
+            _ =
+                told: u64 = count
+                try Wire::sent(group.sockets[0], 0, Wire::Operation.RingAllReduce, Memory::address_of[u64](&told), size_of(u64))
+            Verdict{peer: Faults::UNKNOWN_PEER.u64(), expected: count, found: count}
 
         # Copies `source` to the start of `destination`.
         def copy_into(destination: mutable view[u8], source: view[u8]) -> void:

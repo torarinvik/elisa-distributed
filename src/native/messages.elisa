@@ -6,10 +6,6 @@ byte, so C and Python can read it as a string.
 
 module Messages:
     public:
-        # One where `fault` is none, an entry point's success; else `failure`.
-        def reported(message: mutable view[u8], fault: Faults::Fault) -> i32 can[Unsafe.PointerCast]:
-            1 if Faults::succeeded(fault) else failure(message, fault)
-
         # Writes what `fault` says into `message` and returns zero, an entry point's failure.
         def failure(message: mutable view[u8], fault: Faults::Fault) -> i32 can[Unsafe.PointerCast]:
             finish(message, described(message, fault))
@@ -25,47 +21,54 @@ module Messages:
 
         # Writes the sentence `fault` says from the start of `message`, and returns where it ends.
         def described(message: mutable view[u8], fault: Faults::Fault) -> usize can[Unsafe.PointerCast]:
-            match fault.kind:
-                Faults::Kind.Nothing: append(message, 0, "nothing failed")
-                Faults::Kind.SocketRefused: with_system(message, append(message, 0, "the system would not set up a socket"), fault)
-                Faults::Kind.ListenRefused: with_system(message, append(message, 0, "rank 0 could not listen on the group's port, which another process may hold"), fault)
-                Faults::Kind.AcceptFailed: with_system(message, append(message, 0, "rank 0 could not take a connection"), fault)
-                Faults::Kind.AcceptTimedOut: arrivals(message, fault)
-                Faults::Kind.ConnectTimedOut: with_system(message, append(message, 0, "could not reach rank 0 before the timeout"), fault)
-                Faults::Kind.SendFailed: with_system(message, append(message, with_peer(message, append(message, 0, "sending to "), fault.peer), " failed"), fault)
-                Faults::Kind.ReceiveFailed: with_system(message, append(message, with_peer(message, append(message, 0, "receiving from "), fault.peer), " failed"), fault)
-                Faults::Kind.TimedOut: append(message, with_peer(message, 0, fault.peer), " did not answer before the timeout")
-                Faults::Kind.PeerClosed: append(message, with_peer(message, 0, fault.peer), " closed its connection, so it has probably stopped")
-                Faults::Kind.ForeignMessage: append(message, with_peer(message, 0, fault.peer), " sent bytes that are not a message of this transport")
-                Faults::Kind.WrongOperation: wrong_operation(message, fault)
-                Faults::Kind.WrongLength: wrong_length(message, fault)
-                Faults::Kind.WrongGroupSize: with_number(message, append(message, with_number(message, append(message, 0, "a process joined as one of "), fault.found), " processes, but this group has "), fault.expected)
-                Faults::Kind.RankOutOfRange: with_number(message, append(message, with_number(message, append(message, 0, "a process claimed rank "), fault.found), ", which a group of its size does not have: "), fault.expected)
-                Faults::Kind.RankTakenTwice: with_number(message, append(message, 0, "two processes claimed rank "), fault.found)
+            match fault:
+                Faults::Fault.SocketRefused(_, number): with_system(message, append(message, 0, "the system would not set up a socket"), number)
+                Faults::Fault.ListenRefused(number): with_system(message, append(message, 0, "rank 0 could not listen on the group's port, which another process may hold"), number)
+                Faults::Fault.RingRefused(number): with_system(message, append(message, 0, "this process could not open a port for its neighbour on the ring"), number)
+                Faults::Fault.Occupied: append(message, 0, "another process of this machine already listens where this process would")
+                Faults::Fault.AcceptFailed(number): with_system(message, append(message, 0, "this process could not take a connection"), number)
+                Faults::Fault.AcceptTimedOut(expected, found): arrivals(message, expected, found)
+                Faults::Fault.ConnectTimedOut(peer, number): with_system(message, append(message, with_peer(message, append(message, 0, "could not reach "), peer), " before the timeout"), number)
+                Faults::Fault.SendFailed(peer, number): with_system(message, append(message, with_peer(message, append(message, 0, "sending to "), peer), " failed"), number)
+                Faults::Fault.ReceiveFailed(peer, number): with_system(message, append(message, with_peer(message, append(message, 0, "receiving from "), peer), " failed"), number)
+                Faults::Fault.TimedOut(peer): append(message, with_peer(message, 0, peer), " did not answer before the timeout")
+                Faults::Fault.PeerClosed(peer): append(message, with_peer(message, 0, peer), " closed its connection, so it has probably stopped")
+                Faults::Fault.ForeignMessage(peer): append(message, with_peer(message, 0, peer), " sent bytes that are not a message of this transport")
+                Faults::Fault.WrongOperation(peer, expected, found): wrong_operation(message, peer, expected, found)
+                Faults::Fault.WrongLength(peer, expected, found): wrong_length(message, peer, expected, found)
+                Faults::Fault.WrongGroupSize(expected, found): with_number(message, append(message, with_number(message, append(message, 0, "a process joined as one of "), found), " processes, but this group has "), expected)
+                Faults::Fault.RankOutOfRange(expected, found): with_number(message, append(message, with_number(message, append(message, 0, "a process claimed rank "), found), ", which a group of its size does not have: "), expected)
+                Faults::Fault.RankTakenTwice(rank): with_number(message, append(message, 0, "two processes claimed rank "), rank)
+                Faults::Fault.WrongVersion(expected, found): wrong_version(message, expected, found)
+                Faults::Fault.WrongNeighbour(expected, found): append(message, with_number(message, append(message, with_number(message, append(message, 0, "rank "), found), " connected where this process waited for rank "), expected), ", its left-hand neighbour on the ring")
 
         # "only F of the E other processes connected ...".
-        def arrivals(message: mutable view[u8], fault: Faults::Fault) -> usize:
-            counted: usize = with_number(message, append(message, with_number(message, append(message, 0, "only "), fault.found), " of the "), fault.expected)
+        def arrivals(message: mutable view[u8], expected: u64, found: u64) -> usize:
+            counted: usize = with_number(message, append(message, with_number(message, append(message, 0, "only "), found), " of the "), expected)
             append(message, counted, " other processes connected to rank 0 before the timeout")
 
-        def wrong_operation(message: mutable view[u8], fault: Faults::Fault) -> usize:
-            named: usize = append(message, append(message, append(message, with_peer(message, 0, fault.peer), " is in "), Wire::name_of(fault.found)), " while this process is in ")
-            append(message, append(message, named, Wire::name_of(fault.expected)), "; every process must call the same collectives in the same order")
+        def wrong_operation(message: mutable view[u8], peer: u32, expected: u64, found: u64) -> usize:
+            named: usize = append(message, append(message, append(message, with_peer(message, 0, peer), " is in "), Wire::name_of(found)), " while this process is in ")
+            append(message, append(message, named, Wire::name_of(expected)), "; every process must call the same collectives in the same order")
 
-        def wrong_length(message: mutable view[u8], fault: Faults::Fault) -> usize:
-            counted: usize = with_number(message, append(message, with_number(message, append(message, with_peer(message, 0, fault.peer), " sent "), fault.found), " bytes where this process expected "), fault.expected)
+        def wrong_length(message: mutable view[u8], peer: u32, expected: u64, found: u64) -> usize:
+            counted: usize = with_number(message, append(message, with_number(message, append(message, with_peer(message, 0, peer), " sent "), found), " bytes where this process expected "), expected)
             append(message, counted, "; every process must pass the same sizes")
+
+        def wrong_version(message: mutable view[u8], expected: u64, found: u64) -> usize:
+            counted: usize = with_number(message, append(message, with_number(message, append(message, 0, "a process speaks version "), found), " of the transport's protocol while this process speaks version "), expected)
+            append(message, counted, "; every process of a group must run the same release of elisa-le-distributed")
 
         # Appends "rank N", or "a process that connected" where the rank is not known yet.
         def with_peer(message: mutable view[u8], offset: usize, peer: u32) -> usize:
             return append(message, offset, "a process that connected") if peer == Faults::UNKNOWN_PEER
             with_number(message, append(message, offset, "rank "), peer.u64())
 
-        # Appends ": <the system's description> (error N)" where the fault carries the system's number for a failure.
-        def with_system(message: mutable view[u8], offset: usize, fault: Faults::Fault) -> usize can[Unsafe.PointerCast]:
-            return offset if fault.error_number == 0
-            described: usize = append_c_text(message, append(message, offset, ": "), strerror(fault.error_number))
-            append(message, with_number(message, append(message, described, " (error "), fault.error_number.u64()), ")")
+        # Appends ": <the system's description> (error N)" where the system gave the number `number` for a failure.
+        def with_system(message: mutable view[u8], offset: usize, number: i32) -> usize can[Unsafe.PointerCast]:
+            return offset if number == 0
+            described: usize = append_c_text(message, append(message, offset, ": "), strerror(number))
+            append(message, with_number(message, append(message, described, " (error "), number.u64()), ")")
 
         # Appends `value` in decimal.
         def with_number(message: mutable view[u8], offset: usize, value: u64) -> usize:

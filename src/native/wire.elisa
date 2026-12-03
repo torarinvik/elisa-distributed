@@ -1,15 +1,26 @@
 """
 The messages a group's processes exchange. Every message is a header and
 then its bytes. The header says that the message belongs to this
-transport, which collective sent it and how many bytes follow, so a
-process that expects another message stops with a fault that says what
-arrived instead of reading the wrong bytes.
+transport, which step sent it and how many bytes follow, so a process that
+expects another message stops with a fault that says what arrived instead
+of reading the wrong bytes. Every number travels least significant byte
+first, as `Platform` explains.
+
+The first message each side of a new connection to rank 0 sends is a
+greeting: its bytes start with the version of the protocol the sender
+speaks. A process checks the version before anything else, so processes of
+different releases stop with a fault that names both versions, whatever
+else changed between them.
 """
 
 module Wire:
     public:
-        # What sent a message: joining a group, or one of the collectives.
+        # The version of the protocol this transport speaks. Version 1 had no greetings.
+        const VERSION: u32 = 2
+
+        # What sent a message: a step of joining the group, or one of the collectives.
         const enum Operation of u32:
+            # A process joining the group greets rank 0, and rank 0 greets it back.
             Hello = 1
             Welcome = 2
             Barrier = 3
@@ -17,25 +28,76 @@ module Wire:
             Gather = 5
             AllGather = 6
             AllReduce = 7
+            RingAllReduce = 8
+            # A process tells its right-hand neighbour on the ring which rank it is.
+            RingHello = 9
+            # Rank 0 tells a process where its right-hand neighbour on the ring listens.
+            Neighbour = 10
 
-        # Sends the `count` bytes at `data` to the process of rank `peer` on `socket`, as a message of `operation`.
-        def sent(socket: i32, peer: u32, operation: Operation, data: uintptr, count: usize) -> Faults::Fault can[Unsafe.PointerCast]:
-            fault: Faults::Fault =
-                header: Header = Header{magic: MAGIC, operation: operation.u32(), length: count.u64()}
-                Sockets::sent(socket, peer, Memory::address_of[Header](&header), size_of(Header))
-            fault if Faults::failed(fault) else Sockets::sent(socket, peer, data, count)
+        """
+        Sends the `count` bytes at `data` to the process of rank `peer` on
+        `socket`, as a message of `operation`. Where that process has closed
+        its connection, the message it sent before it closed, if any, says
+        why: it was in another collective.
+        """
+        def sent(socket: i32, peer: u32, operation: Operation, data: uintptr, count: usize) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
+            catch message_sent(socket, peer, operation, data, count):
+                value: pass
+                Faults::Fault.PeerClosed(_): try explained(socket, peer, operation)
+                error fault: raise fault
 
         """
         Receives a message of `operation` from the process of rank `peer` on
         `socket` into the `count` bytes at `data`. A message of another
         operation, or with another number of bytes, is a fault.
         """
-        def received(socket: i32, peer: u32, operation: Operation, data: uintptr, count: usize) -> Faults::Fault can[Unsafe.PointerCast]:
-            fault: Faults::Fault =
-                header: mutable Header = Header{magic: 0, operation: 0, length: 0}
-                arrived: Faults::Fault = Sockets::received(socket, peer, Memory::address_of[Header](&header), size_of(Header))
-                arrived if Faults::failed(arrived) else checked(header, peer, operation, count)
-            fault if Faults::failed(fault) else Sockets::received(socket, peer, data, count)
+        def received(socket: i32, peer: u32, operation: Operation, data: uintptr, count: usize) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
+            _ =
+                header: Header = try header_from(socket, peer)
+                try checked(header, peer, operation, count.u64())
+            try Sockets::received(socket, peer, data, count)
+
+        # Sends a greeting of `operation`: this process's version, then the `count` bytes at `data`.
+        def greeted(socket: i32, peer: u32, operation: Operation, data: uintptr, count: usize) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
+            _ =
+                greeting: Greeting = Greeting{header: Header{magic: MAGIC, operation: operation.u32(), length: (VERSION_BYTES + count).u64()}, version: VERSION}
+                try Sockets::sent(socket, peer, Memory::address_of[Greeting](&greeting), GREETING_BYTES)
+            try Sockets::sent(socket, peer, data, count)
+
+        """
+        Receives a greeting of `operation` from the process of rank `peer` into
+        the `count` bytes at `data`. The sender's version is checked before the
+        greeting's length, since another version may greet with other bytes.
+        """
+        def greeting_received(socket: i32, peer: u32, operation: Operation, data: uintptr, count: usize) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
+            _ =
+                header: Header = try header_from(socket, peer)
+                try opened(header, peer, operation)
+                raise Faults::Fault.WrongLength(peer, (VERSION_BYTES + count).u64(), header.length) if header.length < VERSION_BYTES.u64()
+                try version_checked(socket, peer)
+                try checked(header, peer, operation, (VERSION_BYTES + count).u64())
+            try Sockets::received(socket, peer, data, count)
+
+        """
+        Sends `outgoing` to one process while receiving `incoming` from
+        another, each a message of `operation` with its header, waiting at
+        most `milliseconds` at a time for either connection.
+        """
+        def swapped(operation: Operation, outgoing: Exchange::Transfer, incoming: Exchange::Transfer, milliseconds: i32) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
+            try headers_swapped(operation, outgoing, incoming, milliseconds)
+            try Exchange::exchanged(outgoing, incoming, milliseconds)
+
+        """
+        Sends the header of `outgoing`, a message of `operation`, while
+        receiving that of `incoming`, and checks that the one received names
+        `operation` and `incoming`'s length. The messages' bytes follow.
+        """
+        def headers_swapped(operation: Operation, outgoing: Exchange::Transfer, incoming: Exchange::Transfer, milliseconds: i32) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
+            arriving: mutable Header = Header{magic: 0, operation: 0, length: 0}
+            _ =
+                leaving: Header = Header{magic: MAGIC, operation: operation.u32(), length: outgoing.count.u64()}
+                try Exchange::exchanged(Exchange::Transfer{..outgoing, data: Memory::address_of[Header](&leaving), count: size_of(Header)}, Exchange::Transfer{..incoming, data: Memory::address_of[Header](&arriving), count: size_of(Header)}, milliseconds)
+            try checked(arriving, incoming.peer, operation, incoming.count.u64())
 
         # The operation numbered `number`, as a sentence names it: "rank 1 is in <name>".
         def name_of(number: u64) -> sview:
@@ -47,11 +109,37 @@ module Wire:
                 5: "a gather"
                 6: "an all-gather"
                 7: "an all-reduce"
+                8: "a ring all-reduce"
+                9: "the step that joins the ring"
+                10: "the step that joins the ring"
                 _: "a message of no known collective"
 
     private:
+        # Sends a message of `operation`: its header, then the `count` bytes at `data`.
+        def message_sent(socket: i32, peer: u32, operation: Operation, data: uintptr, count: usize) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
+            _ =
+                header: Header = Header{magic: MAGIC, operation: operation.u32(), length: count.u64()}
+                try Sockets::sent(socket, peer, Memory::address_of[Header](&header), size_of(Header))
+            try Sockets::sent(socket, peer, data, count)
+
+        """
+        Raises why the process of rank `peer` closed `socket` while this
+        process sent it a message of `operation`: the header of a message of
+        another operation that it sent before it closed, or simply that it
+        closed. The connection is closed, so reading what is left of it never
+        waits.
+        """
+        def explained(socket: i32, peer: u32, operation: Operation) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
+            _ =
+                header: Header = try header_from(socket, peer)
+                try opened(header, peer, operation)
+            raise Faults::Fault.PeerClosed(peer)
+
         # "ELDT" read as a little-endian number: the first four bytes of every message.
         const MAGIC: u32 = 0x54444C45
+        # The bytes of a version number, and of a greeting's header and version together.
+        const VERSION_BYTES: usize = 4
+        const GREETING_BYTES: usize = 20
 
         # What comes before a message's bytes, the same on every supported system.
         struct Header layout(c):
@@ -59,9 +147,31 @@ module Wire:
             operation: u32
             length: u64
 
+        # A greeting's header and its sender's version. C pads it to 24 bytes, of which 20 are sent.
+        struct Greeting layout(c):
+            header: Header
+            version: u32
+
+        # The header of the next message from the process of rank `peer` on `socket`.
+        def header_from(socket: i32, peer: u32) -> Header error[Faults::Fault] can[Unsafe.PointerCast]:
+            header: mutable Header = Header{magic: 0, operation: 0, length: 0}
+            try Sockets::received(socket, peer, Memory::address_of[Header](&header), size_of(Header))
+            header
+
+        # Receives the version of the protocol the process of rank `peer` speaks, and checks that it is this process's.
+        def version_checked(socket: i32, peer: u32) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
+            version: u32 =
+                spoken: mutable u32 = 0
+                try Sockets::received(socket, peer, Memory::address_of[u32](&spoken), VERSION_BYTES)
+                spoken
+            raise Faults::Fault.WrongVersion(VERSION.u64(), version.u64()) if version != VERSION
+
+        # No fault where `header` starts a message of this transport, sent by `operation`, from the process of rank `peer`.
+        def opened(header: Header, peer: u32, operation: Operation) -> void error[Faults::Fault]:
+            raise Faults::Fault.ForeignMessage(peer) if header.magic != MAGIC
+            raise Faults::Fault.WrongOperation(peer, operation.u32().u64(), header.operation.u64()) if header.operation != operation.u32()
+
         # No fault where `header` starts a message of `operation` with `count` bytes from the process of rank `peer`.
-        def checked(header: Header, peer: u32, operation: Operation, count: usize) -> Faults::Fault:
-            return Faults::mismatch(Faults::Kind.ForeignMessage, peer, MAGIC.u64(), header.magic.u64()) if header.magic != MAGIC
-            return Faults::mismatch(Faults::Kind.WrongOperation, peer, operation.u32().u64(), header.operation.u64()) if header.operation != operation.u32()
-            return Faults::mismatch(Faults::Kind.WrongLength, peer, count.u64(), header.length) if header.length != count.u64()
-            Faults::none()
+        def checked(header: Header, peer: u32, operation: Operation, count: u64) -> void error[Faults::Fault]:
+            try opened(header, peer, operation)
+            raise Faults::Fault.WrongLength(peer, count, header.length) if header.length != count

@@ -1,11 +1,15 @@
 """The processes that train together, and the collectives they call on each other."""
 from array import array
-from ctypes import c_double, c_int, c_uint8, c_uint64, create_string_buffer
+from ctypes import c_double, c_float, c_int, c_uint8, c_uint64, create_string_buffer
+import ipaddress
 import json
 from math import ceil
 from operator import index
+import os
 import socket
 import struct
+import sys
+import tempfile
 from threading import Lock
 
 from ._environment import DEFAULT_PORT, placement_from_environment
@@ -17,6 +21,14 @@ _MESSAGE_BYTES = 1024
 DEFAULT_TIMEOUT = 1800.0
 # How a length crosses between processes: eight bytes, little-endian.
 _LENGTH = struct.Struct("<Q")
+# From this many bytes on, `all_reduce_sum_into` passes a sum round the ring rather than through rank 0: below it,
+# the star's single round trip beats the ring's 2 × (size − 1) steps.
+RING_THRESHOLD = 64 * 1024
+_SUM_METHODS = ("auto", "star", "ring")
+# The longest start of a Unix-domain socket's path the transport takes: room for the names it adds to it.
+_LONGEST_SOCKET_PREFIX = 87
+# The numbers a sum adds, by their buffer format: the C type and the suffix of the transport's entry points.
+_NUMBERS = {"f": (c_float, "f32"), "d": (c_double, "f64")}
 
 
 class GroupError(RuntimeError):
@@ -35,21 +47,44 @@ def _bytes_in(data):
     return (c_uint8 * len(data)).from_buffer_copy(data) if len(data) else None
 
 
+def _socket_prefix(host, port):
+    """The start of the paths of the Unix-domain sockets that the processes of a group at `host` and `port` meet
+    through, or nothing where they meet over TCP: where `host` is not a loopback address, so that some process
+    may run on another machine, on Windows, and where the folder for temporary files has too long a path. The
+    user's number and the port make the paths differ between groups of this machine."""
+    if sys.platform == "win32" or not ipaddress.ip_address(host).is_loopback:
+        return b""
+    prefix = os.fsencode(os.path.join(tempfile.gettempdir(), f"elisa-{os.getuid()}-{port}"))
+    return prefix if len(prefix) <= _LONGEST_SOCKET_PREFIX else b""
+
+
 class ProcessGroup:
     """This process's place among `size` processes that train together, and the collectives they share.
 
     The process of rank 0 listens on `port` at `address`, which every other
     process connects to, so the group forms a star with rank 0 at its
-    centre. Every process must call the same collectives in the same order;
+    centre. Every process also connects to the next rank's process, the last
+    to rank 0, which forms a ring for large sums. Processes on machines of
+    different operating systems and processors join alike; each checks that
+    the others speak its version of the protocol. Every process must call
+    the same collectives in the same order;
     one that calls another, or passes another size, makes each of them
     raise GroupError rather than mix their data up. A collective waits at
     most `timeout` seconds for any one message.
+
+    When `address` is a loopback address, such as 127.0.0.1, every process
+    runs on this machine, and the processes connect through Unix-domain
+    sockets in the folder for temporary files rather than through TCP: they
+    carry bytes between processes of one machine several times faster. The
+    processes must then run as one user, who owns that folder.
+    `unix_sockets=False` keeps them on TCP. Windows groups always use TCP.
 
     `ProcessGroup.from_environment()` takes the rank, size, address and port
     that a launcher put in the environment.
     """
 
-    def __init__(self, rank, size, address="127.0.0.1", port=DEFAULT_PORT, *, timeout=DEFAULT_TIMEOUT):
+    def __init__(self, rank, size, address="127.0.0.1", port=DEFAULT_PORT, *, timeout=DEFAULT_TIMEOUT,
+                 unix_sockets=True):
         rank, size, port = index(rank), index(size), index(port)
         if size < 1 or not 0 <= rank < size:
             raise ValueError(f"rank must lie from 0 below size, and size must be at least 1; found {rank} of {size}")
@@ -58,22 +93,30 @@ class ProcessGroup:
         if not timeout > 0:
             raise ValueError("timeout must be a positive number of seconds")
         self._rank, self._size, self._lock = rank, size, Lock()
+        self._timeout = max(1, ceil(timeout))
+        # The star's connections, one per rank, and the ring's, from the left-hand neighbour and to the right-hand one.
         self._sockets = (c_int * size)(*([-1] * size))
+        self._ring = (c_int * 2)(-1, -1)
         self._open = False
-        host = socket.gethostbyname(address).encode("ascii")
+        host = socket.gethostbyname(address)
+        prefix = _socket_prefix(host, port) if unix_sockets else b""
+        self._unix_sockets = bool(prefix) and size > 1
         message = create_string_buffer(_MESSAGE_BYTES)
-        if not transport().elisa_group_connect(rank, host, len(host), port, max(1, ceil(timeout)), self._sockets, size,
+        places = (c_uint64 * size)()
+        if not transport().elisa_group_connect(rank, host.encode("ascii"), len(host), port, prefix, len(prefix),
+                                               self._timeout, self._sockets, size, self._ring, 2, places, size,
                                                message, len(message)):
-            transport().elisa_group_close(self._sockets, size)
+            self._closed_connections()
             raise GroupError(self._described(message))
         self._open = True
 
     @classmethod
-    def from_environment(cls, *, timeout=DEFAULT_TIMEOUT, environment=None):
+    def from_environment(cls, *, timeout=DEFAULT_TIMEOUT, environment=None, unix_sockets=True):
         """The group that RANK, WORLD_SIZE, MASTER_ADDR and MASTER_PORT describe, or a group of this process alone
         where they are unset."""
         placement = placement_from_environment(environment)
-        return cls(placement.rank, placement.size, placement.address, placement.port, timeout=timeout)
+        return cls(placement.rank, placement.size, placement.address, placement.port, timeout=timeout,
+                   unix_sockets=unix_sockets)
 
     @property
     def rank(self):
@@ -82,6 +125,11 @@ class ProcessGroup:
     @property
     def size(self):
         return self._size
+
+    @property
+    def unix_sockets(self):
+        """Whether the processes meet through Unix-domain sockets, rather than over TCP."""
+        return self._unix_sockets
 
     @property
     def is_root(self):
@@ -106,7 +154,7 @@ class ProcessGroup:
         """Close this process's connections. The other processes see them close."""
         with self._lock:
             if self._open:
-                transport().elisa_group_close(self._sockets, self._size)
+                self._closed_connections()
                 self._open = False
 
     def barrier(self):
@@ -143,13 +191,51 @@ class ProcessGroup:
         return self._split(self._gathered(data, counts, "elisa_group_all_gather"), counts)
 
     def all_reduce_sum(self, values):
-        """Each of `values` summed over every process, the same bits on every process: rank 0 adds the processes'
-        values in rank order. Every process passes as many values."""
+        """Each of `values` summed over every process in FP64, as a tuple, the same bits on every process. Every
+        process passes as many values."""
         totals = array("d", values)
-        sums = (c_double * len(totals)).from_buffer(totals) if len(totals) else None
-        arrivals = (c_double * len(totals))() if len(totals) and self.is_root else None
-        self._called("elisa_group_all_reduce_sum", *_view(sums), *_view(arrivals))
+        self.all_reduce_sum_into(totals)
         return tuple(totals)
+
+    def all_reduce_sum_into(self, buffer, *, method="auto"):
+        """Replace each number in `buffer` by its sum over every process, the same bits on every process, and
+        return `buffer`.
+
+        `buffer` holds FP32 or FP64 numbers in writable, contiguous memory:
+        an `array.array` of type "f" or "d", or any other object with such a
+        buffer, such as a NumPy array. Every process passes as many numbers,
+        of the same type.
+
+        `method` picks the route. "star" adds every process's numbers on rank
+        0, in rank order, and sends the totals back: one round trip, but rank
+        0 moves every byte. "ring" passes the numbers round the ring in
+        2 × (size − 1) steps that each move 1/size of them, so each process
+        moves about twice the buffer, however many processes there are.
+        "auto", the default, takes the ring from RING_THRESHOLD bytes on.
+        Each route adds every number in a fixed order, so runs of a group of
+        the same size give the same bits; the two orders differ, so the two
+        routes may differ in the last bits.
+        """
+        if method not in _SUM_METHODS:
+            raise ValueError(f"method must be one of {', '.join(_SUM_METHODS)}, not {method!r}")
+        view = memoryview(buffer)
+        kind = view.format.lstrip("@=<")
+        if kind not in _NUMBERS or view.readonly or not view.c_contiguous:
+            raise TypeError("buffer must hold FP32 or FP64 numbers in writable, contiguous memory, such as "
+                            "array('f') or array('d')")
+        if self._size == 1:
+            return buffer
+        number, suffix = _NUMBERS[kind]
+        count = view.nbytes // view.itemsize
+        values = (number * count).from_buffer(view) if count else None
+        if method == "ring" or (method == "auto" and view.nbytes >= RING_THRESHOLD):
+            scratch = (number * -(-count // self._size))() if count else None
+            self._called(f"elisa_group_ring_sum_{suffix}", self._ring, 2, self._timeout, *_view(values),
+                         *_view(scratch))
+        else:
+            arrivals = (number * count)() if count and self.is_root else None
+            self._called(f"elisa_group_star_sum_{suffix}", *_view(values), *_view(arrivals))
+        return buffer
 
     def broadcast_object(self, value=None, *, root=0):
         """Every process's copy of `value`, which JSON can hold, as rank `root` passed it."""
@@ -198,6 +284,10 @@ class ProcessGroup:
             if not getattr(transport(), entry)(self._rank, self._sockets, self._size, *arguments, message,
                                                len(message)):
                 raise GroupError(self._described(message))
+
+    def _closed_connections(self):
+        transport().elisa_group_close(self._sockets, self._size)
+        transport().elisa_group_close(self._ring, 2)
 
     def _described(self, message):
         return f"rank {self._rank} of {self._size}: {message.value.decode(errors='replace')}"

@@ -1,0 +1,119 @@
+"""
+A sum over the ring of connections. Each process holds a connection to the
+process of the next rank, its right-hand neighbour, and one from the
+process of the rank before, its left-hand neighbour; rank 0 sits to the
+right of the last rank.
+
+The values are cut into as many chunks as the group has processes, chunk
+`c` starting at rank `c`. In the first half of the sum, at each step every
+process passes one chunk's running sum to the right, and adds its own
+values to the chunk that arrives from the left. After one step fewer than
+the group has processes, every process holds one chunk's total. In the
+second half every process passes the totals on to the right, until every
+process holds all of them.
+
+Every process sends and receives about twice the values' bytes in all,
+however many processes the group has, and all of them move bytes at the
+same time, where the star moves every byte through rank 0. Each chunk is
+added in a fixed order, from the rank it is numbered by rightwards round
+the ring, so every process ends with the same bits, run after run, for a
+group of the same size.
+"""
+
+module Ring:
+    public:
+        # A process's place on the ring: its rank, and the size of its group.
+        struct Seat:
+            rank: u32
+            size: u32
+
+        # This process's place on the ring, its connections from the left-hand neighbour and to the right-hand one, and how long it waits for either.
+        struct Links:
+            seat: Seat
+            left: i32
+            right: i32
+            milliseconds: i32
+
+        # The rank of the process to the right of `seat`: the next rank, or rank 0 after the last.
+        def right_of(seat: Seat) -> u32:
+            requires seat.rank < seat.size
+            (seat.rank + 1) % seat.size
+
+        # The rank of the process to the left of `seat`: the rank before, or the last rank before rank 0.
+        def left_of(seat: Seat) -> u32:
+            requires seat.rank < seat.size
+            (seat.rank + seat.size - 1) % seat.size
+
+        # How many values the scratch of a sum of `count` values over `size` processes needs room for: its longest chunk.
+        def chunk_room(count: usize, size: u32) -> usize:
+            requires size > 0
+            (count + size.usize() - 1) / size.usize()
+
+        """
+        Replaces each of `values` by its sum over every process of the ring.
+        Every process passes the same number of values, and lends `scratch`,
+        with room for `chunk_room` of them, to receive running sums into.
+        """
+        def all_reduce_sum[Element](links: Links, values: mutable view[Element], scratch: mutable view[Element]) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
+            requires links.seat.rank < links.seat.size and scratch.len >= chunk_room(values.len, links.seat.size)
+            for step in 0..<(links.seat.size - 1).usize():
+                try scattered[Element](links, values, scratch, chunk_behind(values.len, links.seat, step), chunk_behind(values.len, links.seat, step + 1))
+            for step in 0..<(links.seat.size - 1).usize():
+                try gathered[Element](links, values, chunk_behind(values.len, links.seat, step + links.seat.size.usize() - 1), chunk_behind(values.len, links.seat, step))
+
+    private:
+        # One of the chunks a sum's values are cut into: where it starts, and how many values it holds.
+        struct Chunk:
+            start: usize
+            count: usize
+
+        # Chunk `chunk` of `count` values cut among `size` processes. The first `count % size` chunks hold one value more than the rest.
+        def chunk_of(count: usize, size: usize, chunk: usize) -> Chunk:
+            requires size > 0 and chunk < size
+            Chunk{start: chunk * (count / size) + (chunk if chunk < count % size else count % size), count: count / size + (1 if chunk < count % size else 0)}
+
+        # The chunk numbered `distance` below the rank of `seat`, counted round the ring, of `count` values cut among the seat's group.
+        def chunk_behind(count: usize, seat: Seat, distance: usize) -> Chunk:
+            requires seat.rank < seat.size
+            chunk_of(count, seat.size.usize(), (seat.rank.usize() + seat.size.usize() - distance % seat.size.usize()) % seat.size.usize())
+
+        # The bytes of `chunk` of `values`, on their way through `socket` to or from the process of rank `peer`.
+        def part_of[Element](socket: i32, peer: u32, values: view[Element], chunk: Chunk) -> Exchange::Transfer can[Unsafe.PointerCast]:
+            Exchange::Transfer{socket: socket, peer: peer, data: Memory::start_of[Element](values) + chunk.start * size_of(Element), count: chunk.count * size_of(Element)}
+
+        # How many values of an arriving chunk are added at a time: each part is added as soon as it is whole, while the rest is on its way.
+        const PART_VALUES: usize = 262144
+
+        # How many parts a chunk of `count` values is added in: one at least, so that a step with no values to add still sends its own.
+        def parts_in(count: usize) -> usize:
+            (count + PART_VALUES - 1) / PART_VALUES if count > 0 else 1
+
+        # Part `part` of a chunk of `count` values, counted from the chunk's start: `PART_VALUES` of them, or what is left for the last part.
+        def part_of_chunk(count: usize, part: usize) -> Chunk:
+            requires part < parts_in(count)
+            Chunk{start: part * PART_VALUES, count: PART_VALUES if count - part * PART_VALUES > PART_VALUES else count - part * PART_VALUES}
+
+        """
+        A step of the first half: sends the running sum of chunk `leaving` to
+        the right, receives that of chunk `arriving` from the left into
+        `scratch`, and adds this process's values to it. Each part of the
+        arriving chunk is added as soon as it has arrived, while the
+        connections carry the rest; the last waits until this process's own
+        chunk has left too.
+        """
+        def scattered[Element](links: Links, values: mutable view[Element], scratch: mutable view[Element], leaving: Chunk, arriving: Chunk) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
+            requires scratch.len >= arriving.count
+            outgoing: Exchange::Transfer = part_of[Element](links.right, right_of(links.seat), values, leaving)
+            incoming: Exchange::Transfer = part_of[Element](links.left, left_of(links.seat), scratch, Chunk{start: 0, count: arriving.count})
+            try Wire::headers_swapped(Wire::Operation.RingAllReduce, outgoing, incoming, links.milliseconds)
+            for part in 0..<parts_in(arriving.count) |progress: Exchange::Progress = Exchange::started()|:
+                whole: Chunk = part_of_chunk(arriving.count, part)
+                progress <-
+                    goal: Exchange::Progress = Exchange::finished(outgoing, incoming) if part + 1 == parts_in(arriving.count) else Exchange::Progress{sent: 0, received: (whole.start + whole.count) * size_of(Element)}
+                    try Exchange::advanced(outgoing, incoming, progress, goal, links.milliseconds)
+                for position in whole.start..<whole.start + whole.count:
+                    values[arriving.start + position] <- scratch[position] + values[arriving.start + position]
+
+        # A step of the second half: sends the total of chunk `leaving` to the right, and receives that of chunk `arriving` from the left in its place.
+        def gathered[Element](links: Links, values: mutable view[Element], leaving: Chunk, arriving: Chunk) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
+            try Wire::swapped(Wire::Operation.RingAllReduce, part_of[Element](links.right, right_of(links.seat), values, leaving), part_of[Element](links.left, left_of(links.seat), values, arriving), links.milliseconds)

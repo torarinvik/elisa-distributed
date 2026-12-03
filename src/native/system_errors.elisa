@@ -1,0 +1,110 @@
+"""
+What the operating system says went wrong in a call of the transport: the
+number of the last failure on this thread, and what some of those numbers
+mean. POSIX systems keep the number in `errno`, which each system's C
+library reaches through a function of its own, and number most failures
+alike; Windows keeps Winsock's own numbers, which `WSAGetLastError` gives.
+"""
+
+module SystemErrors:
+    public:
+        # Whether the last failed send or receive failed because its timeout passed, or because it would have had to wait.
+        def timed_out() -> bool:
+            last_error() == would_block() or last_error() == timeout_error()
+
+        # Whether a signal interrupted the last failed call, which is then simply made again.
+        def interrupted() -> bool:
+            last_error() == interruption()
+
+        # Whether the last failed send or receive failed only because it would have had to wait, or a signal interrupted it.
+        def would_wait() -> bool:
+            last_error() == would_block() or interrupted()
+
+        # Whether the last failed send or receive failed because the process at the other end had closed its connection.
+        def peer_gone() -> bool:
+            last_error() == broken_pipe() or last_error() == connection_reset()
+
+        # Whether the last failed bind failed because another socket is bound to the same address, or was creating the same Unix-domain socket's file at that moment.
+        def address_taken() -> bool:
+            last_error() == address_in_use() or last_error() == file_exists()
+
+        static if ELISA_TARGET_OS_WINDOWS:
+            # The number of the last failure of a Winsock call on this thread.
+            def last_error() -> i32:
+                windows_socket_error()
+
+        static else:
+            # The number of the last failure of a system call on this thread.
+            def last_error() -> i32:
+                error_location()[0]
+
+    private:
+        static if ELISA_TARGET_OS_WINDOWS:
+            # WSAEWOULDBLOCK, WSAETIMEDOUT, WSAEINTR, WSAESHUTDOWN, WSAECONNRESET and WSAEADDRINUSE.
+            def would_block() -> i32:
+                10035
+
+            def timeout_error() -> i32:
+                10060
+
+            def interruption() -> i32:
+                10004
+
+            def broken_pipe() -> i32:
+                10058
+
+            def connection_reset() -> i32:
+                10054
+
+            def address_in_use() -> i32:
+                10048
+
+            # Winsock reports a Unix-domain socket's path that exists as WSAEADDRINUSE too.
+            def file_exists() -> i32:
+                10048
+
+            @callconv(winapi)
+            @link_name(WSAGetLastError)
+            extern windows_socket_error() -> i32
+
+        static else:
+            # A send or a receive whose timeout passed fails as one that would have had to wait.
+            def timeout_error() -> i32:
+                would_block()
+
+            # EINTR, EPIPE and EEXIST.
+            def interruption() -> i32:
+                4
+
+            def broken_pipe() -> i32:
+                32
+
+            def file_exists() -> i32:
+                17
+
+        static if ELISA_TARGET_OS_MACOS or ELISA_TARGET_OS_FREEBSD:
+            # EAGAIN, ECONNRESET and EADDRINUSE.
+            def would_block() -> i32:
+                35
+
+            def connection_reset() -> i32:
+                54
+
+            def address_in_use() -> i32:
+                48
+
+            @link_name(__error)
+            extern error_location() -> i32&
+
+        static if ELISA_TARGET_OS_LINUX:
+            def would_block() -> i32:
+                11
+
+            def connection_reset() -> i32:
+                104
+
+            def address_in_use() -> i32:
+                98
+
+            @link_name(__errno_location)
+            extern error_location() -> i32&

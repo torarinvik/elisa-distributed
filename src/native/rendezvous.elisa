@@ -1,98 +1,181 @@
 """
 How a group's processes connect. Every process knows its rank, the size of
-the group, and the address and port where the process of rank 0 listens.
-Each other process connects there and says hello with its rank and the
-group's size; rank 0 checks both and welcomes it. The group then forms a
-star: rank 0 holds a connection to every other process, and every other
-process holds one to rank 0.
+the group, and where the process of rank 0 listens, as a `Meeting::Point`.
+
+Every process first listens for its left-hand neighbour on the ring: on a
+port of its own, which the system picks, or, where every process runs on
+one machine, at a Unix-domain socket's path. Each process but rank 0 then
+connects to rank 0, and the two greet each other with the version of the
+protocol they speak. The newcomer's greeting also says its rank, the
+group's size and its ring port, and rank 0 notes the address it connected
+from. Once every process has joined, rank 0 tells each one where its
+right-hand neighbour listens: the process of the next rank, or rank 0 for
+the last rank. Processes of one machine know that already from the paths.
+
+The group then holds two shapes of connection. In the star, rank 0 holds a
+connection to every other process, and every other process holds one to
+rank 0. In the ring, every process holds a connection to its right-hand
+neighbour and one from its left-hand neighbour. A group of one process
+needs neither.
 """
 
 module Rendezvous:
     public:
+        # Where the ring's connections lie in the view that holds them.
+        const LEFT: usize = 0
+        const RIGHT: usize = 1
+        const RING_LINKS: usize = 2
+
         """
         Connects this process, of rank `rank`, to its group, whose size is the
-        length of `sockets`, where rank 0 listens on `port` of `host`. Leaves in
-        `sockets` each connection under the rank of the process at its other
-        end, every other rank's for rank 0 and rank 0's for the others, and -1
-        everywhere else. On a fault the connections made so far stay in
-        `sockets` for the caller to close.
+        length of `sockets`, where rank 0 listens as `point` says. Leaves in
+        `sockets` the star's connections, each under the rank of the process
+        at its other end, and -1 everywhere else, and in `ring` the
+        connections to the left-hand and right-hand neighbours. Rank 0 notes
+        where each process's ring port lies in `places`. On a fault the
+        connections made so far stay in `sockets` and `ring` for the caller to
+        close.
         """
-        def joined(rank: u32, host: u32, port: u16, timeout: Sockets::Seconds, sockets: mutable view[i32]) -> Faults::Fault can[Unsafe.PointerCast, Thread.Sleep]:
-            requires rank.usize() < sockets.len
+        def joined(rank: u32, point: Meeting::Point, timeout: Sockets::Seconds, sockets: mutable view[i32], ring: mutable view[i32], places: mutable view[u64]) -> void error[Faults::Fault] can[Unsafe.PointerCast, Thread.Sleep]:
+            requires rank.usize() < sockets.len and ring.len == RING_LINKS and places.len == sockets.len
             for position in 0..<sockets.len:
                 sockets[position] <- -1
-            hosted(port, timeout, sockets) if rank == 0 else reached(rank, host, port, timeout, sockets)
+            ring[LEFT] <- -1
+            ring[RIGHT] <- -1
+            return if sockets.len == 1
+            own: Sockets::Endpoint = Meeting::ring_listener(point, rank)
+            listener: i32 = try ring_listener(own, rank)
+            defer function:
+                Sockets::listener_released(listener, own)
+            right: Place =
+                ring_port: u16 = 0 if Meeting::medium_of(point) == Sockets::Medium.Local else try Sockets::port_of(listener)
+                try (hosted(point, ring_port, timeout, sockets, places) if rank == 0 else reached(rank, point, ring_port, timeout, sockets))
+            try linked(Ring::Seat{rank: rank, size: sockets.len.u32()}, point, listener, right, timeout, ring)
 
     private:
-        # What a connecting process says first: its rank and the size of its group.
+        # What a joining process greets rank 0 with, after its version: its rank, the size of its group and its ring port.
         struct Hello layout(c):
             rank: u32
             size: u32
+            ring_port: u32
 
-        # What rank 0 heard from a process that connected: the rank it claims, or why it was turned away.
-        struct Heard:
+        # Where a process's ring port lies: its IPv4 address, or zero for rank 0's address as each process knows it, and the port.
+        struct Place layout(c):
+            host: u32
+            port: u32
+
+        # What a process tells its right-hand neighbour when it connects: its rank.
+        struct RingHello layout(c):
             rank: u32
-            fault: Faults::Fault
 
-        # Rank 0's part: listen, then accept and welcome every other process.
-        def hosted(port: u16, timeout: Sockets::Seconds, sockets: mutable view[i32]) -> Faults::Fault can[Unsafe.PointerCast]:
-            return Faults::none() if sockets.len == 1
-            listened(Sockets::listening(port), timeout, sockets)
-
-        # Accepts and welcomes every other process on `listener`, then closes it.
-        def listened(listener: Sockets::Opened, timeout: Sockets::Seconds, sockets: mutable view[i32]) -> Faults::Fault can[Unsafe.PointerCast]:
-            return listener.fault if Faults::failed(listener.fault)
-            closed_after(listener.socket, welcomed_all(listener.socket, timeout, sockets))
-
-        # Closes `socket` and hands on `fault`.
-        def closed_after(socket: i32, fault: Faults::Fault) -> Faults::Fault:
-            Sockets::release(socket)
-            fault
-
-        def welcomed_all(listener: i32, timeout: Sockets::Seconds, sockets: mutable view[i32]) -> Faults::Fault can[Unsafe.PointerCast]:
-            for arrival in 1..<sockets.len |fault: Faults::Fault = Faults::none()| -> fault:
-                fault <- welcomed(listener, timeout, sockets, arrival)
-                break fault if Faults::failed(fault)
+        # A listener at `own`, for the left-hand neighbour of this process, of rank `rank`, to connect to. Another process of this machine that listens there claimed the same rank.
+        def ring_listener(own: Sockets::Endpoint, rank: u32) -> i32 error[Faults::Fault]:
+            catch Sockets::listening(own):
+                value: value
+                Faults::Fault.ListenRefused(number): raise Faults::Fault.RingRefused(number)
+                Faults::Fault.Occupied: raise Faults::Fault.RankTakenTwice(rank.u64())
+                error fault: raise fault
 
         """
-        Accepts the `arrival`-th process to connect, checks its hello, keeps
-        its connection under the rank it claims, and welcomes it.
+        Rank 0's part: listen where `point` says, greet every process that
+        joins, then tell each where its right-hand neighbour listens. Returns
+        where rank 0's own right-hand neighbour, rank 1, listens. The group's
+        port is held while processes join even where they meet through
+        Unix-domain sockets, so that no other group of this machine takes the
+        same port, and with it the same paths.
         """
-        def welcomed(listener: i32, timeout: Sockets::Seconds, sockets: mutable view[i32], arrival: usize) -> Faults::Fault can[Unsafe.PointerCast]:
-            accepted: Sockets::Opened = Sockets::accepted(listener, timeout)
-            return arrivals_short(accepted.fault, sockets.len, arrival) if Faults::failed(accepted.fault)
-            heard: Heard = hello_from(accepted.socket, sockets)
-            if Faults::failed(heard.fault):
-                Sockets::release(accepted.socket)
-                return heard.fault
-            sockets[heard.rank.usize()] <- accepted.socket
-            Wire::sent(accepted.socket, heard.rank, Wire::Operation.Welcome, 0, 0)
+        def hosted(point: Meeting::Point, ring_port: u16, timeout: Sockets::Seconds, sockets: mutable view[i32], places: mutable view[u64]) -> Place error[Faults::Fault] can[Unsafe.PointerCast]:
+            held: i32 = try Sockets::listening(Sockets::network_endpoint(0, point.port))
+            defer function:
+                Sockets::release(held)
+            meeting: Sockets::Endpoint = Meeting::star_listener(point)
+            listener: i32 = held if meeting.medium == Sockets::Medium.Network else try Sockets::listening(meeting)
+            defer function:
+                if listener != held:
+                    Sockets::listener_released(listener, meeting)
+            places[0] <- number_of(Place{host: 0, port: ring_port.u32()})
+            for arrival in 1..<sockets.len:
+                try admitted(listener, meeting.medium, timeout, sockets, places, arrival)
+            for peer in 1..<sockets.len:
+                _ =
+                    right: Place = place_of(places[(peer + 1) % sockets.len])
+                    try Wire::sent(sockets[peer], peer.u32(), Wire::Operation.Neighbour, Memory::address_of[Place](&right), size_of(Place))
+            place_of(places[1])
 
-        # The hello of the process that connected on `socket`, checked against the group whose connections `sockets` holds.
-        def hello_from(socket: i32, sockets: view[i32]) -> Heard can[Unsafe.PointerCast]:
-            hello: mutable Hello = Hello{rank: 0, size: 0}
-            said: Faults::Fault = Wire::received(socket, Faults::UNKNOWN_PEER, Wire::Operation.Hello, Memory::address_of[Hello](&hello), size_of(Hello))
-            Heard{rank: hello.rank, fault: said if Faults::failed(said) else admitted(hello, sockets)}
+        """
+        Takes the `arrival`-th process to connect, greets it and hears its
+        greeting, and keeps its connection under the rank it claims and where
+        its ring port lies. A process that is turned away is disconnected.
+        """
+        def admitted(listener: i32, medium: Sockets::Medium, timeout: Sockets::Seconds, sockets: mutable view[i32], places: mutable view[u64], arrival: usize) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
+            arrived: Sockets::Arrival =
+                catch Sockets::accepted(listener, medium, timeout, Faults::UNKNOWN_PEER):
+                    value: value
+                    Faults::Fault.TimedOut(_): raise Faults::Fault.AcceptTimedOut((sockets.len - 1).u64(), (arrival - 1).u64())
+                    error fault: raise fault
+            hello: Hello =
+                catch introduced(arrived.socket, sockets):
+                    value: value
+                    error fault: raise Sockets::after_closing[Faults::Fault](arrived.socket, fault)
+            sockets[hello.rank.usize()] <- arrived.socket
+            places[hello.rank.usize()] <- number_of(Place{host: arrived.host, port: hello.ring_port})
 
-        # No fault where `hello` comes from a process of this group whose rank no other process holds.
-        def admitted(hello: Hello, sockets: view[i32]) -> Faults::Fault:
-            return Faults::mismatch(Faults::Kind.WrongGroupSize, Faults::UNKNOWN_PEER, sockets.len.u64(), hello.size.u64()) if hello.size.usize() != sockets.len
-            return Faults::mismatch(Faults::Kind.RankOutOfRange, Faults::UNKNOWN_PEER, sockets.len.u64(), hello.rank.u64()) if hello.rank == 0 or hello.rank.usize() >= sockets.len
-            return Faults::mismatch(Faults::Kind.RankTakenTwice, Faults::UNKNOWN_PEER, sockets.len.u64(), hello.rank.u64()) if sockets[hello.rank.usize()] >= 0
-            Faults::none()
+        # Greets the process that connected on `socket` and returns its greeting, checked against the group whose connections `sockets` holds.
+        def introduced(socket: i32, sockets: view[i32]) -> Hello error[Faults::Fault] can[Unsafe.PointerCast]:
+            try Wire::greeted(socket, Faults::UNKNOWN_PEER, Wire::Operation.Welcome, 0, 0)
+            hello: Hello =
+                heard: mutable Hello = Hello{rank: 0, size: 0, ring_port: 0}
+                try Wire::greeting_received(socket, Faults::UNKNOWN_PEER, Wire::Operation.Hello, Memory::address_of[Hello](&heard), size_of(Hello))
+                heard
+            raise Faults::Fault.WrongGroupSize(sockets.len.u64(), hello.size.u64()) if hello.size.usize() != sockets.len
+            raise Faults::Fault.RankOutOfRange(sockets.len.u64(), hello.rank.u64()) if hello.rank == 0 or hello.rank.usize() >= sockets.len
+            raise Faults::Fault.RankTakenTwice(hello.rank.u64()) if sockets[hello.rank.usize()] >= 0
+            hello
 
-        # A timed-out accept counts how many of the other processes connected; any other fault stays as it is.
-        def arrivals_short(fault: Faults::Fault, size: usize, arrival: usize) -> Faults::Fault:
-            match fault.kind:
-                Faults::Kind.AcceptTimedOut: Faults::mismatch(Faults::Kind.AcceptTimedOut, Faults::UNKNOWN_PEER, (size - 1).u64(), (arrival - 1).u64())
-                _: fault
+        """
+        The part of every rank but 0: connect to rank 0, greet it and hear its
+        greeting, then learn where the right-hand neighbour listens. Returns
+        that place, with rank 0's address put in where it is rank 0's own.
+        """
+        def reached(rank: u32, point: Meeting::Point, ring_port: u16, timeout: Sockets::Seconds, sockets: mutable view[i32]) -> Place error[Faults::Fault] can[Unsafe.PointerCast, Thread.Sleep]:
+            sockets[0] <- try Sockets::connected(Meeting::star(point), 0, timeout)
+            _ =
+                hello: Hello = Hello{rank: rank, size: sockets.len.u32(), ring_port: ring_port.u32()}
+                try Wire::greeted(sockets[0], 0, Wire::Operation.Hello, Memory::address_of[Hello](&hello), size_of(Hello))
+            try Wire::greeting_received(sockets[0], 0, Wire::Operation.Welcome, 0, 0)
+            right: Place =
+                told: mutable Place = Place{host: 0, port: 0}
+                try Wire::received(sockets[0], 0, Wire::Operation.Neighbour, Memory::address_of[Place](&told), size_of(Place))
+                told
+            Place{..right, host: right.host if right.host != 0 else point.host}
 
-        # The part of every rank but 0: connect to rank 0, say hello and wait to be welcomed.
-        def reached(rank: u32, host: u32, port: u16, timeout: Sockets::Seconds, sockets: mutable view[i32]) -> Faults::Fault can[Unsafe.PointerCast, Thread.Sleep]:
-            connected: Sockets::Opened = Sockets::connected(host, port, 0, timeout)
-            return connected.fault if Faults::failed(connected.fault)
-            sockets[0] <- connected.socket
-            said: Faults::Fault =
-                hello: Hello = Hello{rank: rank, size: sockets.len.u32()}
-                Wire::sent(connected.socket, 0, Wire::Operation.Hello, Memory::address_of[Hello](&hello), size_of(Hello))
-            said if Faults::failed(said) else Wire::received(connected.socket, 0, Wire::Operation.Welcome, 0, 0)
+        """
+        Connects to the right-hand neighbour, which listens at `right` over the
+        network, and tells it this process's rank; then takes the left-hand
+        neighbour's connection on `listener` and checks that it is that
+        neighbour's.
+        """
+        def linked(seat: Ring::Seat, point: Meeting::Point, listener: i32, right: Place, timeout: Sockets::Seconds, ring: mutable view[i32]) -> void error[Faults::Fault] can[Unsafe.PointerCast, Thread.Sleep]:
+            requires ring.len == RING_LINKS
+            ring[RIGHT] <- try Sockets::connected(Meeting::ring_neighbour(point, Ring::right_of(seat), right.host, right.port.u16()), Ring::right_of(seat), timeout)
+            _ =
+                hello: RingHello = RingHello{rank: seat.rank}
+                try Wire::sent(ring[RIGHT], Ring::right_of(seat), Wire::Operation.RingHello, Memory::address_of[RingHello](&hello), size_of(RingHello))
+            # From here on only the ring's sums use a link, sending and receiving at once, so no call on it may wait while the other link could move.
+            raise Faults::Fault.SocketRefused(Ring::right_of(seat), SystemErrors::last_error()) if not Platform::kept_from_waiting(ring[RIGHT])
+            ring[LEFT] <-
+                arrived: Sockets::Arrival = try Sockets::accepted(listener, Meeting::medium_of(point), timeout, Ring::left_of(seat))
+                arrived.socket
+            claimed: u32 =
+                hello: mutable RingHello = RingHello{rank: 0}
+                try Wire::received(ring[LEFT], Ring::left_of(seat), Wire::Operation.RingHello, Memory::address_of[RingHello](&hello), size_of(RingHello))
+                raise Faults::Fault.SocketRefused(Ring::left_of(seat), SystemErrors::last_error()) if not Platform::kept_from_waiting(ring[LEFT])
+                hello.rank
+            raise Faults::Fault.WrongNeighbour(Ring::left_of(seat).u64(), claimed.u64()) if claimed != Ring::left_of(seat)
+
+        # `place` as one number, its address above its port, for rank 0 to keep in memory the caller lends.
+        def number_of(place: Place) -> u64:
+            (place.host.u64() << 32) | place.port.u64()
+
+        def place_of(number: u64) -> Place:
+            Place{host: (number >> 32).u32(), port: (number & 4294967295).u32()}
