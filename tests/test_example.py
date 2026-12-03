@@ -5,9 +5,10 @@ import sys
 import unittest
 
 import elisa_latent_equilibrium
-from harness import REPOSITORY, TIMEOUT, environment, launched
+from harness import REPOSITORY, TIMEOUT, block_device, environment, launched
 
 EXAMPLE = REPOSITORY / "examples" / "distributed_ensemble.py"
+DATA_PARALLEL_EXAMPLE = REPOSITORY / "examples" / "data_parallel.py"
 # The core library's own example, in the checkout this test imports the library from.
 SINGLE_PROCESS_EXAMPLE = Path(elisa_latent_equilibrium.__file__).resolve().parents[2] / "examples" / "ensemble.py"
 
@@ -15,14 +16,35 @@ SINGLE_PROCESS_EXAMPLE = Path(elisa_latent_equilibrium.__file__).resolve().paren
 @unittest.skipUnless(SINGLE_PROCESS_EXAMPLE.exists(), "the core library's examples are not beside its sources")
 class ExampleTest(unittest.TestCase):
     def test_every_process_count_prints_what_one_process_prints(self):
-        alone = subprocess.run([sys.executable, str(SINGLE_PROCESS_EXAMPLE), "--device", "cpu"], env=environment(),
+        self.assert_prints_as_one_process("cpu", (2, 3))
+
+    @unittest.skipUnless(block_device() == "metal", "needs the core library's Metal backend")
+    def test_two_processes_on_metal_print_what_one_process_prints_on_metal(self):
+        self.assert_prints_as_one_process("metal", (2,))
+
+    def assert_prints_as_one_process(self, device, process_counts):
+        alone = subprocess.run([sys.executable, str(SINGLE_PROCESS_EXAMPLE), "--device", device], env=environment(),
                                capture_output=True, text=True, timeout=TIMEOUT * 6)
         self.assertEqual(alone.returncode, 0, alone.stderr)
-        for processes in (2, 3):
+        for processes in process_counts:
             with self.subTest(processes=processes):
-                finished = launched(processes, EXAMPLE, "--device", "cpu")
+                finished = launched(processes, EXAMPLE, "--device", device)
                 self.assertEqual(finished.returncode, 0, finished.stderr)
                 self.assertEqual(finished.stdout, alone.stdout)
+
+
+@unittest.skipUnless(block_device(), "block learning needs a GPU: build the core library's Metal, CUDA or ROCm backend")
+class DataParallelExampleTest(unittest.TestCase):
+    def test_two_processes_print_what_one_prints(self):
+        printed = []
+        for processes in (1, 2):
+            finished = launched(processes, DATA_PARALLEL_EXAMPLE, "--device", block_device())
+            self.assertEqual(finished.returncode, 0, finished.stderr)
+            printed.append(finished.stdout)
+        self.assertEqual(printed[1], printed[0])
+        losses = [float(line.split()[-1]) for line in printed[0].splitlines()]
+        self.assertEqual(len(losses), 5)
+        self.assertLess(losses[3], losses[0], "the training loss falls")
 
 
 if __name__ == "__main__":

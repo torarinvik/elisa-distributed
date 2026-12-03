@@ -44,6 +44,13 @@ def placement_from_environment(environment=None):
                      port=_number(environment, "MASTER_PORT", DEFAULT_PORT))
 
 
+def device_from_environment(default="cpu", environment=None):
+    """The device this process trains on: the one ELISA_DEVICE names, which `launch --devices` sets for each
+    process, or `default` where it is unset. A group's processes may each train on a device of their own."""
+    environment = os.environ if environment is None else environment
+    return environment.get("ELISA_DEVICE") or default
+
+
 def _number(environment, name, default=None):
     """The whole number the variable `name` holds, or `default` where it is unset."""
     if name not in environment:

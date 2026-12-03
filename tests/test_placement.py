@@ -1,7 +1,8 @@
 """Where a process stands in its group, from its environment, and which networks it trains."""
 import unittest
 
-from elisa_le_distributed import DEFAULT_PORT, Placement, placement_from_environment, shard_bounds
+from elisa_le_distributed import (DEFAULT_PORT, Placement, device_from_environment, placement_from_environment,
+                                  shard_bounds)
 
 
 class PlacementTest(unittest.TestCase):
@@ -11,6 +12,11 @@ class PlacementTest(unittest.TestCase):
     def test_a_launchers_variables_are_read(self):
         environment = {"RANK": "3", "WORLD_SIZE": "8", "LOCAL_RANK": "1", "MASTER_ADDR": "node-1", "MASTER_PORT": "4000"}
         self.assertEqual(placement_from_environment(environment), Placement(3, 8, 1, "node-1", 4000))
+
+    def test_the_device_is_named_by_the_launcher_or_defaults(self):
+        self.assertEqual(device_from_environment(environment={"ELISA_DEVICE": "cuda:1"}), "cuda:1")
+        self.assertEqual(device_from_environment("metal", environment={}), "metal")
+        self.assertEqual(device_from_environment(environment={"ELISA_DEVICE": ""}), "cpu")
 
     def test_misfits_are_explained(self):
         for environment, pattern in (({"RANK": "0"}, "WORLD_SIZE is missing"),

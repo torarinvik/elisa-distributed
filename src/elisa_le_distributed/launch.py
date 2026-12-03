@@ -5,16 +5,26 @@
 
 Each process runs the script with RANK, WORLD_SIZE, LOCAL_RANK,
 LOCAL_WORLD_SIZE, MASTER_ADDR and MASTER_PORT set, which
-`ProcessGroup.from_environment()` reads. Once a process fails, the others
-are stopped and the launcher exits with the failed process's status. On a
+`ProcessGroup.from_environment()` reads. With `--devices`, each process
+also finds the device it trains on in ELISA_DEVICE, which
+`device_from_environment()` reads:
+
+    python -m elisa_le_distributed.launch --processes 2 --devices cpu,metal train.py
+
+Once a process fails, the others
+are stopped and the launcher exits with the failed process's status. A
+launcher that is interrupted or terminated stops every process first. On a
 cluster, Slurm or Kubernetes starts the processes instead; the README says
 how.
 """
 import argparse
+from contextlib import contextmanager
 import os
+import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 # How long the processes that are still running get to stop once another has failed.
@@ -30,13 +40,40 @@ def main(arguments=None):
         _parser().error("name a script, or -m and a module, to run")
     command = [sys.executable, *target]
     port = options.port or _free_port()
-    processes = [subprocess.Popen(command, env=_environment(rank, options.processes, port, options.gpu_per_process))
+    processes = [subprocess.Popen(command, env=_environment(rank, options.processes, port, options.gpu_per_process,
+                                                            options.devices))
                  for rank in range(options.processes)]
     try:
-        return _waited(processes)
+        with _terminated_raises():
+            return _waited(processes)
     except KeyboardInterrupt:
         _stopped(processes)
-        return 130
+        return 128 + signal.SIGINT
+    except _Terminated:
+        _stopped(processes)
+        return 128 + signal.SIGTERM
+
+
+class _Terminated(Exception):
+    """The launcher was asked to stop with SIGTERM, as a job scheduler or `kill` asks."""
+
+
+@contextmanager
+def _terminated_raises():
+    """Within it, SIGTERM raises `_Terminated` rather than ending the launcher at once, so the launcher can stop
+    its processes first. A signal handler can only be set on the main thread; elsewhere it changes nothing."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    previous = signal.signal(signal.SIGTERM, _raise_terminated)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def _raise_terminated(number, frame):
+    raise _Terminated()
 
 
 def _parser():
@@ -45,6 +82,9 @@ def _parser():
     parser.add_argument("--processes", type=_positive, required=True, help="how many processes to start")
     parser.add_argument("--port", type=int, default=None,
                         help="the port rank 0 listens on; a free one by default")
+    parser.add_argument("--devices", type=_devices, default=None,
+                        help="the devices the processes train on, handed to them in turn through ELISA_DEVICE, such as "
+                             "cpu,metal or cuda:0,cuda:1")
     parser.add_argument("--gpu-per-process", action="store_true",
                         help="show each process only the GPU numbered by its rank, through CUDA_VISIBLE_DEVICES "
                              "and HIP_VISIBLE_DEVICES")
@@ -54,7 +94,7 @@ def _parser():
 
 
 # The launcher's options that take a value, and those that take none.
-_VALUED = ("--processes", "--port")
+_VALUED = ("--processes", "--port", "--devices")
 _FLAGS = ("--gpu-per-process", "-h", "--help")
 
 
@@ -80,6 +120,13 @@ def _positive(text):
     return value
 
 
+def _devices(text):
+    devices = [device.strip() for device in text.split(",")]
+    if not all(devices):
+        raise argparse.ArgumentTypeError("name the devices joined by commas, such as cpu,metal")
+    return devices
+
+
 def _free_port():
     """A port no process on this machine listens on now."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
@@ -87,12 +134,15 @@ def _free_port():
         return probe.getsockname()[1]
 
 
-def _environment(rank, size, port, gpu_per_process):
-    """The environment of the process of rank `rank`: this one's, with its place in the group added."""
+def _environment(rank, size, port, gpu_per_process, devices):
+    """The environment of the process of rank `rank`: this one's, with its place in the group, and its device where
+    `devices` lists them, added."""
     placed = dict(os.environ, RANK=str(rank), WORLD_SIZE=str(size), LOCAL_RANK=str(rank), LOCAL_WORLD_SIZE=str(size),
                   MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
     if gpu_per_process:
         placed.update(CUDA_VISIBLE_DEVICES=str(rank), HIP_VISIBLE_DEVICES=str(rank))
+    if devices:
+        placed["ELISA_DEVICE"] = devices[rank % len(devices)]
     return placed
 
 

@@ -45,6 +45,13 @@ def exercised(population, checkpoint):
                                                                         **DYNAMICS)]}
 
 
+def trained_twice(population):
+    """Each network's losses from two chunks of training and then a pass over the validation frames."""
+    (inputs, targets), validation, _ = data()
+    trained = [list(population.train(inputs, targets, eta=0.05, **DYNAMICS)) for _ in range(2)]
+    return trained + [list(population.evaluate(*validation, from_rest=True, repeat=HOLD, **DYNAMICS))]
+
+
 def evaluated(population):
     """Every network's loss on the validation frames, from rest."""
     _, validation, _ = data()

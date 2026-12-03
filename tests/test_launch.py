@@ -1,11 +1,14 @@
 """The launcher starts one process per rank, tells each its place, and stops them all once one fails."""
 import json
+import os
 from pathlib import Path
+import signal
+import sys
 import tempfile
 import time
 import unittest
 
-from harness import launched
+from harness import TIMEOUT, launched, started
 
 # Each process writes its place in the group to a file named after its rank.
 REPORT = ("import json, os, sys; "
@@ -23,12 +26,30 @@ class LaunchTest(unittest.TestCase):
         self.assertEqual({(place["WORLD_SIZE"], place["MASTER_ADDR"], place["MASTER_PORT"]) for place in places},
                          {("3", "127.0.0.1", places[0]["MASTER_PORT"])})
 
+    def test_each_process_is_handed_its_device_in_turn(self):
+        with tempfile.TemporaryDirectory() as folder:
+            report = ("import os, sys; "
+                      "open(os.path.join(sys.argv[1], os.environ['RANK']), 'w').write(os.environ['ELISA_DEVICE'])")
+            finished = launched(3, "-c", report, folder, options=("--devices", "cpu,metal"))
+            self.assertEqual(finished.returncode, 0, finished.stderr)
+            self.assertEqual([(Path(folder) / str(rank)).read_text() for rank in range(3)], ["cpu", "metal", "cpu"])
+
     def test_a_failure_stops_the_others_and_gives_its_status(self):
-        started = time.monotonic()
+        beginning = time.monotonic()
         finished = launched(2, "-c", "import os, sys, time; time.sleep(60) if os.environ['RANK'] == '1' else sys.exit(3)")
         self.assertEqual(finished.returncode, 3)
         self.assertIn("rank 0 exited with status 3", finished.stderr)
-        self.assertLess(time.monotonic() - started, 30)
+        self.assertLess(time.monotonic() - beginning, 30)
+
+    @unittest.skipIf(sys.platform == "win32", "Windows ends a process at once, with no signal it could catch")
+    def test_a_terminated_launcher_stops_its_processes_first(self):
+        with started(2, "-c", "import os, time; print(os.getpid(), flush=True); time.sleep(60)") as launcher:
+            processes = [int(launcher.stdout.readline()) for _ in range(2)]
+            launcher.terminate()
+            self.assertEqual(launcher.wait(TIMEOUT), 128 + signal.SIGTERM)
+        for process in processes:
+            with self.assertRaises(ProcessLookupError, msg=f"process {process} still runs"):
+                os.kill(process, 0)
 
     def test_a_module_runs_with_its_own_options(self):
         finished = launched(2, "-m", "json.tool", "--help")
