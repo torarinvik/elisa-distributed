@@ -2,54 +2,134 @@
 
 The transport is the part of this library that moves bytes between
 processes. It is written in Elisa, in `src/native/`, and compiled into a
-shared library (`_transport.dylib` on macOS, `_transport.so` on Linux). The
-Python class `ProcessGroup` loads it with `ctypes`.
+shared library: `_transport.dylib` on macOS, `_transport.dll` on Windows and
+`_transport.so` on Linux and FreeBSD. The Python class `ProcessGroup` loads
+it with `ctypes`.
 
 ## Design choices
 
-- **Plain TCP sockets.** The transport needs only the C library, so it runs
-  wherever Python and a C compiler do, with no MPI or NCCL to install.
-- **A star with rank 0 at its centre.** Every process holds one connection,
-  to rank 0, and rank 0 holds one to each of the others. All data passes
-  through rank 0.
-- **Results that do not depend on timing.** Rank 0 combines what it receives
-  in rank order, never in arrival order, so every run gives the same bits.
+- **Plain sockets.** Processes on different machines talk over TCP, and
+  processes of one machine through Unix-domain sockets, which carry their
+  bytes several times faster. The transport needs only the C library, and
+  Winsock on Windows, so it runs wherever Python and a C compiler do, with
+  no MPI or NCCL to install.
+- **Two shapes of connection.** A *star*, with rank 0 at its centre, carries
+  small messages: joining, barriers, broadcasts, gathers and small sums. A
+  *ring*, in which every process talks to the next rank's, carries large
+  sums, so that no process moves much more data than any other.
+- **Results that do not depend on timing.** Every sum adds its numbers in
+  an order fixed by the ranks, never by when messages arrive, so every run
+  gives the same bits, and every process gets the same bits.
+- **One wire format for every machine.** Numbers travel least significant
+  byte first, and processes check that they speak the same version of the
+  protocol when they meet, so machines of different processors and
+  operating systems can share a group.
 - **No allocation.** The caller lends every buffer the transport writes to,
   so the library has no allocator or runtime of its own.
 - **Errors that explain themselves.** A process that calls another
-  collective, passes another size or stops gets a message naming the
-  process and what went wrong, rather than wrong data or a hang.
+  collective, passes another size, speaks another version or stops gets a
+  message naming the process and what went wrong, rather than wrong data
+  or a hang. When a process finds that another has closed its connection,
+  it reads what that process sent before it closed, so a process that
+  finished another collective is named as being in it. In the code, each
+  step that can fail returns an Elisa error union, and the C entry points
+  turn a fault into that message.
 
 ## Joining a group
 
-1. Rank 0 listens on the group's port, on every network interface.
-2. Every other process connects to rank 0, retrying every 100 ms until it
+1. Every process listens for its left-hand neighbour on the ring, the
+   process of the rank before it: on a port of its own, which the system
+   picks, or at a Unix-domain socket's path when every process runs on one
+   machine (see [Processes of one machine](#processes-of-one-machine)).
+2. Rank 0 listens on the group's port, on every network interface.
+3. Every other process connects to rank 0, retrying every 100 ms until it
    gets through or the timeout passes.
-3. Each connecting process sends a *hello*: its rank and the size of the
-   group it believes it belongs to.
-4. Rank 0 checks each hello. It turns away a process that names another
+4. The two greet each other. Rank 0's greeting, the *welcome*, holds the
+   version of the protocol it speaks. The newcomer's, the *hello*, holds its
+   version, its rank, the size of the group it believes it belongs to and
+   its ring port. Each side checks the other's version first, and stops
+   with a fault naming both versions when they differ.
+5. Rank 0 checks each hello. It turns away a process that names another
    group size, a rank outside the group, or a rank another process has
-   already claimed.
-5. Once every rank has connected, rank 0 sends each of them a *welcome*,
-   and the group is ready.
+   already claimed. It notes the address the process connected from.
+6. Once every process has joined, rank 0 tells each one where its
+   right-hand neighbour listens: the address and ring port of the next
+   rank, and rank 0's own port for the last rank. Processes of one machine
+   already know, from the paths.
+7. Every process connects to its right-hand neighbour and says its rank,
+   then takes the connection of its left-hand neighbour and checks that
+   neighbour's rank. The group is ready.
 
 If the processes do not all connect within the timeout, rank 0 reports
-how many did, and the others report that they could not reach rank 0.
+how many did, and the others report that they could not reach it.
+
+A group of one process opens no connection at all.
+
+## Processes of one machine
+
+When the address of rank 0 is a loopback address, such as `127.0.0.1`,
+every process of the group runs on this machine, and the processes meet
+through Unix-domain sockets rather than TCP. The launcher starts groups
+this way. Each socket's path starts with the same prefix, made of the
+folder for temporary files, the user's number and the group's port, such
+as `/tmp/elisa-501-29500`:
+
+| Path | Who listens there |
+| --- | --- |
+| prefix`-star` | Rank 0, for the other processes to join. |
+| prefix`-ring-`rank | Each process, for its left-hand neighbour on the ring. |
+
+Every process can work these paths out, so no process needs telling where
+another listens. Rank 0 still holds the group's TCP port while processes
+join, so that no other group of the machine takes the same port, and with
+it the same paths. Before a process listens at its path, it checks whether
+another process listens there already: one that does claimed the same
+rank, and this process stops with a message saying so. A file that no
+process listens at, left by a group that stopped, is removed. Each process
+removes its own socket's file once its neighbour has connected.
+
+Between processes of one machine, TCP passes every byte through the
+system's network code, which on macOS serves every connection of the
+machine in turn. On an Apple M5, one TCP connection carried 3.9 GB/s and
+four at once 5.3 GB/s together, while one Unix-domain socket carried
+11 GB/s and four 20 GB/s together. A Unix-domain socket starts with 8 KiB
+of room on macOS, which the transport widens to 1 MiB, the size that moved
+the most bytes a second.
+
+The processes must run as the same user, since on macOS each user has a
+folder for temporary files of their own. `ProcessGroup(...,
+unix_sockets=False)` keeps a group on TCP, for processes of different
+users. Windows groups always use TCP.
 
 ## Messages
 
-Every message starts with a 16-byte header:
+Every message starts with a 16-byte header. Every number in it, and in what
+follows, is stored least significant byte first:
 
 | Bytes | Field | Meaning |
 | --- | --- | --- |
 | 0 to 3 | magic | The letters `ELDT`, to catch a stranger connecting to the port. |
-| 4 to 7 | operation | Which collective sent it: barrier, broadcast, gather, all-gather or all-reduce. |
-| 8 to 15 | length | How many bytes of data follow. |
+| 4 to 7 | operation | Which step sent it, numbered as the table below lists. |
+| 8 to 15 | length | How many bytes follow. |
 
-The receiver knows which collective it is in and how many bytes it expects.
-It checks both against the header before reading the data. A mismatch means
+| Number | Operation | Number | Operation |
+| --- | --- | --- | --- |
+| 1 | hello | 6 | all-gather |
+| 2 | welcome | 7 | star all-reduce |
+| 3 | barrier | 8 | ring all-reduce |
+| 4 | broadcast | 9 | ring hello |
+| 5 | gather | 10 | where the right-hand neighbour listens |
+
+The receiver knows which step it is in and how many bytes it expects. It
+checks both against the header before reading the data. A mismatch means
 the processes called different collectives or passed different sizes, and
 both are reported by name.
+
+The hello and the welcome are *greetings*: their bytes start with the
+sender's protocol version, a 4-byte number, which the receiver checks
+before it checks the length. Later versions may greet with other bytes, and
+the check still names both versions. This is version 2 of the protocol;
+version 1, the first release's, had no greetings and no ring.
 
 ## The collectives
 
@@ -59,10 +139,65 @@ both are reported by name.
 | broadcast | The root sends its bytes to rank 0 when it is not rank 0 itself, and rank 0 sends them to every other process. |
 | gather | Every process sends its bytes to rank 0, which places them in rank order. |
 | all-gather | A gather, then a broadcast of the result from rank 0. |
-| all-reduce sum | Every process sends its numbers to rank 0, which adds them in rank order and broadcasts the sums. |
+| star all-reduce | Every process sends its numbers to rank 0, which adds them in rank order and broadcasts the sums. |
+| ring all-reduce | The numbers travel round the ring, as the next section explains. |
 
 The sizes of a gather's parts can differ from process to process. The
 Python side first exchanges each part's length, then the parts.
+
+## Sums
+
+`ProcessGroup.all_reduce_sum_into(buffer)` adds a buffer of 32-bit or
+64-bit floating-point numbers across the group, in place. It takes one of
+two routes:
+
+- **The star.** Every process sends its numbers to rank 0, which adds them
+  in rank order and sends the sums back. It takes one round trip, which
+  suits small buffers, but rank 0 receives and sends the whole buffer once
+  for every other process.
+- **The ring.** The buffer is cut into as many chunks as the group has
+  processes. In the first half of the sum, at each step every process
+  passes one chunk's running sum to its right-hand neighbour and adds its
+  own numbers to the chunk arriving from its left, 262,144 numbers at a
+  time (1 MiB of FP32) as soon as they have arrived, while the rest is
+  still on its way. After one step fewer than the group has processes, each process
+  holds one chunk's total. In the second half, the processes pass the
+  totals round until each holds all of them. Every process sends and
+  receives about twice the buffer, however many processes there are, and
+  all of them work at once.
+
+By default the ring takes buffers of 64 KiB or more, and the star smaller
+ones; `method="star"` or `method="ring"` picks one. Before a ring sum, the
+processes check on the star that each passes the same number of bytes, so
+that a mismatch stops every process with the same message, rather than
+leaving some waiting for neighbours that stopped.
+
+Both routes add every number in a fixed order. The star adds in rank
+order. The ring adds chunk `c` starting from rank `c` and moving right round
+the ring: `((x_c + x_c+1) + x_c+2) + ...`. Each route therefore gives the
+same bits on every process and on every run of a group of the same size,
+but the two routes, or two group sizes, may differ in the last bits.
+
+`benchmarks/all_reduce.py` times both routes. Run through the launcher, it
+prints the median time of each, as seen by the slowest process; `--tcp`
+keeps the processes on TCP:
+
+```sh
+python3 -m elisa_le_distributed.launch --processes 4 benchmarks/all_reduce.py --megabytes 64
+```
+
+Four processes summing 64 MB of FP32 numbers on an Apple M5 took:
+
+| Connections | Star | Ring |
+| --- | --- | --- |
+| Unix-domain sockets | 0.027 s | 0.018 to 0.020 s |
+| TCP | 0.044 s | 0.037 to 0.039 s |
+
+On one machine every byte any process sends passes through the same
+memory, so the ring gains less than it does between machines, where each
+connection has a network link of its own and the star's rank 0 must take
+the whole buffer from every process over one link. A test checks that the
+ring beats the star on 64 MB with 4 processes.
 
 ## Timeouts
 
@@ -77,49 +212,105 @@ training between two collectives. A collective waits for the slowest
 process to reach it, so the timeout must exceed the longest gap between
 collectives.
 
+## Mixed machines
+
+A group may mix processors and operating systems, for example an x86-64
+Linux server, an ARM64 Linux board, a Windows desktop and an ARM64 Mac.
+Nothing needs setting up for it:
+
+- Every number on the wire is little-endian, as x86-64 and ARM64 keep
+  numbers in memory, so no process converts anything. A build for a
+  big-endian processor stops with an error rather than send numbers in the
+  wrong order.
+- Floating-point numbers are IEEE 754 on every supported processor, so a
+  sum's bits mean the same everywhere.
+- The protocol version is checked when a process joins.
+
+The devices each process trains on are its own business: one process may
+train on a CPU while another trains on a GPU.
+
+The README's [Platforms](../README.md#platforms) section lists which
+systems have been tested and which have only been built.
+
+## How the systems differ
+
+Every system call the transport makes goes through `platform.elisa`,
+which gives the rest of the transport one set of calls with a socket held
+as a 32-bit number, and `system_errors.elisa` reads what went wrong when a
+call fails. Underneath:
+
+- **macOS, Linux and FreeBSD** offer the same calls and differ only in a
+  few numbers: the first two bytes of a socket address, some option and
+  error numbers, and how a write to a closed connection is kept from
+  stopping the process (a socket option on macOS and FreeBSD, a flag of
+  every send on Linux). macOS also refuses to set up a Unix-domain socket
+  whose other end has closed, so a listener is set up before it takes
+  connections, which then start set up alike.
+- **Windows** offers the same calls through Winsock, which the transport
+  starts when a process joins a group. A socket there is a 64-bit handle,
+  whose value fits in 32 bits. Timeouts are counted in milliseconds, and
+  `poll` is `WSAPoll`. Messages give Winsock's error number, which the C
+  library cannot always put into words.
+
+On every system the ring's two sockets are made never to wait, with
+`fcntl` or `ioctlsocket`, once the ring has formed: a sum sends to one
+neighbour while it receives from the other, and a socket that waits takes
+all of a long send before it returns. Asking each send not to wait, with
+`MSG_DONTWAIT`, is not enough: macOS still waits for room for the whole
+send.
+
 ## What it does not do
 
 - **No security.** Nothing is authenticated or encrypted. Anyone who can
   reach rank 0's port can try to join, so run groups only on networks you
   trust.
 - **IPv4 only.**
-- **macOS and Linux only.**
-- **Same byte order everywhere.** Headers and numbers travel in the
-  sender's byte order. Every machine of a group must share it, as all
-  common machines do.
-- **Rank 0 carries all the traffic.** Each collective sends the data once
-  to and once from each other process through rank 0. That suits losses and
-  checkpoints. Exchanging large gradients every step would need a ring or
-  tree, as [the roadmap](roadmap.md) describes.
+- **One last attempt may outlast the timeout.** A process stops trying to
+  reach rank 0 once the timeout has passed, but an attempt already under
+  way to a machine that does not answer at all waits as long as the system
+  lets a connection try, a minute or two, before it gives up.
+- **Rank 0 must see each process's real address.** Rank 0 tells each
+  process where its ring neighbour is, using the address that neighbour
+  connected from. Behind network address translation, that address may not
+  be reachable from the other machines.
+- **Sums through host memory.** A GPU's gradient is copied to the host,
+  added there and copied back. Adding on the GPUs directly, through NCCL or
+  RCCL, is future work.
 
 ## The C interface
 
-Each function takes the calling process's rank and its array of sockets,
-one per rank, and writes a message into a caller's buffer when it fails. It
-returns 1 when it succeeds and 0 when it fails. Each view crosses the
-interface as a pointer and a length.
+Each function takes the calling process's rank and its array of star
+sockets, one per rank, and writes a message into a caller's buffer when it
+fails. It returns 1 when it succeeds and 0 when it fails. Each view crosses
+the interface as a pointer and a length.
 
 | Function | Purpose |
 | --- | --- |
-| `elisa_group_connect` | Join the group, filling the sockets. |
-| `elisa_group_close` | Close every socket. |
+| `elisa_group_protocol_version` | The version of the protocol this transport speaks. |
+| `elisa_group_connect` | Join the group, filling the star's sockets, the ring's two, and rank 0's table of ring ports. Its `local` view starts the paths of the Unix-domain sockets of a group on one machine, and is empty for TCP. |
+| `elisa_group_close` | Close every socket of a view. |
 | `elisa_group_barrier` | Barrier. |
 | `elisa_group_broadcast` | Broadcast bytes from a root. |
 | `elisa_group_gather` | Gather bytes on rank 0. |
 | `elisa_group_all_gather` | Gather bytes on every process. |
-| `elisa_group_all_reduce_sum` | Sum 64-bit floats; rank 0 also lends a buffer for what arrives. |
+| `elisa_group_star_sum_f32`, `_f64` | Sum through the star; rank 0 also lends a buffer for what arrives. |
+| `elisa_group_ring_sum_f32`, `_f64` | Sum round the ring; every process lends a buffer for one chunk. |
 
 ## Source files
 
 | File | What it holds |
 | --- | --- |
 | `group.elisa` | The entry file: checks arguments and exports the C interface. |
-| `rendezvous.elisa` | How a group forms: hello, checks, welcome. |
-| `collectives.elisa` | Barrier, broadcast, gather, all-gather and all-reduce over the star. |
-| `wire.elisa` | The message header, and sending and receiving whole messages. |
-| `sockets.elisa` | Listening, connecting, timeouts and complete sends and receives. |
-| `platform.elisa` | The constants and layouts that differ between macOS and Linux. |
+| `rendezvous.elisa` | How a group forms: greetings, checks, and the ring's links. |
+| `collectives.elisa` | Barrier, broadcast, gather, all-gather and the star's sum, and the check before a ring sum. |
+| `ring.elisa` | The ring's sum. |
+| `wire.elisa` | The message header, greetings, and sending and receiving whole messages. |
+| `exchange.elisa` | Sending to one process while receiving from another. |
+| `sockets.elisa` | Listening, connecting, timeouts and complete sends and receives, over TCP or Unix-domain sockets. |
+| `meeting.elisa` | Where each process listens and is reached, over the network or at a Unix-domain socket's path. |
+| `platform.elisa` | Every system call, written once for macOS, Linux and FreeBSD and once for Windows, and the byte-order check. |
+| `system_errors.elisa` | The number of the last failed call, and what each system's numbers mean. |
 | `address.elisa` | Reading a dotted IPv4 address. |
-| `faults.elisa` | What went wrong, as a value. |
+| `faults.elisa` | The error set of everything that can go wrong. |
 | `messages.elisa` | Turning a fault into a sentence. |
 | `memory.elisa` | Addresses of views and records, for system calls. |

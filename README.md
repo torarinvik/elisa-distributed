@@ -2,18 +2,24 @@
 
 Train Elisa Latent Equilibrium networks (the `elisa-latent-equilibrium` library) on
 several processes at once: on one machine, or on many machines of a
-cluster. The core library trains a *population* of independent networks
-together on one device. This library shares such a population out among
-processes, so that each process, and each GPU, trains only some of the
-networks.
+cluster. It works in two ways:
 
-A population trained this way ends with exactly the same numbers as one
-trained in a single process. On the CPU this holds to the last bit,
-whatever the number of processes, and the tests check it.
+- **A distributed population.** The core library trains a *population* of
+  independent networks together on one device. `DistributedPopulation`
+  shares such a population out among processes, so that each process, and
+  each device, trains only some of the networks. It ends with exactly the
+  same numbers as one population trained in a single process.
+- **One network, many processes.** `DataParallelNetwork` trains one network
+  on every process at once, each on its share of every batch. After every
+  block of steps the processes add up their gradients, so every copy of the
+  network takes the same step and the network learns as if one process
+  had trained it on the whole batch.
 
-The processes talk through a small transport written in Elisa, with a C
-interface that Python loads. It needs nothing beyond the C library: no MPI
-and no NCCL.
+The processes may run on different machines, processors, operating systems
+and devices, and join one group with no special setup: a Mac training on
+its GPU can work beside a Linux server training on its CPU. They talk
+through a small transport written in Elisa, with a C interface that Python
+loads. It needs nothing beyond the C library: no MPI and no NCCL.
 
 ## What a distributed population does
 
@@ -44,13 +50,24 @@ and a score needs only its own networks'.
 
 You need:
 
-- macOS or Linux.
+- macOS, Linux, FreeBSD or Windows, on an x86-64 or ARM64 processor.
+  [Platforms](#platforms) says which of these have been tested.
 - Python 3.9 or newer.
-- A C compiler.
-- An Elisa Stage1 compiler (`elisac-stage1`).
+- A C compiler. On Windows, use MinGW's or zig's, which link against
+  Winsock.
+- An Elisa Stage1 compiler (`elisac-stage1`) with error unions that work
+  in generic functions and in `catch` arms, `ELISA_TARGET_BIG_ENDIAN`, and
+  the standard library's `monotonic_microseconds` clock: the compiler's
+  `error-union-fixes` branch, until it reaches the compiler's main branch.
+  That branch also holds the compiler's `f16` and Metal work, so the same
+  compiler builds every backend of the core library.
 - A checkout of the core library beside this one, at
   `../elisa-latent-equilibrium`, built for the devices you want to use.
-  Its README says how.
+  Its README says how. `DataParallelNetwork` needs the core library's
+  hooks for training one network across processes (a choice of GPU, a
+  pause between each block's gradient and its step, and noise numbered by
+  a sample's place in the whole batch), on its `distributed-training`
+  branch until it reaches the main branch.
 
 Build the transport and run the tests from the repository root:
 
@@ -64,6 +81,11 @@ Set `ELISAC=/path/to/elisac-stage1` when the compiler is not on your
 is somewhere else. If the compiler reports that the "stage1 product is
 stale", rebuild it with `~/.elisac/stage1/scripts/elisac_stage1.sh --seed`
 or point `ELISAC` at a fresh build.
+
+`make cross` builds the transport for every other system in
+[Platforms](#platforms), into `build/cross/`, linking each with
+[zig](https://ziglang.org), which carries every system's C library. It
+also checks that a build for a big-endian processor stops with an error.
 
 Then make both libraries importable and run the example on three
 processes:
@@ -116,6 +138,56 @@ in the whole population.
 
 `train_blocks` and `train_sequences` need a GPU, as in the core library.
 
+## Train one network on many processes
+
+`DataParallelNetwork` trains one `MultilayerGLE` with block learning on
+every process of a group. Each process keeps a copy of the network's
+parameters and trains on its share of every batch: with a batch of 16
+samples and 4 processes, rank 0 takes samples 0 to 3, rank 1 samples 4 to
+7, and so on. After each block, the processes add their gradients, each
+weighted by its share of the batch, and what the calibrated boundary
+learned from their samples, and every process takes the same step.
+
+```python
+from elisa_le_distributed import DataParallelNetwork, ProcessGroup
+
+with ProcessGroup.from_environment() as group:
+    network = DataParallelNetwork.from_widths(16, (2, 24, 1), group=group, seed=7, device="metal",
+                                              activation="tanh")
+    loss = network.train_blocks(inputs, targets, block=20, dt=0.1, tau_m=0.3, tau_r=0.3, eta=0.02)
+    network.save("network.json")
+```
+
+`inputs` and `targets` hold frames of the whole batch, as
+`MultilayerGLE.train_blocks` takes them, and each process keeps its own
+samples; frames of this process's samples alone work too. The losses each
+call returns are the whole batch's, on every process.
+
+The network learns as one trained on the whole batch in a single process:
+the tests train for 20 blocks, with plain steps and with Gauss-Newton
+steps, on 1, 2 and 4 processes, and every block's loss lies within 1e-4,
+relative, of the single process's. The sums are added in a fixed order, so
+two runs on the same number of processes give the same bits.
+
+| Call | What it does |
+| --- | --- |
+| `DataParallelNetwork(network, group=..., device=...)` | Shares `network`, a `MultilayerGLE` for the whole batch, out among the processes. Every process passes the same network. |
+| `from_widths`, `from_state_dict`, `load` | Build the network, as `MultilayerGLE` would. `load` reads the file on rank 0 only. |
+| `train_blocks(inputs, targets, ...)` | Trains with exact credit over blocks; returns the whole batch's loss. A `before_step` function sees each block with the whole batch's gradient and losses. |
+| `evaluate(inputs, targets, ...)` | The whole batch's loss with learning off. |
+| `state_dict()`, `network()` | The whole network, every sample's state included, on every process. |
+| `save(path)` | Rank 0 writes the whole network in the format `MultilayerGLE.load` reads. |
+| `samples`, `local` | This process's samples, and its share as a `MultilayerGLE`. |
+
+A saved network resumes on any number of processes, since the file holds
+the whole batch: `DataParallelNetwork.load(path, group=group)` shares it out
+anew. `train_blocks` needs a GPU on every process, as in the core library.
+`examples/data_parallel.py` trains a small network this way:
+
+```sh
+python3 -m elisa_le_distributed.launch --processes 2 examples/data_parallel.py --device metal
+```
+
 ## Start the processes
 
 Every process reads its place from these environment variables:
@@ -142,7 +214,31 @@ python3 -m elisa_le_distributed.launch --processes 4 -m my_package.train
 ```
 
 It picks a free port unless you give `--port`. When a process fails, the
-launcher stops the others and exits with the failed process's status.
+launcher stops the others and exits with the failed process's status, and
+a launcher that is interrupted or terminated stops them first.
+
+Processes of one machine talk through Unix-domain sockets rather than TCP,
+which carry their bytes several times faster; the address `127.0.0.1`,
+which the launcher sets, says that every process runs here.
+[docs/transport.md](docs/transport.md#processes-of-one-machine) explains
+how, and `ProcessGroup.from_environment(unix_sockets=False)` keeps a group
+on TCP.
+
+`--devices` hands each process a device in turn, through the variable
+`ELISA_DEVICE`, which `device_from_environment()` reads. This runs one
+process on the CPU and one on the Mac's GPU:
+
+```sh
+python3 -m elisa_le_distributed.launch --processes 2 --devices cpu,metal train.py
+```
+
+```python
+from elisa_le_distributed import DistributedPopulation, ProcessGroup, device_from_environment
+
+with ProcessGroup.from_environment() as group:
+    population = DistributedPopulation.from_widths(8, 16, (2, 16, 2), group=group,
+                                                   device=device_from_environment("cpu"))
+```
 
 ### On several machines
 
@@ -184,11 +280,25 @@ needs nothing more.
 
 ### GPUs
 
-The core library trains on the first GPU a process can see. To give each
-process a GPU of its own, show it only that one, through
-`CUDA_VISIBLE_DEVICES` on NVIDIA or `HIP_VISIBLE_DEVICES` on AMD. The
-launcher's `--gpu-per-process` does this on one machine, giving rank `r`
-GPU `r`. A Mac has one GPU, which all its processes share.
+A device name may say which of a backend's GPUs to use: `cuda:1`,
+`rocm:0` or `metal:0`. Give each process of a machine a GPU of its own by
+its local rank, for example `device=f"cuda:{placement.local_rank}"`, or list
+them for the launcher: `--devices cuda:0,cuda:1,cuda:2,cuda:3`. The
+launcher's `--gpu-per-process` instead shows each process only GPU `r`,
+through `CUDA_VISIBLE_DEVICES` and `HIP_VISIBLE_DEVICES`, for scripts that
+always use a backend's first GPU. A Mac has one GPU, which all its
+processes share.
+
+### Mixed groups
+
+One group may mix machines of different processors and operating systems,
+and processes that train on different devices. Each process greets rank 0
+with the version of the protocol it speaks, and every number travels in
+the same byte order, so nothing needs converting or configuring. Every
+process must run the same release of this library. A tested example: one
+process trains its share of a population on the CPU and another trains its
+share on Metal, and each network learns as it does on its own device in one
+process.
 
 ## Use the process group directly
 
@@ -203,10 +313,14 @@ must call it.
 | `gather_bytes(data)` | Returns every process's bytes, in rank order, on rank 0, and `None` elsewhere. |
 | `all_gather_bytes(data)` | Returns every process's bytes, in rank order, on every process. |
 | `all_reduce_sum(values)` | Returns the sums of every process's numbers, position by position, as a tuple on every process. |
+| `all_reduce_sum_into(buffer, method="auto")` | Replaces each number of a buffer of 32-bit or 64-bit floats, such as `array("f")` or a NumPy array, by its sum over every process. |
 | `broadcast_object`, `gather_objects`, `all_gather_objects` | Do the same for any value JSON can hold. |
 
-`all_reduce_sum` adds the numbers in rank order on rank 0, so every process
-gets the same bits, run after run.
+Sums travel through rank 0 for small buffers and round a ring of the
+processes for buffers of 64 KiB or more, where every process does an equal
+share of the work. Either way the numbers are added in a fixed order, so
+every process gets the same bits, run after run.
+[docs/transport.md](docs/transport.md) explains both routes.
 
 A collective waits at most `timeout` seconds for any one message: 1800 by
 default, set through `ProcessGroup(..., timeout=...)` or
@@ -227,12 +341,54 @@ process and the cause. Examples:
 and talk, and what the transport does not do. It does not authenticate or
 encrypt anything, so run groups only on networks you trust.
 
+## Platforms
+
+| System | Processor | State |
+| --- | --- | --- |
+| macOS | ARM64 | Tested: the whole test suite passes, over Unix-domain sockets and TCP, on the CPU and on Metal. |
+| macOS | x86-64 | Built by `make cross`; not run. |
+| Linux | x86-64, ARM64 | Built by `make cross`; not run. |
+| FreeBSD | x86-64, ARM64 | Built by `make cross`; not run. |
+| Windows | x86-64, ARM64 | Built by `make cross`; not run. |
+| Any big-endian processor | | Refused when building, since the wire's numbers are little-endian. |
+
+| Device | State |
+| --- | --- |
+| CPU | Tested on an ARM64 Mac, alone and beside a Metal process in one group. |
+| Metal | Tested: the core library's suite, and groups of Metal processes and of CPU and Metal processes. |
+| CUDA | The core library's `make cross` builds its kernels and its host library for Linux on x86-64 and ARM64; not run. |
+| ROCm | The core library's `make cross` builds its kernels and its host library for Linux on x86-64 and ARM64; not run. |
+
+Only an ARM64 Mac with an Apple GPU was at hand, so every other system and
+device has only been built. The transport's code for each system differs
+in a few numbers and in Windows' socket calls, all in
+`src/native/platform.elisa` and `src/native/system_errors.elisa`, so a
+failure on an untested system will most likely show there. The transport
+sees only bytes in host memory, whatever the device, so a CUDA or ROCm
+process joins a group as a CPU or Metal process does.
+
 ## Test
 
-`make test` runs every test. The population tests train one population in a
-single process and the same population on 1, 2 and 3 processes, then compare
-losses, histories, chosen epochs, predictions and saved files byte for byte.
-They run on the CPU.
+`make test` runs every test:
+
+- `tests/group/` checks the transport: every collective, the ring's sums
+  for every small group size and many buffer lengths, its order of
+  addition and repeated bits, the checks of the protocol's version and of
+  strangers connecting, and the messages of every failure.
+- `tests/population/` trains one population in a single process and the
+  same population on 1, 2 and 3 processes, then compares losses, histories,
+  chosen epochs, predictions and saved files byte for byte. One test runs a
+  group whose processes train on different devices, the CPU and Metal.
+- `tests/data_parallel/` trains one network on 1, 2 and 4 processes and
+  checks every block's loss against one process trained on the whole
+  batch, checks that repeated runs give the same bits, and resumes a saved
+  network on another number of processes.
+- `tests/test_benchmark.py` checks that the ring beats the star on a 64 MB
+  sum over 4 processes.
+- `tests/test_example.py` runs the examples through the launcher.
+
+The tests that learn in blocks need a GPU backend of the core library, and
+skip themselves on a machine without one.
 
 ## Repository layout
 
@@ -241,12 +397,13 @@ They run on the CPU.
 | `src/elisa_le_distributed/` | The Python library: process group, distributed population, launcher. |
 | `src/native/` | The transport, in Elisa. `group.elisa` is its entry file. |
 | `examples/` | Scripts to run through the launcher. |
-| `tests/` | The tests. `group/` tests the transport, `population/` the population. |
+| `benchmarks/` | Timings of the transport, run through the launcher. |
+| `tests/` | The tests: `group/` for the transport, `population/` for populations, `data_parallel/` for one network on many processes. |
 | `docs/` | How the transport works, and what comes next. |
 
-[docs/roadmap.md](docs/roadmap.md) describes the next steps:
-data-parallel training of one large network, and what the core library needs
-for it.
+[docs/roadmap.md](docs/roadmap.md) describes what has been done and the
+next steps: sums on the GPUs themselves, and running the untested
+platforms.
 
 ## License
 
