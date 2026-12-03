@@ -1,0 +1,67 @@
+"""How long a sum of one large buffer takes through the star and round the ring.
+
+Run it as a group through the launcher, for example four processes summing
+64 MB of FP32 numbers:
+
+    python -m elisa_le_distributed.launch --processes 4 benchmarks/all_reduce.py --megabytes 64
+
+The routes take turns, round after round, so that neither gets a warmer
+machine or connections whose buffers have grown further, and a few sums
+through each warm the connections up first. A sum is as slow as its
+slowest process, so for each sum the benchmark keeps the longest time any
+process measured. Rank 0 prints one line of JSON per route with the median
+of those times.
+
+Processes the launcher starts on one machine meet through Unix-domain
+sockets; `--tcp` makes them meet over TCP, as processes of several
+machines do.
+"""
+import argparse
+from array import array
+import json
+import statistics
+import time
+
+from elisa_le_distributed import ProcessGroup
+
+ROUTES = ("star", "ring")
+WARM_UP_SUMS = 3
+
+
+def options():
+    parser = argparse.ArgumentParser(description="Time a sum of one large buffer through the star and the ring.")
+    parser.add_argument("--megabytes", type=int, default=64, help="the size of the buffer each process sums")
+    parser.add_argument("--repeats", type=int, default=9, help="how many sums to time per route")
+    parser.add_argument("--tcp", action="store_true", help="meet over TCP even on one machine")
+    return parser.parse_args()
+
+
+def timed(group, buffer, route):
+    """The seconds this process took for one sum through `route`, started together with the others."""
+    group.barrier()
+    start = time.perf_counter()
+    group.all_reduce_sum_into(buffer, method=route)
+    return time.perf_counter() - start
+
+
+def main():
+    settings = options()
+    with ProcessGroup.from_environment(unix_sockets=not settings.tcp) as group:
+        buffer = array("f", [1.0]) * (settings.megabytes * 1024 * 1024 // 4)
+        for _ in range(WARM_UP_SUMS):
+            for route in ROUTES:
+                group.all_reduce_sum_into(buffer, method=route)
+        seconds = {route: [] for route in ROUTES}
+        for _ in range(settings.repeats):
+            for route in ROUTES:
+                seconds[route].append(timed(group, buffer, route))
+        for route in ROUTES:
+            slowest = [max(times) for times in zip(*group.all_gather_objects(seconds[route]))]
+            if group.is_root:
+                print(json.dumps({"route": route, "megabytes": settings.megabytes, "processes": group.size,
+                                  "unix_sockets": group.unix_sockets,
+                                  "seconds": round(statistics.median(slowest), 4)}), flush=True)
+
+
+if __name__ == "__main__":
+    main()
