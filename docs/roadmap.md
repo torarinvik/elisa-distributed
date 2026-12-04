@@ -36,9 +36,7 @@ by its own tests:
 5. **A public fitting loop.** `PopulationFitting` is public, so
    `DistributedPopulation` no longer reuses a private class.
 
-The hooks live on the core library's `distributed-training` branch. That
-branch is the core's main branch with the hooks added, so merging it into
-main is a fast-forward.
+The hooks are on the core library's main branch.
 
 The transport gained what this needs:
 

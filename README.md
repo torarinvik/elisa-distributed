@@ -70,9 +70,7 @@ You need:
   Its README says how. `DataParallelNetwork` needs the core library's
   hooks for training one network across processes (a choice of GPU, a
   pause between each block's gradient and its step, and noise numbered by
-  a sample's place in the whole batch), on its `distributed-training`
-  branch until it reaches the main branch. That branch is the core's main
-  branch plus the hooks, so it merges into main as a fast-forward.
+  a sample's place in the whole batch), which its main branch has.
 
 Build the transport and run the tests from the repository root:
 
