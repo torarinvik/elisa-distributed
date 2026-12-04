@@ -73,7 +73,7 @@ module Messages:
         # Appends `value` in decimal.
         def with_number(message: mutable view[u8], offset: usize, value: u64) -> usize:
             digits: u8[20] =
-                for position in 0..<20 |written: u8[20] = zeroed, rest: u64 = value| -> written:
+                for position in 0..<20 |written: u8[20] = [], rest: u64 = value| -> written:
                     written[19 - position] <- (rest % 10).u8() + 48
                     rest <- rest / 10
             first: usize =
