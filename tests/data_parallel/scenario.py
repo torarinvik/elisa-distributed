@@ -16,6 +16,9 @@ SETTINGS = {
     # Gauss-Newton steps, which probe every block and replay it under the trust region.
     "gauss_newton": {"block": 5, "dt": 0.1, "tau_m": 0.4, "tau_r": 0.3, "eta": 0.5, "optimizer": "gauss_newton",
                      "probe_every": 1, "trust": True},
+    # Empirical Fisher steps, whose curvature folds the gradient the processes summed, with no probe.
+    "empirical_fisher": {"block": 5, "dt": 0.1, "tau_m": 0.4, "tau_r": 0.3, "eta": 0.5,
+                         "optimizer": "empirical_fisher", "probe_every": 1, "trust": True},
 }
 
 

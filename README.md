@@ -168,9 +168,11 @@ samples; frames of this process's samples alone work too. The losses each
 call returns are the whole batch's, on every process.
 
 The network learns as one trained on the whole batch in a single process:
-the tests train for 20 blocks, with plain steps and with Gauss-Newton
-steps, on 1, 2 and 4 processes, and every block's loss lies within 1e-4,
-relative, of the single process's. The sums are added in a fixed order, so
+the tests train for 20 blocks, with plain steps, with Gauss-Newton steps
+and with empirical Fisher steps, on 1, 2 and 4 processes, and every block's
+loss lies within 1e-4, relative, of the single process's. The empirical
+Fisher folds the gradient the processes have already added, so its
+curvature is the whole batch's too. The sums are added in a fixed order, so
 two runs on the same number of processes give the same bits.
 
 | Call | What it does |
