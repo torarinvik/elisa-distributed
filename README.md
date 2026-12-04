@@ -1,8 +1,9 @@
 # Elisa LE Distributed
 
-Train Elisa Latent Equilibrium networks (the `elisa-latent-equilibrium` library) on
-several processes at once: on one machine, or on many machines of a
-cluster. It works in two ways:
+Train the networks of [Elisa Learn](https://github.com/torarinvik/elisa-learn),
+the core library (checked out as `elisa-latent-equilibrium`, imported as
+`elisa_latent_equilibrium`), on several processes at once: on one machine,
+or on many machines of a cluster. It works in two ways:
 
 - **A distributed population.** The core library trains a *population* of
   independent networks together on one device. `DistributedPopulation`
