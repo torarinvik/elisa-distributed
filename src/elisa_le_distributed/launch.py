@@ -20,6 +20,7 @@ how.
 import argparse
 from contextlib import contextmanager
 import os
+import random
 import signal
 import socket
 import subprocess
@@ -81,7 +82,7 @@ def _parser():
                                      description="Run a training script as a group of processes on this machine.")
     parser.add_argument("--processes", type=_positive, required=True, help="how many processes to start")
     parser.add_argument("--port", type=int, default=None,
-                        help="the port rank 0 listens on; a free one by default")
+                        help="the port rank 0 listens on; a free one from 20000 to 32767 by default")
     parser.add_argument("--devices", type=_devices, default=None,
                         help="the devices the processes train on, handed to them in turn through ELISA_DEVICE, such as "
                              "cpu,metal or cuda:0,cuda:1")
@@ -127,11 +128,31 @@ def _devices(text):
     return devices
 
 
+# The ports rank 0 may listen on: below those the system hands out to outgoing connections, from 32768 on Linux and
+# 49152 on macOS and Windows, so that no connection takes the port between choosing it and listening on it. FreeBSD
+# hands them out from 10000, so there the chance is only smaller.
+_GROUP_PORTS = range(20000, 32768)
+# How many ports of that range to try before giving up.
+_PORT_TRIES = 100
+
+
 def _free_port():
-    """A port no process on this machine listens on now."""
+    """A port of the group ports that no process on this machine listens on now."""
+    port = next((port for port in random.sample(_GROUP_PORTS, _PORT_TRIES) if _listenable(port)), None)
+    if port is None:
+        raise RuntimeError(f"none of {_PORT_TRIES} ports tried from {_GROUP_PORTS.start} to {_GROUP_PORTS.stop - 1} "
+                           "is free; name one with --port")
+    return port
+
+
+def _listenable(port):
+    """Whether a socket may listen on `port` of every IPv4 address of this machine now, as rank 0 will."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-        probe.bind(("127.0.0.1", 0))
-        return probe.getsockname()[1]
+        try:
+            probe.bind(("", port))
+        except OSError:
+            return False
+    return True
 
 
 def _environment(rank, size, port, gpu_per_process, devices):

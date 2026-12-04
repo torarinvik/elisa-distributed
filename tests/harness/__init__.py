@@ -1,11 +1,11 @@
 """What the tests share: free ports, groups of threads, and groups of processes started by the launcher."""
 import os
 from pathlib import Path
-import random
-import socket
 import subprocess
 import sys
 from threading import Thread
+
+from elisa_le_distributed import launch
 
 TESTS = Path(__file__).resolve().parents[1]
 REPOSITORY = TESTS.parent
@@ -13,21 +13,9 @@ REPOSITORY = TESTS.parent
 TIMEOUT = 20
 
 
-# Ports the tests' groups listen on: below the ports the system hands out to outgoing connections, from 32768 on
-# Linux and 49152 on macOS and Windows, so that no connection takes a group's port before it listens there.
-_GROUP_PORTS = range(20000, 32768)
-
-
 def free_port():
-    """A port no process on this machine listens on now."""
-    while True:
-        port = random.choice(_GROUP_PORTS)
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-            try:
-                probe.bind(("", port))
-            except OSError:
-                continue
-        return port
+    """A port no process on this machine listens on now, chosen as the launcher chooses one."""
+    return launch._free_port()
 
 
 def in_threads(size, work):

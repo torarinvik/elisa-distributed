@@ -3,11 +3,14 @@ import json
 import os
 from pathlib import Path
 import signal
+import socket
 import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
+from elisa_le_distributed import launch
 from harness import TIMEOUT, launched, started
 
 # Each process writes its place in the group to a file named after its rank.
@@ -55,6 +58,23 @@ class LaunchTest(unittest.TestCase):
         finished = launched(2, "-m", "json.tool", "--help")
         self.assertEqual(finished.returncode, 0, finished.stderr)
         self.assertEqual(finished.stdout.count("usage: python -m json.tool"), 2)
+
+    def test_the_port_is_one_nothing_listens_on_below_the_outgoing_ports(self):
+        """Rank 0's port comes from below the ports outgoing connections take, and one in use is passed over."""
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.bind(("", launch._free_port()))
+            listener.listen()
+            held = listener.getsockname()[1]
+            others = [port for port in launch._GROUP_PORTS if port != held]
+            with mock.patch.object(launch.random, "sample", lambda ports, count: [held, *others[:count - 1]]):
+                port = launch._free_port()
+        self.assertNotEqual(port, held)
+        self.assertTrue(20000 <= port < 32768, port)
+
+    def test_no_free_port_asks_for_one(self):
+        with mock.patch.object(launch, "_listenable", lambda port: False):
+            with self.assertRaisesRegex(RuntimeError, "--port"):
+                launch._free_port()
 
 
 if __name__ == "__main__":

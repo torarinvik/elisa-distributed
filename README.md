@@ -218,9 +218,12 @@ python3 -m elisa_le_distributed.launch --processes 4 train.py --epochs 10
 python3 -m elisa_le_distributed.launch --processes 4 -m my_package.train
 ```
 
-It picks a free port unless you give `--port`. When a process fails, the
-launcher stops the others and exits with the failed process's status, and
-a launcher that is interrupted or terminated stops them first.
+It picks a free port from 20000 to 32767 unless you give `--port`. Those
+ports lie below the ones the system hands to outgoing connections, so no
+other program's connection takes the port before rank 0 listens on it.
+When a process fails, the launcher stops the others and exits with the
+failed process's status, and a launcher that is interrupted or terminated
+stops them first.
 
 Processes of one machine talk through Unix-domain sockets rather than TCP,
 which carry their bytes several times faster; the address `127.0.0.1`,
