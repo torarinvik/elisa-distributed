@@ -61,8 +61,8 @@ cannot talk to each other directly.
 ## Next: test the untested platforms
 
 Linux, FreeBSD and Windows builds of the transport are cross-compiled on
-every change but have not run yet; `docs/transport.md` lists each
-platform's state. Running the test suite on each is the next step for
+every change but have not run yet; the README's
+[Platforms](../README.md#platforms) section lists each platform's state. Running the test suite on each is the next step for
 them, starting with Linux on x86-64 and ARM64.
 
 ## Later: local updates
