@@ -10,9 +10,12 @@ machine or connections whose buffers have grown further, and a few sums
 through each warm the connections up first. A sum is as slow as its
 slowest process, so for each sum the benchmark keeps the longest time any
 process measured. Rank 0 prints one line of JSON per route with the median
-of those times, and the fastest of them: on a machine busy with other work,
-a slower sum mostly measures how long the processes waited for a processor,
-so the fastest sum is the one that says most about the route itself.
+of those times, the fastest of them, and the rounds the route won: those
+in which its sum took less time than the other route's sum just beside it.
+On a machine busy with other work a sum mostly measures how long the
+processes waited for a processor, and that wait drifts over a run; the two
+sums of one round see nearly the same wait, so the rounds won say most
+about the routes themselves.
 
 Processes the launcher starts on one machine meet through Unix-domain
 sockets; `--tcp` makes them meet over TCP, as processes of several
@@ -57,13 +60,16 @@ def main():
         for _ in range(settings.repeats):
             for route in ROUTES:
                 seconds[route].append(timed(group, buffer, route))
-        for route in ROUTES:
-            slowest = [max(times) for times in zip(*group.all_gather_objects(seconds[route]))]
+        slowest = {route: [max(times) for times in zip(*group.all_gather_objects(seconds[route]))]
+                   for route in ROUTES}
+        for route, other in zip(ROUTES, reversed(ROUTES)):
+            won = sum(mine < theirs for mine, theirs in zip(slowest[route], slowest[other]))
             if group.is_root:
                 print(json.dumps({"route": route, "megabytes": settings.megabytes, "processes": group.size,
                                   "unix_sockets": group.unix_sockets,
-                                  "seconds": round(statistics.median(slowest), 4),
-                                  "fastest": round(min(slowest), 4)}), flush=True)
+                                  "seconds": round(statistics.median(slowest[route]), 4),
+                                  "fastest": round(min(slowest[route]), 4), "rounds": settings.repeats,
+                                  "rounds_won": won}), flush=True)
 
 
 if __name__ == "__main__":

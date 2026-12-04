@@ -1,9 +1,12 @@
 """The ring beats the star at what it is for: four processes summing 64 MB.
 
-The routes are compared by their fastest sums. A sum waits for all four
-processes, so on a machine that other programs keep busy its time mostly
-measures how long the processes waited for a processor, and the median
-then follows that machine's load rather than the route."""
+The routes are compared round by round: the ring must be the faster of the
+two sums in most rounds. A sum waits for all four processes, so on a
+machine that other programs keep busy its time mostly measures how long
+the processes waited for a processor. That wait drifts over a run, so the
+median or the fastest sum of a run can follow the machine's load rather
+than the route, while the two sums of one round, taken one after the
+other, see nearly the same wait."""
 import json
 import unittest
 
@@ -19,8 +22,8 @@ class BenchmarkTest(unittest.TestCase):
         lines = [json.loads(line) for line in finished.stdout.splitlines()]
         self.assertTrue(all(line["unix_sockets"] for line in lines),
                         "processes of one machine meet through Unix-domain sockets")
-        fastest = {line["route"]: line["fastest"] for line in lines}
-        self.assertLess(fastest["ring"], fastest["star"], lines)
+        ring = next(line for line in lines if line["route"] == "ring")
+        self.assertGreater(ring["rounds_won"], ring["rounds"] / 2, lines)
 
 
 if __name__ == "__main__":
