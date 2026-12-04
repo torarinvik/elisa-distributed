@@ -41,11 +41,14 @@ def main(arguments=None):
         _parser().error("name a script, or -m and a module, to run")
     command = [sys.executable, *target]
     port = options.port or _free_port()
-    processes = [subprocess.Popen(command, env=_environment(rank, options.processes, port, options.gpu_per_process,
-                                                            options.devices))
-                 for rank in range(options.processes)]
+    processes = []
     try:
+        # SIGTERM is caught from before the first process starts, and each process is kept as soon as it starts,
+        # so that a launcher told to stop while it starts them still stops every one already running.
         with _terminated_raises():
+            for rank in range(options.processes):
+                processes.append(subprocess.Popen(command, env=_environment(rank, options.processes, port,
+                                                                            options.gpu_per_process, options.devices)))
             return _waited(processes)
     except KeyboardInterrupt:
         _stopped(processes)

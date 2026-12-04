@@ -19,6 +19,23 @@ REPORT = ("import json, os, sys; "
           "open(os.path.join(sys.argv[1], os.environ['RANK']), 'w').write(json.dumps({n: os.environ[n] for n in names}))")
 
 
+
+class _RunningProcess:
+    """A stand-in for a started process, which runs until it is told to stop."""
+
+    def __init__(self):
+        self.stopped = False
+
+    def poll(self):
+        return -signal.SIGTERM if self.stopped else None
+
+    def terminate(self):
+        self.stopped = True
+
+    def wait(self, timeout=None):
+        return self.poll()
+
+
 class LaunchTest(unittest.TestCase):
     def test_every_process_learns_its_place(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -75,6 +92,23 @@ class LaunchTest(unittest.TestCase):
         with mock.patch.object(launch, "_listenable", lambda port: False):
             with self.assertRaisesRegex(RuntimeError, "--port"):
                 launch._free_port()
+
+    def test_a_stop_while_the_processes_start_stops_those_already_started(self):
+        """SIGTERM is caught from before the first process starts, so one that comes as the second starts stops the
+        first rather than ending the launcher and leaving the first running."""
+        started = []
+
+        def start(command, env):
+            self.assertIs(signal.getsignal(signal.SIGTERM), launch._raise_terminated)
+            if started:
+                launch._raise_terminated(signal.SIGTERM, None)
+            started.append(_RunningProcess())
+            return started[-1]
+
+        with mock.patch.object(launch.subprocess, "Popen", start):
+            status = launch.main(["--processes", "3", "-c", "pass"])
+        self.assertEqual(status, 128 + signal.SIGTERM)
+        self.assertEqual([process.stopped for process in started], [True])
 
 
 if __name__ == "__main__":
