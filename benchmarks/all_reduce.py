@@ -10,7 +10,9 @@ machine or connections whose buffers have grown further, and a few sums
 through each warm the connections up first. A sum is as slow as its
 slowest process, so for each sum the benchmark keeps the longest time any
 process measured. Rank 0 prints one line of JSON per route with the median
-of those times.
+of those times, and the fastest of them: on a machine busy with other work,
+a slower sum mostly measures how long the processes waited for a processor,
+so the fastest sum is the one that says most about the route itself.
 
 Processes the launcher starts on one machine meet through Unix-domain
 sockets; `--tcp` makes them meet over TCP, as processes of several
@@ -60,7 +62,8 @@ def main():
             if group.is_root:
                 print(json.dumps({"route": route, "megabytes": settings.megabytes, "processes": group.size,
                                   "unix_sockets": group.unix_sockets,
-                                  "seconds": round(statistics.median(slowest), 4)}), flush=True)
+                                  "seconds": round(statistics.median(slowest), 4),
+                                  "fastest": round(min(slowest), 4)}), flush=True)
 
 
 if __name__ == "__main__":

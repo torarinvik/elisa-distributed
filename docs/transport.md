@@ -179,8 +179,8 @@ same bits on every process and on every run of a group of the same size,
 but the two routes, or two group sizes, may differ in the last bits.
 
 `benchmarks/all_reduce.py` times both routes. Run through the launcher, it
-prints the median time of each, as seen by the slowest process; `--tcp`
-keeps the processes on TCP:
+prints the median and the fastest time of each, as seen by the slowest
+process; `--tcp` keeps the processes on TCP:
 
 ```sh
 python3 -m elisa_le_distributed.launch --processes 4 benchmarks/all_reduce.py --megabytes 64
@@ -197,7 +197,10 @@ On one machine every byte any process sends passes through the same
 memory, so the ring gains less than it does between machines, where each
 connection has a network link of its own and the star's rank 0 must take
 the whole buffer from every process over one link. A test checks that the
-ring beats the star on 64 MB with 4 processes.
+ring beats the star on 64 MB with 4 processes. It compares the fastest
+sums, because a machine busy with other programs makes every process of a
+sum wait for a processor, and the median then measures that wait more than
+the route.
 
 ## Timeouts
 
