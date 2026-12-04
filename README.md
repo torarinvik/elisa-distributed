@@ -59,9 +59,10 @@ You need:
   in generic functions and in `catch` arms, `ELISA_TARGET_BIG_ENDIAN`, and
   the standard library's `monotonic_microseconds` clock: the compiler's
   `error-union-fixes` branch, until it reaches the compiler's main branch.
-  That branch also merges the compiler's `f16-type`, `emit-msl` and
-  `library-integration` branches, which hold its `f16` and Metal work, so
-  the same compiler builds every backend of the core library. After
+  That branch also merges the compiler's main branch and its `f16-type`,
+  `emit-msl` and `library-integration` branches, which hold its `f16`,
+  Metal and view work, so the same compiler builds every backend of the
+  core library's current sources. After
   updating that branch, seed it again with
   `scripts/elisac_stage1.sh --seed`.
 - A checkout of the core library beside this one, at
@@ -70,7 +71,8 @@ You need:
   hooks for training one network across processes (a choice of GPU, a
   pause between each block's gradient and its step, and noise numbered by
   a sample's place in the whole batch), on its `distributed-training`
-  branch until it reaches the main branch.
+  branch until it reaches the main branch. That branch is the core's main
+  branch plus the hooks, so it merges into main as a fast-forward.
 
 Build the transport and run the tests from the repository root:
 

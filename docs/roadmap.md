@@ -36,6 +36,10 @@ by its own tests:
 5. **A public fitting loop.** `PopulationFitting` is public, so
    `DistributedPopulation` no longer reuses a private class.
 
+The hooks live on the core library's `distributed-training` branch. That
+branch is the core's main branch with the hooks added, so merging it into
+main is a fast-forward.
+
 The transport gained what this needs:
 
 - **A ring all-reduce** for 32-bit and 64-bit floats, with a fixed order of
@@ -62,8 +66,9 @@ cannot talk to each other directly.
 
 Linux, FreeBSD and Windows builds of the transport are cross-compiled on
 every change but have not run yet; the README's
-[Platforms](../README.md#platforms) section lists each platform's state. Running the test suite on each is the next step for
-them, starting with Linux on x86-64 and ARM64.
+[Platforms](../README.md#platforms) section lists each platform's state.
+Running the test suite on each is the next step for them, starting with
+Linux on x86-64 and ARM64.
 
 ## Later: local updates
 
