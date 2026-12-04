@@ -59,8 +59,11 @@ You need:
   in generic functions and in `catch` arms, `ELISA_TARGET_BIG_ENDIAN`, and
   the standard library's `monotonic_microseconds` clock: the compiler's
   `error-union-fixes` branch, until it reaches the compiler's main branch.
-  That branch also holds the compiler's `f16` and Metal work, so the same
-  compiler builds every backend of the core library.
+  That branch also merges the compiler's `f16-type`, `emit-msl` and
+  `library-integration` branches, which hold its `f16` and Metal work, so
+  the same compiler builds every backend of the core library. After
+  updating that branch, seed it again with
+  `scripts/elisac_stage1.sh --seed`.
 - A checkout of the core library beside this one, at
   `../elisa-latent-equilibrium`, built for the devices you want to use.
   Its README says how. `DataParallelNetwork` needs the core library's
