@@ -56,16 +56,16 @@ You need:
 - Python 3.9 or newer.
 - A C compiler. On Windows, use MinGW's or zig's, which link against
   Winsock.
-- An Elisa Stage1 compiler (`elisac-stage1`) with error unions that work
-  in generic functions and in `catch` arms, `ELISA_TARGET_BIG_ENDIAN`, and
-  the standard library's `monotonic_microseconds` clock: the compiler's
-  `error-union-fixes` branch, until it reaches the compiler's main branch.
-  That branch also merges the compiler's main branch and its `f16-type`,
-  `emit-msl` and `library-integration` branches, which hold its `f16`,
-  Metal and view work, so the same compiler builds every backend of the
-  core library's current sources. After
-  updating that branch, seed it again with
-  `scripts/elisac_stage1.sh --seed`.
+- An Elisa Stage1 compiler (`elisac-stage1`) built from the compiler's
+  `main` branch at commit `c0bfb58e0` or later. Older builds lack things
+  that this library or the core library needs: error unions that work in
+  generic functions and in `catch` arms, `ELISA_TARGET_BIG_ENDIAN`, the
+  standard library's `monotonic_microseconds` clock, and the Metal code
+  generation that the core library's Metal kernels are written for. After
+  updating the compiler's checkout, build it again there with
+  `scripts/elisac_stage1.sh --seed`. The copy installed at
+  `~/.elisac/elisac-stage1` does not follow the checkout, so if you use it,
+  install it again with the compiler's `scripts/install_stage1.sh`.
 - A checkout of the core library beside this one, at
   `../elisa-latent-equilibrium`, built for the devices you want to use.
   Its README says how. `DataParallelNetwork` needs the core library's
