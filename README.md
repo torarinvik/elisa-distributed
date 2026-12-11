@@ -1,4 +1,4 @@
-# Elisa LE Distributed
+# Elisa Distributed
 
 Train the networks of [Elisa Learn](https://github.com/torarinvik/elisa-learn),
 the core library (checked out as `elisa-learn`, imported as

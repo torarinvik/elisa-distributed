@@ -57,7 +57,7 @@ module Messages:
 
         def wrong_version(message: mutable view[u8], expected: u64, found: u64) -> usize:
             counted: usize = with_number(message, append(message, with_number(message, append(message, 0, "a process speaks version "), found), " of the transport's protocol while this process speaks version "), expected)
-            append(message, counted, "; every process of a group must run the same release of elisa-le-distributed")
+            append(message, counted, "; every process of a group must run the same release of elisa-distributed")
 
         # Appends "rank N", or "a process that connected" where the rank is not known yet.
         def with_peer(message: mutable view[u8], offset: usize, peer: u32) -> usize:
