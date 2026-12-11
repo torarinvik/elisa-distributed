@@ -44,7 +44,7 @@ def environment():
         import elisa_latent_equilibrium
         core = Path(elisa_latent_equilibrium.__file__).resolve().parents[1]
     except ImportError:
-        core = REPOSITORY.parent / "elisa-latent-equilibrium" / "src"
+        core = REPOSITORY.parent / "elisa-learn" / "src"
     paths = [str(REPOSITORY / "src"), str(core), str(TESTS)]
     inherited = os.environ.get("PYTHONPATH")
     return dict(os.environ, PYTHONPATH=os.pathsep.join(paths + ([inherited] if inherited else [])))

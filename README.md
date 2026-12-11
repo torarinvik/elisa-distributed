@@ -1,7 +1,7 @@
 # Elisa LE Distributed
 
 Train the networks of [Elisa Learn](https://github.com/torarinvik/elisa-learn),
-the core library (checked out as `elisa-latent-equilibrium`, imported as
+the core library (checked out as `elisa-learn`, imported as
 `elisa_latent_equilibrium`), on several processes at once: on one machine,
 or on many machines of a cluster. It works in two ways:
 
@@ -67,7 +67,7 @@ You need:
   `~/.elisac/elisac-stage1` does not follow the checkout, so if you use it,
   install it again with the compiler's `scripts/install_stage1.sh`.
 - A checkout of the core library beside this one, at
-  `../elisa-latent-equilibrium`, built for the devices you want to use.
+  `../elisa-learn`, built for the devices you want to use.
   Its README says how. `DataParallelNetwork` needs the core library's
   hooks for training one network across processes (a choice of GPU, a
   pause between each block's gradient and its step, and noise numbered by
@@ -81,7 +81,7 @@ make test
 ```
 
 Set `ELISAC=/path/to/elisac-stage1` when the compiler is not on your
-`PATH`, and `CORE=/path/to/elisa-latent-equilibrium` when the core library
+`PATH`, and `CORE=/path/to/elisa-learn` when the core library
 is somewhere else. If the compiler reports that the "stage1 product is
 stale", rebuild it with `~/.elisac/stage1/scripts/elisac_stage1.sh --seed`
 or point `ELISAC` at a fresh build.
@@ -95,7 +95,7 @@ Then make both libraries importable and run the example on three
 processes:
 
 ```sh
-export PYTHONPATH="$PWD/src:$PWD/../elisa-latent-equilibrium/src${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="$PWD/src:$PWD/../elisa-learn/src${PYTHONPATH:+:$PYTHONPATH}"
 python3 -m elisa_le_distributed.launch --processes 3 examples/distributed_ensemble.py --device cpu
 ```
 

@@ -3,7 +3,7 @@
 ELISAC ?= elisac-stage1
 PYTHON ?= python3
 # The core library this one trains with: a checkout beside this one by default.
-CORE ?= ../elisa-latent-equilibrium
+CORE ?= ../elisa-learn
 # Links the transports `make cross` builds for other systems: zig carries every system's C library.
 ZIG ?= zig
 
