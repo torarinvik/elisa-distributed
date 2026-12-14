@@ -158,9 +158,9 @@ two routes:
 - **The ring.** The buffer is cut into as many chunks as the group has
   processes. In the first half of the sum, at each step every process
   passes one chunk's running sum to its right-hand neighbour and adds its
-  own numbers to the chunk arriving from its left, 262,144 numbers at a
-  time (1 MiB of FP32) as soon as they have arrived, while the rest is
-  still on its way. After one step fewer than the group has processes, each process
+  own numbers to the chunk arriving from its left, each number as soon
+  as it has arrived whole, while the rest is still on its way: the
+  exchange reports its arrivals through an effect whose handler adds them. After one step fewer than the group has processes, each process
   holds one chunk's total. In the second half, the processes pass the
   totals round until each holds all of them. Every process sends and
   receives about twice the buffer, however many processes there are, and

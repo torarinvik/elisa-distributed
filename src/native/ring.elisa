@@ -81,38 +81,31 @@ module Ring:
         def part_of[Element](socket: i32, peer: u32, values: view[Element], chunk: Chunk) -> Exchange::Transfer can[Unsafe.PointerCast]:
             Exchange::Transfer{socket: socket, peer: peer, data: Memory::start_of[Element](values) + chunk.start * size_of(Element), count: chunk.count * size_of(Element)}
 
-        # How many values of an arriving chunk are added at a time: each part is added as soon as it is whole, while the rest is on its way.
-        const PART_VALUES: usize = 262144
-
-        # How many parts a chunk of `count` values is added in: one at least, so that a step with no values to add still sends its own.
-        def parts_in(count: usize) -> usize:
-            (count + PART_VALUES - 1) / PART_VALUES if count > 0 else 1
-
-        # Part `part` of a chunk of `count` values, counted from the chunk's start: `PART_VALUES` of them, or what is left for the last part.
-        def part_of_chunk(count: usize, part: usize) -> Chunk:
-            requires part < parts_in(count)
-            Chunk{start: part * PART_VALUES, count: PART_VALUES if count - part * PART_VALUES > PART_VALUES else count - part * PART_VALUES}
-
         """
         A step of the first half: sends the running sum of chunk `leaving` to
         the right, receives that of chunk `arriving` from the left into
-        `scratch`, and adds this process's values to it. Each part of the
-        arriving chunk is added as soon as it has arrived, while the
-        connections carry the rest; the last waits until this process's own
-        chunk has left too.
+        `scratch`, and adds this process's values to it. Each value is added
+        as soon as it has arrived, while the connections carry the rest.
         """
         def scattered[Element](links: Links, values: mutable view[Element], scratch: mutable view[Element], leaving: Chunk, arriving: Chunk) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
             requires scratch.len >= arriving.count
             outgoing: Exchange::Transfer = part_of[Element](links.right, right_of(links.seat), values, leaving)
             incoming: Exchange::Transfer = part_of[Element](links.left, left_of(links.seat), scratch, Chunk{start: 0, count: arriving.count})
             try Wire::headers_swapped(Wire::Operation.RingAllReduce, outgoing, incoming, links.milliseconds)
-            for part in 0..<parts_in(arriving.count) |progress: Exchange::Progress = Exchange::started()|:
-                whole: Chunk = part_of_chunk(arriving.count, part)
-                progress <-
-                    goal: Exchange::Progress = Exchange::finished(outgoing, incoming) if part + 1 == parts_in(arriving.count) else Exchange::Progress{sent: 0, received: (whole.start + whole.count) * size_of(Element)}
-                    try Exchange::advanced(outgoing, incoming, progress, goal, links.milliseconds)
-                for position in whole.start..<whole.start + whole.count:
-                    values[arriving.start + position] <- scratch[position] + values[arriving.start + position]
+            added: mutable usize = 0
+            _ = try added_on_arrival[Element](outgoing, incoming, values[arriving.start:arriving.start + arriving.count], scratch, &added, links.milliseconds)
+
+        # Exchanges `outgoing` and `incoming`, adding each value of `scratch` to the value of `values` in its place as soon as it has arrived.
+        def added_on_arrival[Element](outgoing: Exchange::Transfer, incoming: Exchange::Transfer, values: mutable view[Element], scratch: view[Element], added: mutable usize&, milliseconds: i32) -> Exchange::Progress error[Faults::Fault]:
+            can Exchange::Arriving[Element] with Adding(values, scratch, added):
+                return try Exchange::moved[Element](outgoing, incoming, milliseconds)
+
+        # Adds each value of `scratch` that has arrived and is not yet `added` to the value of `values` in its place.
+        handler static Adding[Element](values: mutable view[Element], scratch: view[Element], added: mutable usize&) for Exchange::Arriving[Element]:
+            def arrived(count: usize) -> void:
+                for position in added..<count:
+                    values[position] <- scratch[position] + values[position]
+                added <- count
 
         # A step of the second half: sends the total of chunk `leaving` to the right, and receives that of chunk `arriving` from the left in its place.
         def gathered[Element](links: Links, values: mutable view[Element], leaving: Chunk, arriving: Chunk) -> void error[Faults::Fault] can[Unsafe.PointerCast]:

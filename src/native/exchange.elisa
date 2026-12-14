@@ -3,9 +3,11 @@ Moving bytes two ways at once: sending to one process while receiving from
 another. A ring all-reduce does this at every step, and a process that
 only sent, or only received, until done could wait on a neighbour that
 waits on it. `poll` watches both connections, and each side moves what it
-can whenever it can. Both connections must have been kept from waiting,
-through `Platform::kept_from_waiting`: a connection that waits takes all
-of a long send before it returns, however little room it had.
+can whenever it can. The exchange tells its caller, through the effect
+`Arriving`, as the values it receives arrive, so the caller can use them
+while the rest is on its way. Both connections must have been kept from
+waiting, through `Platform::kept_from_waiting`: a connection that waits
+takes all of a long send before it returns, however little room it had.
 """
 
 module Exchange:
@@ -22,33 +24,41 @@ module Exchange:
             sent: usize
             received: usize
 
-        # The progress of an exchange that has not started.
-        def started() -> Progress:
-            Progress{sent: 0, received: 0}
-
-        # The progress of an exchange of `outgoing` and `incoming` that has finished.
-        def finished(outgoing: Transfer, incoming: Transfer) -> Progress:
-            Progress{sent: outgoing.count, received: incoming.count}
+        # Values of type `Element` arriving through an exchange: `arrived(count)` says that the first `count` of them are now whole.
+        effect Arriving[Element]:
+            def arrived(count: usize) -> void
 
         # Sends `outgoing` and receives `incoming` at the same time, waiting at most `milliseconds` at a time for either connection.
         def exchanged(outgoing: Transfer, incoming: Transfer, milliseconds: i32) -> void error[Faults::Fault]:
-            _ = try advanced(outgoing, incoming, started(), finished(outgoing, incoming), milliseconds)
+            _ = try unwatched(outgoing, incoming, milliseconds)
 
         """
-        Carries on an exchange of `outgoing` and `incoming` that has got as far
-        as `progress` until it has got at least as far as `goal`, and returns
-        how far it got. Both connections move what they can all the while, so
-        the exchange may get further than `goal` asks.
+        Sends `outgoing` and receives `incoming`, values of type `Element`, at
+        the same time, waiting at most `milliseconds` at a time for either
+        connection. Each time more of the incoming values have arrived whole,
+        it performs `Arriving[Element].arrived` with how many have, while the
+        rest is on its way. Returns how far it got: all of both.
         """
-        def advanced(outgoing: Transfer, incoming: Transfer, progress: Progress, goal: Progress, milliseconds: i32) -> Progress error[Faults::Fault]:
-            requires goal.sent <= outgoing.count and goal.received <= incoming.count
-            while reached.sent < goal.sent or reached.received < goal.received |reached: Progress = progress| -> reached:
+        def moved[Element](outgoing: Transfer, incoming: Transfer, milliseconds: i32) -> Progress error[Faults::Fault] can Arriving[Element]:
+            while reached.sent < outgoing.count or reached.received < incoming.count |reached: Progress = Progress{sent: 0, received: 0}| -> reached:
                 watched: Watched = watched_for(outgoing.socket if reached.sent < outgoing.count else -1, incoming.socket if reached.received < incoming.count else -1, milliseconds)
-                raise Faults::Fault.TimedOut(incoming.peer if reached.received < goal.received else outgoing.peer) if watched.ready == 0
+                raise Faults::Fault.TimedOut(incoming.peer if reached.received < incoming.count else outgoing.peer) if watched.ready == 0
                 raise Faults::Fault.ReceiveFailed(incoming.peer, SystemErrors::last_error()) if watched.ready < 0 and not SystemErrors::interrupted()
-                reached <- Progress{sent: reached.sent + (try pushed(outgoing, reached.sent) if watched.writable else 0), received: reached.received + (try pulled(incoming, reached.received) if watched.readable else 0)}
+                received: usize = reached.received + (try pulled(incoming, reached.received) if watched.readable else 0)
+                Arriving[Element].arrived(received / size_of(Element)) if received / size_of(Element) > reached.received / size_of(Element)
+                reached <- Progress{sent: reached.sent + (try pushed(outgoing, reached.sent) if watched.writable else 0), received: received}
 
     private:
+        # Arrivals nobody uses.
+        handler static Unused for Arriving[u8]:
+            def arrived(count: usize) -> void:
+                pass
+
+        # An exchange whose arrivals nobody uses.
+        def unwatched(outgoing: Transfer, incoming: Transfer, milliseconds: i32) -> Progress error[Faults::Fault]:
+            can Arriving[u8] with Unused:
+                return try moved[u8](outgoing, incoming, milliseconds)
+
         # What one `poll` found: how many sockets are ready, negative on failure, and which way each can move.
         struct Watched:
             ready: i32
