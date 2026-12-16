@@ -23,6 +23,7 @@ include "./messages.elisa"
 include "./ring.elisa"
 include "./rendezvous.elisa"
 include "./collectives.elisa"
+include "./training.elisa"
 
 module Group:
     public:
@@ -134,6 +135,14 @@ module Group:
         def ring_sum_f64(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, values: mutable view[f64], scratch: mutable view[f64], message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
             ring_sum[f64](rank, sockets, ring, timeout, values, scratch, message)
 
+        # One collective per training pause. Both routes use the same FP64 wire format.
+        def exchange_block(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, use_ring: bool, share: usize, batch: usize, gradient: mutable view[f32], calibration: mutable view[f32], loss: mutable view[f64], sums: mutable view[f64], scratch: mutable view[f64], message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
+            return Messages::refusal(message, "invalid training shard") if share == 0 or share > batch
+            return Messages::refusal(message, "invalid training block") if calibration.len % 3 != 0 or loss.len != 1
+            return Messages::refusal(message, "invalid training workspace") if sums.len <= gradient.len or sums.len - gradient.len - 1 != 2 * (calibration.len / 3)
+            can Training::Reduction with BlockSum(rank, sockets, ring, timeout, use_ring, scratch, message):
+                return Training::exchange(share, batch, rank == 0, gradient, calibration, loss, sums)
+
         # The version of the protocol this transport speaks, which every process of a group must share.
         def protocol_version() -> u32:
             Wire::VERSION
@@ -142,6 +151,13 @@ module Group:
         const SUCCEEDED: i32 = 1
         const NOT_CONNECTED: sview = "the group is not connected, or has been closed"
         const LENGTHS_MISFIT: sview = "lengths must hold one length per process, this process's own the length of its bytes, and the gathered bytes must have room for all of them"
+
+        handler static BlockSum(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, use_ring: bool, scratch: mutable view[f64], message: mutable view[u8]) for Training::Reduction:
+            def sum(values: mutable view[f64]) -> i32:
+                if use_ring:
+                    ring_sum[f64](rank, sockets, ring, timeout, values, scratch, message) can Unsafe.PointerCast
+                else:
+                    star_sum[f64](rank, sockets, values, scratch, message) can Unsafe.PointerCast
 
         # Checks on the star that every process sums as many values, then sums them round the ring.
         def summed_round_ring[Element](group: Collectives::Group, links: Ring::Links, values: mutable view[Element], scratch: mutable view[Element]) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
@@ -178,3 +194,4 @@ export fn elisa_group_star_sum_f32(rank: u32, sockets: view[i32], values: mutabl
 export fn elisa_group_star_sum_f64(rank: u32, sockets: view[i32], values: mutable view[f64], arrivals: mutable view[f64], message: mutable view[u8]) -> i32 = Group::star_sum_f64
 export fn elisa_group_ring_sum_f32(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, values: mutable view[f32], scratch: mutable view[f32], message: mutable view[u8]) -> i32 = Group::ring_sum_f32
 export fn elisa_group_ring_sum_f64(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, values: mutable view[f64], scratch: mutable view[f64], message: mutable view[u8]) -> i32 = Group::ring_sum_f64
+export fn elisa_group_exchange_block(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, use_ring: bool, share: usize, batch: usize, gradient: mutable view[f32], calibration: mutable view[f32], loss: mutable view[f64], sums: mutable view[f64], scratch: mutable view[f64], message: mutable view[u8]) -> i32 = Group::exchange_block

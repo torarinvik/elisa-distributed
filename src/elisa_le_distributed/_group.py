@@ -237,6 +237,20 @@ class ProcessGroup:
             self._called(f"elisa_group_star_sum_{suffix}", *_view(values), *_view(arrivals))
         return buffer
 
+    def _exchange_block(self, share, batch, gradient, calibration, loss):
+        """Lend a paused block and contiguous FP64 workspace for one native reduction."""
+        count = len(gradient) + 2 * (len(calibration) // 3) + 1
+        use_ring = count * 8 >= RING_THRESHOLD
+        room = -(-count // self._size) if use_ring else count if self.is_root else 0
+        sums = (c_double * count)()
+        scratch = (c_double * room)() if room else None
+        gradients = (c_float * len(gradient)).from_buffer(gradient)
+        statistics = (c_float * len(calibration)).from_buffer(calibration)
+        losses = (c_double * 1)(loss)
+        self._called("elisa_group_exchange_block", self._ring, 2, self._timeout, use_ring, share, batch,
+                     *_view(gradients), *_view(statistics), *_view(losses), *_view(sums), *_view(scratch))
+        return losses[0]
+
     def broadcast_object(self, value=None, *, root=0):
         """Every process's copy of `value`, which JSON can hold, as rank `root` passed it."""
         encoded = json.dumps(value, allow_nan=False).encode() if self._rank == self._root(root) else None

@@ -1,5 +1,5 @@
 """The native transport, loaded once per process, with the C signatures of its entry points."""
-from ctypes import CDLL, c_int, c_size_t, c_uint16, c_uint32, c_void_p
+from ctypes import CDLL, c_bool, c_int, c_size_t, c_uint16, c_uint32, c_void_p
 from pathlib import Path
 import sys
 from threading import Lock
@@ -35,6 +35,10 @@ def _declared(native):
     native.elisa_group_protocol_version.argtypes = []
     native.elisa_group_protocol_version.restype = c_uint32
     native.elisa_group_connect.argtypes = [c_uint32, *VIEW, c_uint16, *VIEW, c_uint32, *VIEW, *VIEW, *VIEW, *VIEW]
+    native.elisa_group_exchange_block.argtypes = [
+        c_uint32, *VIEW, *VIEW, c_uint32, c_bool, c_size_t, c_size_t, *VIEW, *VIEW, *VIEW, *VIEW, *VIEW, *VIEW
+    ]
+    native.elisa_group_exchange_block.restype = c_int
     native.elisa_group_close.argtypes = [*VIEW]
     native.elisa_group_close.restype = None
     native.elisa_group_barrier.argtypes = [c_uint32, *VIEW, *VIEW]

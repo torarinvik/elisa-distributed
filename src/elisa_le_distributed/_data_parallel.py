@@ -152,14 +152,15 @@ class DataParallelNetwork:
             raise TypeError("before_step must be a function that takes a BlockPause")
 
         def paused(pause):
-            if self._group.size > 1:
-                self._exchanged(pause)
+            self._exchanged(pause)
             if before_step is not None:
                 before_step(pause)
 
+        # A single process can use Learn's fused block when no user hook needs a pause.
+        hook = before_step if self._group.size == 1 else paused
         return self._local.train_blocks(self._share(inputs, "inputs"), self._share(targets, "targets"),
-                                        first_sample=self._samples.start, whole_batch=self._batch, before_step=paused,
-                                        **settings)
+                                        first_sample=self._samples.start, whole_batch=self._batch,
+                                        before_step=hook, **settings)
 
     def evaluate(self, inputs, targets, **settings):
         """The whole batch's loss with learning off, as `MultilayerGLE.evaluate` gives it."""
@@ -207,30 +208,14 @@ class DataParallelNetwork:
         the next block's sums count the earlier blocks once, and every
         process fits the gains from the whole sums.
         """
-        share = len(self._samples)
         gradient = pause.gradient() if pause.kind != "replay" else array("f")
         calibration = pause.calibration() if pause.kind == "gradient" else array("f")
-        neurons = len(calibration) // 3
-        sums = array("d", [value * share for value in gradient])
-        sums.extend(calibration[:2 * neurons].tolist())
-        sums.append(pause.losses[0] * share)
-        self._group.all_reduce_sum_into(sums)
+        loss = self._group._exchange_block(len(self._samples), self._batch, gradient, calibration, pause.losses[0])
         if gradient:
-            pause.set_gradient(array("f", [value / self._batch for value in sums[:len(gradient)]]))
+            pause.set_gradient(gradient)
         if calibration:
-            pause.set_calibration(self._calibrated(sums[len(gradient):len(gradient) + 2 * neurons],
-                                                   calibration[2 * neurons:]))
-        pause.losses = [sums[-1] / self._batch]
-
-    def _calibrated(self, sums, gains):
-        """What this process keeps for the calibrated boundary, from every process's running sums of products and
-        squares, `sums`, and the gains each neuron has now. A gain is refitted, as the device fits it, from the
-        rounded sums of a neuron whose squares are positive."""
-        products, squares = array("f", sums[:len(gains)]), array("f", sums[len(gains):])
-        fitted = array("f", [product / square if square > 0 else gain
-                             for product, square, gain in zip(products, squares, gains)])
-        kept = products + squares if self._group.is_root else array("f", [0.0]) * (2 * len(gains))
-        return kept + fitted
+            pause.set_calibration(calibration)
+        pause.losses = [loss]
 
     def _share(self, values, name):
         """This process's samples of every frame of `values`, which holds frames of the whole batch or of this

@@ -1,8 +1,10 @@
 """Every collective gives every process what it promises, for groups of one process and of several."""
+from array import array
 import struct
 import unittest
 
-from elisa_le_distributed import ProcessGroup
+from elisa_le_distributed import GroupError, ProcessGroup
+from elisa_le_distributed._group import RING_THRESHOLD
 from harness import TIMEOUT, free_port, in_threads
 
 
@@ -28,6 +30,31 @@ class CollectivesTest(unittest.TestCase):
 
     def collectively(self, size, work):
         return collectively(size, work, self.UNIX_SOCKETS)
+
+    def test_block_exchange_weights_means_and_preserves_calibration_ownership(self):
+        def exchange(group):
+            share = 3 - group.rank
+            for width in (1, RING_THRESHOLD // 8):
+                gradient = array("f", [1 + group.rank]) * width
+                calibration = array("f", [1, 2, 3, 0, 1, 0.25])
+                loss = group._exchange_block(share, 5, gradient, calibration, 1 + group.rank)
+                self.assertEqual(loss, 1.4)
+                self.assertEqual(gradient, array("f", [1.4]) * width)
+                statistics = [2, 4, 6, 0] if group.is_root else [0] * 4
+                self.assertEqual(calibration, array("f", statistics + [1 / 3, 0.25]))
+            # Replay exchanges just the loss.
+            return group._exchange_block(share, 5, array("f"), array("f"), 1 + group.rank)
+
+        self.assertEqual(self.collectively(2, exchange), [1.4, 1.4])
+
+    def test_invalid_block_leaves_gradient_and_calibration_untouched(self):
+        def exchange(group):
+            gradient, calibration = array("f", [2]), array("f", [3])
+            with self.assertRaisesRegex(GroupError, "invalid training block"):
+                group._exchange_block(1, 2, gradient, calibration, 0.0)
+            return list(gradient), list(calibration)
+
+        self.assertEqual(self.collectively(2, exchange), [([2], [3])] * 2)
 
     def test_barrier_returns_on_every_process(self):
         self.assertEqual(self.collectively(4, lambda group: group.barrier() or group.rank), [0, 1, 2, 3])

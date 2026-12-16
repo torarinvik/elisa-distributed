@@ -152,6 +152,13 @@ samples and 4 processes, rank 0 takes samples 0 to 3, rank 1 samples 4 to
 weighted by its share of the batch, and what the calibrated boundary
 learned from their samples, and every process takes the same step.
 
+At a pause, Python lends the block's buffers to Elisa. A static handler
+reduces gradients, calibration statistics and loss together in FP64 over
+the same star or ring as a regular sum. Every rank fits gains from the
+rounded statistics. Only rank 0 carries the sums into the next block,
+so earlier samples count once. Replay exchanges just the loss. The
+optional `before_step` hook runs after the exchange.
+
 ```python
 from elisa_le_distributed import DataParallelNetwork, ProcessGroup
 

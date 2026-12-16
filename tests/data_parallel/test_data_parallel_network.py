@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from elisa_latent_equilibrium import MultilayerGLE
 from elisa_le_distributed import DataParallelNetwork, ProcessGroup
@@ -117,6 +118,16 @@ class SharingTest(unittest.TestCase):
     def test_a_batch_needs_a_sample_for_every_process(self):
         with self.assertRaisesRegex(ValueError, "a batch of 2 samples cannot be shared by 3 processes"):
             samples_of(2, 3, 0)
+
+    def test_one_process_only_pauses_for_a_user_hook(self):
+        with ProcessGroup(0, 1, port=free_port()) as group:
+            network = DataParallelNetwork.from_widths(2, (2, 1), group=group)
+            with patch.object(MultilayerGLE, "train_blocks") as train:
+                network.train_blocks([], [])
+                self.assertIsNone(train.call_args.kwargs["before_step"])
+                hook = list().append
+                network.train_blocks([], [], before_step=hook)
+                self.assertIs(train.call_args.kwargs["before_step"], hook)
 
     def test_the_whole_batch_is_numbered_by_the_network_itself(self):
         with ProcessGroup(0, 1, port=free_port()) as group:
