@@ -74,7 +74,7 @@ class LaunchTest(unittest.TestCase):
     def test_a_module_runs_with_its_own_options(self):
         finished = launched(2, "-m", "json.tool", "--help")
         self.assertEqual(finished.returncode, 0, finished.stderr)
-        self.assertEqual(finished.stdout.count("usage: python -m json.tool"), 2)
+        self.assertEqual(finished.stdout.count(f"usage: {Path(sys.executable).name} -m json.tool"), 2)
 
     def test_the_port_is_one_nothing_listens_on_below_the_outgoing_ports(self):
         """Rank 0's port comes from below the ports outgoing connections take, and one in use is passed over."""
