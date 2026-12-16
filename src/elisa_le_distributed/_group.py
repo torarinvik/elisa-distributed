@@ -98,6 +98,8 @@ class ProcessGroup:
         self._sockets = (c_int * size)(*([-1] * size))
         self._ring = (c_int * 2)(-1, -1)
         self._open = False
+        self._block_sums = self._block_scratch = ()
+        self._block_loss = (c_double * 1)()
         host = socket.gethostbyname(address)
         prefix = _socket_prefix(host, port) if unix_sockets else b""
         self._unix_sockets = bool(prefix) and size > 1
@@ -108,6 +110,7 @@ class ProcessGroup:
                                                message, len(message)):
             self._closed_connections()
             raise GroupError(self._described(message))
+        self._message = message
         self._open = True
 
     @classmethod
@@ -156,6 +159,7 @@ class ProcessGroup:
             if self._open:
                 self._closed_connections()
                 self._open = False
+                self._block_sums = self._block_scratch = ()
 
     def barrier(self):
         """Return once every process of the group has called `barrier`."""
@@ -242,14 +246,21 @@ class ProcessGroup:
         count = len(gradient) + 2 * (len(calibration) // 3) + 1
         use_ring = count * 8 >= RING_THRESHOLD
         room = -(-count // self._size) if use_ring else count if self.is_root else 0
-        sums = (c_double * count)()
-        scratch = (c_double * room)() if room else None
         gradients = (c_float * len(gradient)).from_buffer(gradient)
         statistics = (c_float * len(calibration)).from_buffer(calibration)
-        losses = (c_double * 1)(loss)
-        self._called("elisa_group_exchange_block", self._ring, 2, self._timeout, use_ring, share, batch,
-                     *_view(gradients), *_view(statistics), *_view(losses), *_view(sums), *_view(scratch))
-        return losses[0]
+        with self._lock:
+            self._require_open()
+            # The transport overwrites every used element. Lend only the active
+            # prefix, especially when a gradient block is followed by replay.
+            if len(self._block_sums) < count:
+                self._block_sums = (c_double * count)()
+            if len(self._block_scratch) < room:
+                self._block_scratch = (c_double * room)()
+            self._block_loss[0] = loss
+            arguments = (self._ring, 2, self._timeout, use_ring, share, batch, *_view(gradients), *_view(statistics),
+                         self._block_loss, 1, self._block_sums, count, self._block_scratch if room else None, room)
+            self._call_locked(transport().elisa_group_exchange_block, arguments)
+            return self._block_loss[0]
 
     def broadcast_object(self, value=None, *, root=0):
         """Every process's copy of `value`, which JSON can hold, as rank `root` passed it."""
@@ -291,13 +302,17 @@ class ProcessGroup:
 
     def _called(self, entry, *arguments):
         """Call the collective `entry` with this process's rank and sockets ahead of `arguments`."""
-        message = create_string_buffer(_MESSAGE_BYTES)
         with self._lock:
-            if not self._open:
-                raise GroupError(f"rank {self._rank} of {self._size}: the group has been closed")
-            if not getattr(transport(), entry)(self._rank, self._sockets, self._size, *arguments, message,
-                                               len(message)):
-                raise GroupError(self._described(message))
+            self._require_open()
+            self._call_locked(getattr(transport(), entry), arguments)
+
+    def _require_open(self):
+        if not self._open:
+            raise GroupError(f"rank {self._rank} of {self._size}: the group has been closed")
+
+    def _call_locked(self, function, arguments):
+        if not function(self._rank, self._sockets, self._size, *arguments, self._message, _MESSAGE_BYTES):
+            raise GroupError(self._described(self._message))
 
     def _closed_connections(self):
         transport().elisa_group_close(self._sockets, self._size)

@@ -47,6 +47,29 @@ class CollectivesTest(unittest.TestCase):
 
         self.assertEqual(self.collectively(2, exchange), [1.4, 1.4])
 
+    def test_block_workspace_reuses_only_the_active_prefix_and_closes(self):
+        def exchange(group):
+            empty = array("f")
+            width = RING_THRESHOLD // 8
+            gradient = array("f", [group.rank + 1]) * width
+            group._exchange_block(1, 2, gradient, empty, 1.0)
+            sums, scratch = group._block_sums, group._block_scratch
+            for count in (0, 3, width):
+                values = array("f", [group.rank + 4]) * count
+                loss = group._exchange_block(1, 2, values, empty, 7.0 + group.rank)
+                self.assertEqual(loss, 7.5)
+                self.assertEqual(values, array("f", [4.5]) * count)
+                self.assertIs(group._block_sums, sums)
+                self.assertIs(group._block_scratch, scratch)
+                values.append(0)
+            group.close()
+            with self.assertRaisesRegex(GroupError, "closed"):
+                group._exchange_block(1, 2, gradient, empty, 1.0)
+            self.assertFalse(group._block_sums)
+            self.assertFalse(group._block_scratch)
+
+        self.collectively(2, exchange)
+
     def test_invalid_block_leaves_gradient_and_calibration_untouched(self):
         def exchange(group):
             gradient, calibration = array("f", [2]), array("f", [3])

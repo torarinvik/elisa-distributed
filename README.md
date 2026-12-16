@@ -157,7 +157,9 @@ reduces gradients, calibration statistics and loss together in FP64 over
 the same star or ring as a regular sum. Every rank fits gains from the
 rounded statistics. Only rank 0 carries the sums into the next block,
 so earlier samples count once. Replay exchanges just the loss. The
-optional `before_step` hook runs after the exchange.
+optional `before_step` hook runs after the exchange. The group keeps enough
+FP64 workspace for its largest reduction and reuses it until the group closes.
+It retains no references to the caller's gradient or calibration buffers.
 
 ```python
 from elisa_le_distributed import DataParallelNetwork, ProcessGroup
