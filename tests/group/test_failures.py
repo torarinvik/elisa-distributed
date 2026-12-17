@@ -1,4 +1,5 @@
 """A group that cannot form, or whose processes disagree, raises GroupError with a message that says why."""
+from time import monotonic, sleep
 import unittest
 
 from elisa_le_distributed import GroupError, ProcessGroup
@@ -65,6 +66,30 @@ class DisagreementTest(unittest.TestCase):
     def test_a_process_that_stops_is_noticed(self):
         outcomes = self.joined(3, lambda group: None if group.rank == 2 else group.barrier())
         self.assertRegex(str(outcomes[0]), r"rank 2 closed its connection")
+
+    def test_a_process_that_stops_during_a_gather_is_noticed_while_another_is_late(self):
+        # Rank 0 hears from every process at once, so rank 2's closing ends the gather before the late rank 1 sends.
+        def work(group):
+            if group.rank == 2:
+                return None
+            if group.rank == 1:
+                sleep(1)
+            started = monotonic()
+            try:
+                group._gathered(b"x" * group.rank, [0, 1, 2], "elisa_group_gather")
+            except GroupError as error:
+                return started, monotonic(), error
+            return started, monotonic(), None
+
+        outcomes = self.joined(3, work)
+        self.assertRegex(str(outcomes[0][2]), r"rank 2 closed its connection")
+        self.assertLess(outcomes[0][1], outcomes[1][0])
+
+    def test_a_gathered_part_of_another_size_is_named(self):
+        # Rank 2 believes its part has 3 bytes; rank 0 expects 2.
+        outcomes = self.joined(3, lambda group: group._gathered(b"x" * (group.rank + (group.rank == 2)),
+                                                                [0, 1, 3 if group.rank == 2 else 2], "elisa_group_gather"))
+        self.assertRegex(str(outcomes[0]), r"rank 2 sent 3 bytes where this process expected 2")
 
     def test_a_closed_group_refuses_collectives(self):
         with ProcessGroup(0, 1, port=free_port()) as group:
