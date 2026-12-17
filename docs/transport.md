@@ -137,13 +137,25 @@ version 1, the first release's, had no greetings and no ring.
 | --- | --- |
 | barrier | Every process tells rank 0 it has arrived; rank 0 answers all of them once all have. |
 | broadcast | The root sends its bytes to rank 0 when it is not rank 0 itself, and rank 0 sends them to every other process. |
-| gather | Every process sends its bytes to rank 0, which places them in rank order. |
+| gather | Every process sends its bytes to rank 0, which hears from all of them at once and places them in rank order. |
 | all-gather | A gather, then a broadcast of the result from rank 0. |
 | star all-reduce | Every process sends its numbers to rank 0, which adds them in rank order and broadcasts the sums. |
 | ring all-reduce | The numbers travel round the ring, as the next section explains. |
 
 The sizes of a gather's parts can differ from process to process. The
 Python side first exchanges each part's length, then the parts.
+
+Rank 0 receives a gather's parts through one `poll` over every
+connection still owed bytes, so a late process holds up only its own
+part: the others' sends finish as soon as rank 0 can read them. Each
+part's receive is the same code as any other receive,
+`Wire::received_in_turn`, which performs the effect
+`Sockets::Readiness` before each read. Elsewhere a handler answers at
+once and the read waits on its connection; in a gather, `Hub`'s handler
+parks the receive as a one-shot continuation until `poll` finds its
+connection readable, and resumes it then. A fault in one part, or a
+wait that outlasts the timeout, cancels the parked receives before the
+fault is reported.
 
 ## Sums
 
@@ -298,8 +310,8 @@ the interface as a pointer and a length.
 | `elisa_group_close` | Close every socket of a view. |
 | `elisa_group_barrier` | Barrier. |
 | `elisa_group_broadcast` | Broadcast bytes from a root. |
-| `elisa_group_gather` | Gather bytes on rank 0. |
-| `elisa_group_all_gather` | Gather bytes on every process. |
+| `elisa_group_gather` | Gather bytes on rank 0, waiting at most `timeout` seconds at a time for any part. |
+| `elisa_group_all_gather` | Gather bytes on every process, with the same timeout. |
 | `elisa_group_star_sum_f32`, `_f64` | Sum through the star; rank 0 also lends a buffer for what arrives. |
 | `elisa_group_ring_sum_f32`, `_f64` | Sum round the ring; every process lends a buffer for one chunk. |
 
@@ -311,6 +323,7 @@ the interface as a pointer and a length.
 | `rendezvous.elisa` | How a group forms: greetings, checks, and the ring's links. |
 | `collectives.elisa` | Barrier, broadcast, gather, all-gather and the star's sum, and the check before a ring sum. |
 | `ring.elisa` | The ring's sum. |
+| `hub.elisa` | Rank 0 receiving from every other process at once. |
 | `wire.elisa` | The message header, greetings, and sending and receiving whole messages. |
 | `exchange.elisa` | Sending to one process while receiving from another. |
 | `sockets.elisa` | Listening, connecting, timeouts and complete sends and receives, over TCP or Unix-domain sockets. |

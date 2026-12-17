@@ -22,6 +22,8 @@ include "./wire.elisa"
 include "./messages.elisa"
 include "./ring.elisa"
 include "./rendezvous.elisa"
+include "std:effects.elisa"
+include "./hub.elisa"
 include "./collectives.elisa"
 include "./training.elisa"
 
@@ -77,18 +79,20 @@ module Group:
         after rank; `lengths` holds how many bytes each rank sends, and only
         rank 0's `gathered` needs room for them all.
         """
-        def gather(rank: u32, sockets: view[i32], local: view[u8], gathered: mutable view[u8], lengths: view[u64], message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
+        def gather(rank: u32, sockets: view[i32], timeout: u32, local: view[u8], gathered: mutable view[u8], lengths: view[u64], message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
             return Messages::refusal(message, NOT_CONNECTED) if not connected(rank, sockets)
+            return Messages::refusal(message, "the timeout must be at least one second") if timeout == 0
             return Messages::refusal(message, LENGTHS_MISFIT) if not lengths_fit(rank, sockets, local, gathered.len if rank == 0 else total_of(lengths), lengths)
-            catch Collectives::gather(Collectives::Group{rank: rank, sockets: sockets}, local, gathered, lengths):
+            catch Collectives::gather(Collectives::Group{rank: rank, sockets: sockets}, local, gathered, lengths, Platform::milliseconds_in(timeout)):
                 value: SUCCEEDED
                 error fault: Messages::failure(message, fault)
 
         # As `gather`, and then every process's `gathered`, which has room for every rank's bytes, holds them all.
-        def all_gather(rank: u32, sockets: view[i32], local: view[u8], gathered: mutable view[u8], lengths: view[u64], message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
+        def all_gather(rank: u32, sockets: view[i32], timeout: u32, local: view[u8], gathered: mutable view[u8], lengths: view[u64], message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
             return Messages::refusal(message, NOT_CONNECTED) if not connected(rank, sockets)
+            return Messages::refusal(message, "the timeout must be at least one second") if timeout == 0
             return Messages::refusal(message, LENGTHS_MISFIT) if not lengths_fit(rank, sockets, local, gathered.len, lengths)
-            catch Collectives::all_gather(Collectives::Group{rank: rank, sockets: sockets}, local, gathered, lengths):
+            catch Collectives::all_gather(Collectives::Group{rank: rank, sockets: sockets}, local, gathered, lengths, Platform::milliseconds_in(timeout)):
                 value: SUCCEEDED
                 error fault: Messages::failure(message, fault)
 
@@ -188,8 +192,8 @@ export fn elisa_group_connect(rank: u32, address: view[u8], port: u16, local: vi
 export fn elisa_group_close(sockets: mutable view[i32]) -> void = Group::close
 export fn elisa_group_barrier(rank: u32, sockets: view[i32], message: mutable view[u8]) -> i32 = Group::barrier
 export fn elisa_group_broadcast(rank: u32, sockets: view[i32], root: u32, values: mutable view[u8], message: mutable view[u8]) -> i32 = Group::broadcast
-export fn elisa_group_gather(rank: u32, sockets: view[i32], local: view[u8], gathered: mutable view[u8], lengths: view[u64], message: mutable view[u8]) -> i32 = Group::gather
-export fn elisa_group_all_gather(rank: u32, sockets: view[i32], local: view[u8], gathered: mutable view[u8], lengths: view[u64], message: mutable view[u8]) -> i32 = Group::all_gather
+export fn elisa_group_gather(rank: u32, sockets: view[i32], timeout: u32, local: view[u8], gathered: mutable view[u8], lengths: view[u64], message: mutable view[u8]) -> i32 = Group::gather
+export fn elisa_group_all_gather(rank: u32, sockets: view[i32], timeout: u32, local: view[u8], gathered: mutable view[u8], lengths: view[u64], message: mutable view[u8]) -> i32 = Group::all_gather
 export fn elisa_group_star_sum_f32(rank: u32, sockets: view[i32], values: mutable view[f32], arrivals: mutable view[f32], message: mutable view[u8]) -> i32 = Group::star_sum_f32
 export fn elisa_group_star_sum_f64(rank: u32, sockets: view[i32], values: mutable view[f64], arrivals: mutable view[f64], message: mutable view[u8]) -> i32 = Group::star_sum_f64
 export fn elisa_group_ring_sum_f32(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, values: mutable view[f32], scratch: mutable view[f32], message: mutable view[u8]) -> i32 = Group::ring_sum_f32

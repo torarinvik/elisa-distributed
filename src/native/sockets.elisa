@@ -103,9 +103,29 @@ module Sockets:
                 raise transfer_fault(Faults::Fault.SendFailed(peer, SystemErrors::last_error()), peer) if moved < 0 and not SystemErrors::interrupted()
                 done <- done + (moved.usize() if moved > 0 else 0)
 
+        """
+        A receive gives way before each read through `readable`, which returns
+        once `socket`, connected to the process of rank `peer`, has bytes or a
+        hang-up to report. A read after that never waits, so a handler that
+        parks the receive there can wait for many connections at once.
+        """
+        effect Readiness:
+            def readable(socket: i32, peer: u32) -> void
+
+        # Readiness on a connection that waits by itself in each read: a receive in turn that reads at once.
+        handler static Waiting for Readiness:
+            def readable(socket: i32, peer: u32) -> void:
+                pass
+
         # Receives `count` bytes from the process of rank `peer` on `socket` into address `data`, however many receives that takes.
         def received(socket: i32, peer: u32, data: uintptr, count: usize) -> void error[Faults::Fault]:
+            can Readiness with Waiting:
+                return try received_in_turn(socket, peer, data, count)
+
+        # Receives as `received` does, asking `Readiness` before each read.
+        def received_in_turn(socket: i32, peer: u32, data: uintptr, count: usize) -> void error[Faults::Fault] can Readiness:
             while done < count |done: usize = 0|:
+                Readiness.readable(socket, peer)
                 moved: isize = Platform::received(socket, data + done, count - done, 0)
                 raise Faults::Fault.PeerClosed(peer) if moved == 0
                 raise transfer_fault(Faults::Fault.ReceiveFailed(peer, SystemErrors::last_error()), peer) if moved < 0 and not SystemErrors::interrupted()

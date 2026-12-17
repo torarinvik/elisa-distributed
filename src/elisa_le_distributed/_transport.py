@@ -44,7 +44,7 @@ def _declared(native):
     native.elisa_group_barrier.argtypes = [c_uint32, *VIEW, *VIEW]
     native.elisa_group_broadcast.argtypes = [c_uint32, *VIEW, c_uint32, *VIEW, *VIEW]
     for name in ("elisa_group_gather", "elisa_group_all_gather"):
-        getattr(native, name).argtypes = [c_uint32, *VIEW, *VIEW, *VIEW, *VIEW, *VIEW]
+        getattr(native, name).argtypes = [c_uint32, *VIEW, c_uint32, *VIEW, *VIEW, *VIEW, *VIEW]
     for name in ("elisa_group_star_sum_f32", "elisa_group_star_sum_f64"):
         getattr(native, name).argtypes = [c_uint32, *VIEW, *VIEW, *VIEW, *VIEW]
     for name in ("elisa_group_ring_sum_f32", "elisa_group_ring_sum_f64"):

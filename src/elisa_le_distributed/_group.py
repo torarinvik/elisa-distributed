@@ -292,7 +292,7 @@ class ProcessGroup:
         lengths = (c_uint64 * self._size)(*counts)
         room = sum(counts) if self.is_root or entry == "elisa_group_all_gather" else 0
         gathered = (c_uint8 * room)() if room else None
-        self._called(entry, *_view(_bytes_in(data)), *_view(gathered), lengths, self._size)
+        self._called(entry, self._timeout, *_view(_bytes_in(data)), *_view(gathered), lengths, self._size)
         return bytes(gathered) if gathered is not None else b""
 
     @staticmethod

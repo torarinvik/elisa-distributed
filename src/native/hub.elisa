@@ -1,0 +1,95 @@
+"""
+Rank 0 hearing from every other process at once. Each message is received
+by the same code as any other, `Wire::received_in_turn`, which gives way
+through `Sockets::Readiness` before each read. Here `Parked` turns a
+receive that gives way into a `Receiving` value holding the rest of it, and
+`received_from_all` waits with one `poll` for every connection a receive
+waits on, then continues just the receives whose connections can move. A
+slow process holds up only its own receive, and the timeout bounds each
+wait for any of them, as it bounds each read of a single connection.
+
+A receive is continued or cancelled exactly once: a fault in one, or a
+wait that runs out, cancels every other before the fault is raised, and
+cancelling releases a receive's frames without reading more of its
+connection.
+"""
+
+module Hub:
+    public:
+        # Receives a message of `operation` for each of `transfers` from its process, all at once, waiting at most `milliseconds` at a time for any of them.
+        def received_from_all(transfers: view[Exchange::Transfer], operation: Wire::Operation, milliseconds: i32) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
+            pending: mutable darray[Receiving] =
+                begun: mutable darray[Receiving] = []
+                for transfer in transfers |begun|:
+                    begun <- begun.push(started(transfer, operation))
+                try settled(move begun)
+            while pending.count > 0:
+                pending <- try settled(try advanced(move pending, milliseconds))
+
+    private:
+        # A receive between two reads: the process it hears from, the rest of it where it gave way, and its fault where it failed.
+        linear struct Receiving:
+            socket: i32
+            peer: u32
+            parked: Effects::Resume[void, Receiving]?
+            failed: Faults::Fault?
+
+        # Keeps the rest of a receive that gives way until its connection can move.
+        handler static Parked for Sockets::Readiness:
+            def readable(socket: i32, peer: u32, rest: Effects::Resume[void, Receiving]) -> Receiving:
+                Receiving{socket: socket, peer: peer, parked: move rest, failed: null}
+
+        # Runs the receive of `transfer` up to its first read.
+        def started(transfer: Exchange::Transfer, operation: Wire::Operation) -> Receiving can[Unsafe.PointerCast]:
+            can Sockets::Readiness with Parked:
+                return outcome(transfer, operation)
+
+        # The receive of `transfer`, finished or failed, as a `Receiving` with nothing left to run.
+        def outcome(transfer: Exchange::Transfer, operation: Wire::Operation) -> Receiving can[Unsafe.PointerCast, Sockets::Readiness]:
+            catch Wire::received_in_turn(transfer.socket, transfer.peer, operation, transfer.data, transfer.count):
+                value: Receiving{socket: transfer.socket, peer: transfer.peer, parked: null, failed: null}
+                error fault: Receiving{socket: transfer.socket, peer: transfer.peer, parked: null, failed: fault}
+
+        """
+        Waits once for the connections of `pending`, every receive of which
+        has given way, and continues those that can move. A failed wait, or
+        one that runs out, cancels them all.
+        """
+        def advanced(pending: darray[Receiving], milliseconds: i32) -> darray[Receiving] error[Faults::Fault]:
+            entries: mutable darray[Platform::PollEntry] = for item in pending |watched: mutable darray[Platform::PollEntry] = []| -> watched:
+                watched <- watched.push(Platform::watched(item.socket, Platform::readable()))
+            ready: i32 = Platform::polled_all(entries[0:entries.count], milliseconds)
+            if wait_fault(ready, pending[0].peer) is fault:
+                abandon(move pending)
+                raise fault
+            for item in move pending |position: mutable usize = 0, continued: mutable darray[Receiving] = []| -> continued:
+                moving: bool = ready > 0 and Platform::ready_for(entries[position].returned, Platform::readable())
+                position <- position + 1
+                parked: Effects::Resume[void, Receiving]? = move item.parked
+                if move parked is rest:
+                    continued <- continued.push(Effects::proceed(move rest) if moving else Receiving{socket: item.socket, peer: item.peer, parked: move rest, failed: null})
+
+        # The fault of a wait for `ready` connections that ran out or failed, naming `peer`, or none where it found some.
+        def wait_fault(ready: i32, peer: u32) -> Faults::Fault?:
+            return Faults::Fault.TimedOut(peer) if ready == 0
+            return Faults::Fault.ReceiveFailed(peer, SystemErrors::last_error()) if ready < 0 and not SystemErrors::interrupted()
+            null
+
+        # The receives of `pending` that have given way, without those that finished; the first fault among them cancels the rest.
+        def settled(pending: darray[Receiving]) -> darray[Receiving] error[Faults::Fault]:
+            sorted: (failure: Faults::Fault?, waiting: darray[Receiving]) = for item in move pending |failure: mutable Faults::Fault? = null, waiting: mutable darray[Receiving] = []| -> (failure, waiting):
+                failure <- item.failed if failure is null else failure
+                parked: Effects::Resume[void, Receiving]? = move item.parked
+                if move parked is rest:
+                    waiting <- waiting.push(Receiving{socket: item.socket, peer: item.peer, parked: move rest, failed: null})
+            if sorted.failure is fault:
+                abandon(move sorted.waiting)
+                raise fault
+            move sorted.waiting
+
+        # Cancels every receive of `pending` that has not finished, releasing its frames.
+        def abandon(pending: darray[Receiving]) -> void:
+            for item in move pending:
+                parked: Effects::Resume[void, Receiving]? = move item.parked
+                if move parked is rest:
+                    Effects::cancel(move rest)

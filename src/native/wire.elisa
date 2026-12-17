@@ -52,10 +52,15 @@ module Wire:
         operation, or with another number of bytes, is a fault.
         """
         def received(socket: i32, peer: u32, operation: Operation, data: uintptr, count: usize) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
+            can Sockets::Readiness with Sockets::Waiting:
+                return try received_in_turn(socket, peer, operation, data, count)
+
+        # Receives as `received` does, asking `Sockets::Readiness` before each read of the header and of the bytes.
+        def received_in_turn(socket: i32, peer: u32, operation: Operation, data: uintptr, count: usize) -> void error[Faults::Fault] can[Unsafe.PointerCast, Sockets::Readiness]:
             _ =
-                header: Header = try header_from(socket, peer)
+                header: Header = try header_in_turn(socket, peer)
                 try checked(header, peer, operation, count.u64())
-            try Sockets::received(socket, peer, data, count)
+            try Sockets::received_in_turn(socket, peer, data, count)
 
         # Sends a greeting of `operation`: this process's version, then the `count` bytes at `data`.
         def greeted(socket: i32, peer: u32, operation: Operation, data: uintptr, count: usize) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
@@ -154,8 +159,13 @@ module Wire:
 
         # The header of the next message from the process of rank `peer` on `socket`.
         def header_from(socket: i32, peer: u32) -> Header error[Faults::Fault] can[Unsafe.PointerCast]:
+            can Sockets::Readiness with Sockets::Waiting:
+                return try header_in_turn(socket, peer)
+
+        # The header of the next message, read as `header_from` reads it, asking `Sockets::Readiness` before each read.
+        def header_in_turn(socket: i32, peer: u32) -> Header error[Faults::Fault] can[Unsafe.PointerCast, Sockets::Readiness]:
             header: mutable Header = Header{magic: 0, operation: 0, length: 0}
-            try Sockets::received(socket, peer, Memory::address_of[Header](&header), size_of(Header))
+            try Sockets::received_in_turn(socket, peer, Memory::address_of[Header](&header), size_of(Header))
             header
 
         # Receives the version of the protocol the process of rank `peer` speaks, and checks that it is this process's.

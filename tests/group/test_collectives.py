@@ -1,6 +1,7 @@
 """Every collective gives every process what it promises, for groups of one process and of several."""
 from array import array
 import struct
+from time import monotonic, sleep
 import unittest
 
 from elisa_le_distributed import GroupError, ProcessGroup
@@ -97,6 +98,22 @@ class CollectivesTest(unittest.TestCase):
     def test_gather_puts_every_process_bytes_on_rank_zero_in_rank_order(self):
         outcomes = self.collectively(3, lambda group: group.gather_bytes(bytes([65 + group.rank]) * group.rank))
         self.assertEqual(outcomes, [[b"", b"B", b"CC"], None, None])
+
+    def test_a_late_process_does_not_hold_up_the_bytes_of_the_others(self):
+        # Rank 2's bytes are far more than a connection buffers, so its send ends only once rank 0 reads them.
+        # Rank 0 hears from every process at once, so it reads them while rank 1 is still away.
+        counts = [0, 1, 32 * 1024 * 1024]
+
+        def gather(group):
+            if group.rank == 1:
+                sleep(1)
+            started = monotonic()
+            gathered = group._gathered(bytes([65 + group.rank]) * counts[group.rank], counts, "elisa_group_gather")
+            return started, monotonic(), gathered
+
+        outcomes = self.collectively(3, gather)
+        self.assertEqual(outcomes[0][2], b"B" + b"C" * counts[2])
+        self.assertLess(outcomes[2][1], outcomes[1][0])
 
     def test_all_gather_gives_every_process_every_process_bytes(self):
         outcomes = self.collectively(3, lambda group: group.all_gather_bytes(

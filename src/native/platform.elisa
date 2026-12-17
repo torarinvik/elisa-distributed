@@ -116,7 +116,12 @@ module Platform:
 
         # Waits `milliseconds` at most for one socket, and returns how many are ready, negative on failure.
         def polled_one(entry: mutable PollEntry&, milliseconds: i32) -> i32:
-            poll_one(entry, 1, milliseconds)
+            poll_entries(entry, 1, milliseconds)
+
+        # Waits `milliseconds` at most for any of `entries`, and returns how many are ready, negative on failure.
+        def polled_all(entries: mutable view[PollEntry], milliseconds: i32) -> i32:
+            requires entries.len > 0
+            poll_entries(&entries[0], entries.len.u32(), milliseconds)
 
         # Waits `milliseconds` at most for either of two sockets.
         def polled_two(pair: mutable PollPair&, milliseconds: i32) -> i32:
@@ -344,7 +349,7 @@ module Platform:
             extern control_socket(socket: u64, command: i32, value: mutable u32&) -> i32
             @callconv(winapi)
             @link_name(WSAPoll)
-            extern poll_one(entries: mutable PollEntry&, count: u32, milliseconds: i32) -> i32
+            extern poll_entries(first: mutable PollEntry&, count: u32, milliseconds: i32) -> i32
             @callconv(winapi)
             @link_name(WSAPoll)
             extern poll_two(entries: mutable PollPair&, count: u32, milliseconds: i32) -> i32
@@ -409,7 +414,7 @@ module Platform:
             @link_name(close)
             extern close_descriptor(socket: i32) -> i32
             @link_name(poll)
-            extern poll_one(entries: mutable PollEntry&, count: u32, milliseconds: i32) -> i32
+            extern poll_entries(first: mutable PollEntry&, count: u32, milliseconds: i32) -> i32
             @link_name(poll)
             extern poll_two(entries: mutable PollPair&, count: u32, milliseconds: i32) -> i32
             @link_name(fcntl)

@@ -37,14 +37,14 @@ module Collectives:
         rank, where rank `r` sends `lengths[r]` bytes. Only rank 0's
         `gathered` is written.
         """
-        def gather(group: Group, local: view[u8], gathered: mutable view[u8], lengths: view[u64]) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
+        def gather(group: Group, local: view[u8], gathered: mutable view[u8], lengths: view[u64], milliseconds: i32) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
             requires lengths.len == group.sockets.len
-            try gathered_as(group, Wire::Operation.Gather, local, gathered, lengths)
+            try gathered_as(group, Wire::Operation.Gather, local, gathered, lengths, milliseconds)
 
         # As `gather`, and then every process's `gathered` holds what rank 0's does.
-        def all_gather(group: Group, local: view[u8], gathered: mutable view[u8], lengths: view[u64]) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
+        def all_gather(group: Group, local: view[u8], gathered: mutable view[u8], lengths: view[u64], milliseconds: i32) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
             requires lengths.len == group.sockets.len
-            try gathered_as(group, Wire::Operation.AllGather, local, gathered, lengths)
+            try gathered_as(group, Wire::Operation.AllGather, local, gathered, lengths, milliseconds)
             try broadcast_as(group, Wire::Operation.AllGather, 0, Memory::start_of[u8](gathered), gathered.len)
 
         """
@@ -87,14 +87,17 @@ module Collectives:
         Rank 0's `local` bytes go to the start of `gathered`, and every other
         rank's follow from rank 1 up, rank `r`'s `lengths[r]` bytes after all
         of the ranks below it. Every other rank sends its bytes to rank 0.
+        Rank 0 hears from them all at once, in whatever order their bytes
+        come, waiting at most `milliseconds` at a time for any of them.
         """
-        def gathered_as(group: Group, operation: Wire::Operation, local: view[u8], gathered: mutable view[u8], lengths: view[u64]) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
+        def gathered_as(group: Group, operation: Wire::Operation, local: view[u8], gathered: mutable view[u8], lengths: view[u64], milliseconds: i32) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
             requires lengths.len == group.sockets.len
             return try Wire::sent(group.sockets[0], 0, operation, Memory::start_of[u8](local), local.len) if group.rank != 0
             copy_into(gathered, local)
-            for peer in 1..<group.sockets.len |offset: usize = local.len|:
-                try Wire::received(group.sockets[peer], peer.u32(), operation, Memory::start_of[u8](gathered) + offset, lengths[peer].usize())
+            transfers: darray[Exchange::Transfer] = for peer in 1..<group.sockets.len |offset: mutable usize = local.len, transfers: mutable darray[Exchange::Transfer] = []| -> transfers:
+                transfers <- transfers.push(Exchange::Transfer{socket: group.sockets[peer], peer: peer.u32(), data: Memory::start_of[u8](gathered) + offset, count: lengths[peer].usize()})
                 offset <- offset + lengths[peer].usize()
+            try Hub::received_from_all(transfers[0:transfers.count], operation, milliseconds)
 
         """
         Gives every process the `count` bytes at `data` on rank `root`. A root
