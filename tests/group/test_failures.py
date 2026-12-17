@@ -85,6 +85,27 @@ class DisagreementTest(unittest.TestCase):
         self.assertRegex(str(outcomes[0][2]), r"rank 2 closed its connection")
         self.assertLess(outcomes[0][1], outcomes[1][0])
 
+    def test_a_process_that_never_arrives_at_a_barrier_is_named_after_the_timeout(self):
+        # Rank 2 keeps its connection open but stays away for longer than the group's one-second timeout.
+        port = free_port()
+
+        def run(rank):
+            with ProcessGroup(rank, 3, port=port, timeout=1, unix_sockets=self.UNIX_SOCKETS) as group:
+                if rank == 2:
+                    sleep(3)
+                    return None
+                started = monotonic()
+                try:
+                    group.barrier()
+                except GroupError as error:
+                    return monotonic() - started, error
+                return monotonic() - started, None
+
+        outcomes = in_threads(3, run)
+        waited, error = outcomes[0]
+        self.assertRegex(str(error), r"rank 2 did not answer before the timeout")
+        self.assertLess(waited, 2.5)
+
     def test_a_gathered_part_of_another_size_is_named(self):
         # Rank 2 believes its part has 3 bytes; rank 0 expects 2.
         outcomes = self.joined(3, lambda group: group._gathered(b"x" * (group.rank + (group.rank == 2)),

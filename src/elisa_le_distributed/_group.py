@@ -163,7 +163,7 @@ class ProcessGroup:
 
     def barrier(self):
         """Return once every process of the group has called `barrier`."""
-        self._called("elisa_group_barrier")
+        self._called("elisa_group_barrier", self._timeout)
 
     def broadcast_bytes(self, data=None, *, root=0):
         """Every process's copy of the bytes `data` holds on rank `root`; the other processes pass nothing."""

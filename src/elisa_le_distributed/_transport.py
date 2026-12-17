@@ -41,7 +41,7 @@ def _declared(native):
     native.elisa_group_exchange_block.restype = c_int
     native.elisa_group_close.argtypes = [*VIEW]
     native.elisa_group_close.restype = None
-    native.elisa_group_barrier.argtypes = [c_uint32, *VIEW, *VIEW]
+    native.elisa_group_barrier.argtypes = [c_uint32, *VIEW, c_uint32, *VIEW]
     native.elisa_group_broadcast.argtypes = [c_uint32, *VIEW, c_uint32, *VIEW, *VIEW]
     for name in ("elisa_group_gather", "elisa_group_all_gather"):
         getattr(native, name).argtypes = [c_uint32, *VIEW, c_uint32, *VIEW, *VIEW, *VIEW, *VIEW]

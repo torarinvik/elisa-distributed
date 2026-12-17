@@ -60,9 +60,10 @@ module Group:
                 Sockets::release(sockets[position])
                 sockets[position] <- -1
 
-        def barrier(rank: u32, sockets: view[i32], message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
+        def barrier(rank: u32, sockets: view[i32], timeout: u32, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
             return Messages::refusal(message, NOT_CONNECTED) if not connected(rank, sockets)
-            catch Collectives::barrier(Collectives::Group{rank: rank, sockets: sockets}):
+            return Messages::refusal(message, "the timeout must be at least one second") if timeout == 0
+            catch Collectives::barrier(Collectives::Group{rank: rank, sockets: sockets}, Platform::milliseconds_in(timeout)):
                 value: SUCCEEDED
                 error fault: Messages::failure(message, fault)
 
@@ -165,7 +166,7 @@ module Group:
 
         # Checks on the star that every process sums as many values, then sums them round the ring.
         def summed_round_ring[Element](group: Collectives::Group, links: Ring::Links, values: mutable view[Element], scratch: mutable view[Element]) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
-            try Collectives::agreed(group, Memory::bytes_of[Element](values).u64())
+            try Collectives::agreed(group, Memory::bytes_of[Element](values).u64(), links.milliseconds)
             try Ring::all_reduce_sum[Element](links, values, scratch)
 
         # Whether `rank` belongs to the group and holds open every connection of the star it uses: all of them for rank 0, and rank 0's for the others.
@@ -190,7 +191,7 @@ module Group:
 export fn elisa_group_protocol_version() -> u32 = Group::protocol_version
 export fn elisa_group_connect(rank: u32, address: view[u8], port: u16, local: view[u8], timeout: u32, sockets: mutable view[i32], ring: mutable view[i32], places: mutable view[u64], message: mutable view[u8]) -> i32 = Group::connect
 export fn elisa_group_close(sockets: mutable view[i32]) -> void = Group::close
-export fn elisa_group_barrier(rank: u32, sockets: view[i32], message: mutable view[u8]) -> i32 = Group::barrier
+export fn elisa_group_barrier(rank: u32, sockets: view[i32], timeout: u32, message: mutable view[u8]) -> i32 = Group::barrier
 export fn elisa_group_broadcast(rank: u32, sockets: view[i32], root: u32, values: mutable view[u8], message: mutable view[u8]) -> i32 = Group::broadcast
 export fn elisa_group_gather(rank: u32, sockets: view[i32], timeout: u32, local: view[u8], gathered: mutable view[u8], lengths: view[u64], message: mutable view[u8]) -> i32 = Group::gather
 export fn elisa_group_all_gather(rank: u32, sockets: view[i32], timeout: u32, local: view[u8], gathered: mutable view[u8], lengths: view[u64], message: mutable view[u8]) -> i32 = Group::all_gather

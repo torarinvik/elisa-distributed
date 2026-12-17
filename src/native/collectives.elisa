@@ -21,10 +21,10 @@ module Collectives:
             rank: u32
             sockets: view[i32]
 
-        # Returns once every process of the group has called it.
-        def barrier(group: Group) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
+        # Returns once every process of the group has called it, waiting at most `milliseconds` at a time for any of them.
+        def barrier(group: Group, milliseconds: i32) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
             requires group.rank.usize() < group.sockets.len
-            try arrived_at_hub(group, Wire::Operation.Barrier)
+            try arrived_at_hub(group, Wire::Operation.Barrier, milliseconds)
             try broadcast_as(group, Wire::Operation.Barrier, 0, 0, 0)
 
         # Gives every process the bytes `values` holds on rank `root`; every process passes a view of the same length.
@@ -65,9 +65,9 @@ module Collectives:
         process stops with the same fault, rather than some of them waiting on
         neighbours that stopped.
         """
-        def agreed(group: Group, count: u64) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
+        def agreed(group: Group, count: u64, milliseconds: i32) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
             requires group.rank.usize() < group.sockets.len
-            verdict: Verdict = try verdict_of(group, count)
+            verdict: Verdict = try verdict_of(group, count, milliseconds)
             raise Faults::Fault.WrongLength(verdict.peer.u32(), verdict.expected, verdict.found) if verdict.peer != Faults::UNKNOWN_PEER.u64()
 
     private:
@@ -77,11 +77,12 @@ module Collectives:
             expected: u64
             found: u64
 
-        # Rank 0 hears an empty message of `operation` from every other process, which sends one.
-        def arrived_at_hub(group: Group, operation: Wire::Operation) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
+        # Rank 0 hears an empty message of `operation` from every other process, which sends one, from all of them at once.
+        def arrived_at_hub(group: Group, operation: Wire::Operation, milliseconds: i32) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
             return try Wire::sent(group.sockets[0], 0, operation, 0, 0) if group.rank != 0
-            for peer in 1..<group.sockets.len:
-                try Wire::received(group.sockets[peer], peer.u32(), operation, 0, 0)
+            transfers: darray[Exchange::Transfer] = for peer in 1..<group.sockets.len |transfers: mutable darray[Exchange::Transfer] = []| -> transfers:
+                transfers <- transfers.push(Exchange::Transfer{socket: group.sockets[peer], peer: peer.u32(), data: 0, count: 0})
+            try Hub::received_from_all(transfers[0:transfers.count], operation, milliseconds)
 
         """
         Rank 0's `local` bytes go to the start of `gathered`, and every other
@@ -130,19 +131,20 @@ module Collectives:
                     values[position] <- values[position] + arrivals[position]
 
         # Every process's copy of rank 0's verdict on the counts that every process passed as `count`.
-        def verdict_of(group: Group, count: u64) -> Verdict error[Faults::Fault] can[Unsafe.PointerCast]:
-            verdict: mutable Verdict = try (counts_compared(group, count) if group.rank == 0 else count_told(group, count))
+        def verdict_of(group: Group, count: u64, milliseconds: i32) -> Verdict error[Faults::Fault] can[Unsafe.PointerCast]:
+            verdict: mutable Verdict = try (counts_compared(group, count, milliseconds) if group.rank == 0 else count_told(group, count))
             try broadcast_as(group, Wire::Operation.RingAllReduce, 0, Memory::address_of[Verdict](&verdict), size_of(Verdict))
             verdict
 
-        # Rank 0 hears every other process's count and finds the first that differs from its own `count`.
-        def counts_compared(group: Group, count: u64) -> Verdict error[Faults::Fault] can[Unsafe.PointerCast]:
+        # Rank 0 hears every other process's count, from all of them at once, and finds the first rank whose count differs from its own `count`.
+        def counts_compared(group: Group, count: u64, milliseconds: i32) -> Verdict error[Faults::Fault] can[Unsafe.PointerCast]:
+            heard: mutable darray[u64] = [count for _ in 0..<group.sockets.len]
+            _ =
+                transfers: darray[Exchange::Transfer] = for peer in 1..<group.sockets.len |transfers: mutable darray[Exchange::Transfer] = []| -> transfers:
+                    transfers <- transfers.push(Exchange::Transfer{socket: group.sockets[peer], peer: peer.u32(), data: Memory::start_of[u64](heard[0:heard.count]) + peer * size_of(u64), count: size_of(u64)})
+                try Hub::received_from_all(transfers[0:transfers.count], Wire::Operation.RingAllReduce, milliseconds)
             for peer in 1..<group.sockets.len |verdict: Verdict = Verdict{peer: Faults::UNKNOWN_PEER.u64(), expected: count, found: count}| -> verdict:
-                found: u64 =
-                    heard: mutable u64 = 0
-                    try Wire::received(group.sockets[peer], peer.u32(), Wire::Operation.RingAllReduce, Memory::address_of[u64](&heard), size_of(u64))
-                    heard
-                verdict <- Verdict{peer: peer.u64(), expected: count, found: found} if found != count and verdict.peer == Faults::UNKNOWN_PEER.u64() else verdict
+                verdict <- Verdict{peer: peer.u64(), expected: count, found: heard[peer]} if heard[peer] != count and verdict.peer == Faults::UNKNOWN_PEER.u64() else verdict
 
         # Every other rank tells rank 0 its count, and holds no verdict until rank 0 sends one.
         def count_told(group: Group, count: u64) -> Verdict error[Faults::Fault] can[Unsafe.PointerCast]:

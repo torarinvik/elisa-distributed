@@ -135,7 +135,7 @@ version 1, the first release's, had no greetings and no ring.
 
 | Collective | How the data moves |
 | --- | --- |
-| barrier | Every process tells rank 0 it has arrived; rank 0 answers all of them once all have. |
+| barrier | Every process tells rank 0 it has arrived; rank 0, hearing from all of them at once, answers all of them once all have. |
 | broadcast | The root sends its bytes to rank 0 when it is not rank 0 itself, and rank 0 sends them to every other process. |
 | gather | Every process sends its bytes to rank 0, which hears from all of them at once and places them in rank order. |
 | all-gather | A gather, then a broadcast of the result from rank 0. |
@@ -308,7 +308,7 @@ the interface as a pointer and a length.
 | `elisa_group_protocol_version` | The version of the protocol this transport speaks. |
 | `elisa_group_connect` | Join the group, filling the star's sockets, the ring's two, and rank 0's table of ring ports. Its `local` view starts the paths of the Unix-domain sockets of a group on one machine, and is empty for TCP. |
 | `elisa_group_close` | Close every socket of a view. |
-| `elisa_group_barrier` | Barrier. |
+| `elisa_group_barrier` | Barrier, waiting at most `timeout` seconds at a time for any process. |
 | `elisa_group_broadcast` | Broadcast bytes from a root. |
 | `elisa_group_gather` | Gather bytes on rank 0, waiting at most `timeout` seconds at a time for any part. |
 | `elisa_group_all_gather` | Gather bytes on every process, with the same timeout. |
