@@ -1,9 +1,9 @@
 # Elisa Distributed
 
-Train the networks of [Elisa Learn](https://github.com/torarinvik/elisa-learn),
-the core library (checked out as `elisa-learn`, imported as
-`elisa_latent_equilibrium`), on several processes at once: on one machine,
-or on many machines of a cluster. It works in two ways:
+Train [Elisa Learn](https://github.com/torarinvik/elisa-learn) networks
+across processes on one machine or on a cluster. The core library uses
+`elisa-learn` for the distribution and checkout directory and `elisa_learn`
+for Python imports. Elisa Distributed supports two training modes.
 
 - **A distributed population.** The core library trains a *population* of
   independent networks together on one device. `DistributedPopulation`

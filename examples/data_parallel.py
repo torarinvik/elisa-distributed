@@ -16,7 +16,7 @@ digits shown, however many processes share the work.
 import argparse
 from math import sin
 
-from elisa_latent_equilibrium import available_devices
+from elisa_learn import available_devices
 from elisa_le_distributed import DataParallelNetwork, ProcessGroup
 
 BATCH = 16

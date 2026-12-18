@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from elisa_latent_equilibrium import GLEPopulation, MultilayerGLE
+from elisa_learn import GLEPopulation, MultilayerGLE
 from elisa_le_distributed import DistributedPopulation, ProcessGroup
 from harness import TESTS, free_port, launched
 from population import scenario

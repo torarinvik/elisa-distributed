@@ -3,7 +3,7 @@
 The tests run it in one process on a GLEPopulation, and through the
 launcher on a DistributedPopulation, and compare what each reports.
 """
-from elisa_latent_equilibrium import accuracy, final_rates, one_hot, present, split, two_moons
+from elisa_learn import accuracy, final_rates, one_hot, present, split, two_moons
 
 COUNT = 5
 BATCH = 8

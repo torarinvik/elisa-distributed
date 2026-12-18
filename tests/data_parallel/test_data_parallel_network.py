@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from elisa_latent_equilibrium import MultilayerGLE
+from elisa_learn import MultilayerGLE
 from elisa_le_distributed import DataParallelNetwork, ProcessGroup
 from elisa_le_distributed._data_parallel import samples_of
 from data_parallel import scenario

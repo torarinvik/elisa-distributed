@@ -5,10 +5,7 @@ from operator import index
 import os
 from pathlib import Path
 
-from elisa_latent_equilibrium import DeviceChunk, GLEPopulation, MultilayerGLE
-# The epoch loop GLEPopulation.fit runs, built on train, evaluate and state_dicts. The core library keeps it private;
-# reusing it keeps a distributed fit's decisions exactly those of a fit in one process.
-from elisa_latent_equilibrium._population_fit import PopulationFitting
+from elisa_learn import DeviceChunk, GLEPopulation, MultilayerGLE, PopulationFitting
 
 from ._shards import shard_bounds
 

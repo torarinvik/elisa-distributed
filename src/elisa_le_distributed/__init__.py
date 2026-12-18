@@ -1,4 +1,4 @@
-"""Train the Elisa Latent Equilibrium family on many processes, machines and devices."""
+"""Train Elisa Learn networks across processes, machines and devices."""
 
 from ._environment import DEFAULT_PORT, Placement, device_from_environment, placement_from_environment
 from ._group import DEFAULT_TIMEOUT, GroupError, ProcessGroup
@@ -9,7 +9,7 @@ __all__ = ["DEFAULT_PORT", "DEFAULT_TIMEOUT", "DataParallelNetwork", "Distribute
 
 
 def __getattr__(name):
-    """Import the classes that train with Elisa Latent Equilibrium when first asked for, so that the process group
+    """Import the classes that train with Elisa Learn when first asked for, so that the process group
     and the launcher work without it."""
     if name == "DistributedPopulation":
         from ._population import DistributedPopulation

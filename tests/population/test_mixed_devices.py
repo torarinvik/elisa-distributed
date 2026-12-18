@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from elisa_latent_equilibrium import GLEPopulation
+from elisa_learn import GLEPopulation
 from harness import TESTS, block_device, launched
 from population import scenario
 

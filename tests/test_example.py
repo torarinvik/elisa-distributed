@@ -4,13 +4,13 @@ import subprocess
 import sys
 import unittest
 
-import elisa_latent_equilibrium
+import elisa_learn
 from harness import REPOSITORY, TIMEOUT, block_device, environment, launched
 
 EXAMPLE = REPOSITORY / "examples" / "distributed_ensemble.py"
 DATA_PARALLEL_EXAMPLE = REPOSITORY / "examples" / "data_parallel.py"
 # The core library's own example, in the checkout this test imports the library from.
-SINGLE_PROCESS_EXAMPLE = Path(elisa_latent_equilibrium.__file__).resolve().parents[2] / "examples" / "ensemble.py"
+SINGLE_PROCESS_EXAMPLE = Path(elisa_learn.__file__).resolve().parents[2] / "examples" / "ensemble.py"
 
 
 @unittest.skipUnless(SINGLE_PROCESS_EXAMPLE.exists(), "the core library's examples are not beside its sources")

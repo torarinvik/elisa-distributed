@@ -6,7 +6,7 @@ from operator import index
 import os
 from pathlib import Path
 
-from elisa_latent_equilibrium import MultilayerGLE
+from elisa_learn import MultilayerGLE
 
 from ._shards import shard_bounds
 

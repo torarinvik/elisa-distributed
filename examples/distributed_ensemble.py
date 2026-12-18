@@ -10,7 +10,7 @@ last digit, however many processes share the work.
 """
 import argparse
 
-from elisa_latent_equilibrium import (accuracy, available_devices, final_rates, one_hot, present, split,
+from elisa_learn import (accuracy, available_devices, final_rates, one_hot, present, split,
                                       standardize, two_moons)
 from elisa_le_distributed import DistributedPopulation, ProcessGroup
 

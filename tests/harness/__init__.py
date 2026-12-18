@@ -41,8 +41,8 @@ def environment():
     """This process's environment, with this repository, the core library this process imports, or else the one
     beside this repository, and the tests importable."""
     try:
-        import elisa_latent_equilibrium
-        core = Path(elisa_latent_equilibrium.__file__).resolve().parents[1]
+        import elisa_learn
+        core = Path(elisa_learn.__file__).resolve().parents[1]
     except ImportError:
         core = REPOSITORY.parent / "elisa-learn" / "src"
     paths = [str(REPOSITORY / "src"), str(core), str(TESTS)]
@@ -53,7 +53,7 @@ def environment():
 def block_device():
     """The GPU this machine learns in blocks on, "metal", "cuda" or "rocm", or None where the core library has
     built none of them."""
-    from elisa_latent_equilibrium import available_devices
+    from elisa_learn import available_devices
     return next((device for device in available_devices() if device != "cpu"), None)
 
 
