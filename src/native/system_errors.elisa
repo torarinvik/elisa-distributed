@@ -28,6 +28,22 @@ module SystemErrors:
         def address_taken() -> bool:
             last_error() == address_in_use() or last_error() == file_exists()
 
+        # Whether the last failed connect only goes on in the background, as it does on a socket that never waits.
+        def connecting() -> bool:
+            last_error() == connect_begun() or interrupted()
+
+        # Whether the last failed bind failed because no interface of this machine has the address.
+        def address_foreign() -> bool:
+            last_error() == address_not_here()
+
+        # The number for a machine that did not answer in time.
+        def silence() -> i32:
+            connection_silent()
+
+        # Whether `number` says that the machine at the other end, or the network to it, stopped answering.
+        def silent(number: i32) -> bool:
+            number == connection_silent() or number == host_unreachable() or number == network_unreachable()
+
         static if ELISA_TARGET_OS_WINDOWS:
             # The number of the last failure of a Winsock call on this thread.
             def last_error() -> i32:
@@ -55,6 +71,23 @@ module SystemErrors:
 
             def connection_reset() -> i32:
                 10054
+
+            # WSAEWOULDBLOCK for a connect that goes on, WSAETIMEDOUT, WSAEHOSTUNREACH and WSAENETUNREACH.
+            def connect_begun() -> i32:
+                10035
+
+            def connection_silent() -> i32:
+                10060
+
+            def host_unreachable() -> i32:
+                10065
+
+            def network_unreachable() -> i32:
+                10051
+
+            # WSAEADDRNOTAVAIL.
+            def address_not_here() -> i32:
+                10049
 
             def address_in_use() -> i32:
                 10048
@@ -90,6 +123,23 @@ module SystemErrors:
             def connection_reset() -> i32:
                 54
 
+            # EINPROGRESS, ETIMEDOUT, EHOSTUNREACH and ENETUNREACH.
+            def connect_begun() -> i32:
+                36
+
+            def connection_silent() -> i32:
+                60
+
+            def host_unreachable() -> i32:
+                65
+
+            def network_unreachable() -> i32:
+                51
+
+            # EADDRNOTAVAIL.
+            def address_not_here() -> i32:
+                49
+
             def address_in_use() -> i32:
                 48
 
@@ -102,6 +152,23 @@ module SystemErrors:
 
             def connection_reset() -> i32:
                 104
+
+            # EINPROGRESS, ETIMEDOUT, EHOSTUNREACH and ENETUNREACH.
+            def connect_begun() -> i32:
+                115
+
+            def connection_silent() -> i32:
+                110
+
+            def host_unreachable() -> i32:
+                113
+
+            def network_unreachable() -> i32:
+                101
+
+            # EADDRNOTAVAIL.
+            def address_not_here() -> i32:
+                99
 
             def address_in_use() -> i32:
                 98

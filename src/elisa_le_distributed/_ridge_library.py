@@ -29,7 +29,7 @@ PROBE: Final = CFUNCTYPE(c_int32)
 # What a probe answers where it cannot tell whether to withdraw.
 UNKNOWN: Final = 2
 CANCELLED: Final = 5
-_PARTED: Final = 13
+PARTED: Final = 13
 # The time of a process that merged nothing at a level of the tree.
 IDLE: Final = 2**64 - 1
 # The library's number for merging on rank 0, with neighbours first, and along a tree.
@@ -41,6 +41,13 @@ class Job(Structure):
 
     _fields_ = [("rows", c_char_p), ("checkpoint", c_char_p), ("penalty", c_double), ("save_every", c_uint64),
                 ("processes", c_uint32), ("retries", c_uint32), ("timeout", c_uint32), ("resume", c_uint32)]
+
+
+class Place(Structure):
+    """`ElisaRidgePlace` of the same file."""
+
+    _fields_ = [("address", c_char_p), ("secret", c_char_p), ("port", c_uint32), ("rank", c_uint32),
+                ("everywhere", c_uint32), ("own_rows", c_uint32)]
 
 
 @lru_cache(maxsize=1)
@@ -58,7 +65,8 @@ def _library() -> Any:
     library.elisa_ridge_finish.argtypes = [*VIEW, *VIEW, *VIEW, c_uint64, c_uint32, c_uint32, c_void_p, c_uint32, c_int32,
                                            *VIEW, c_uint32, *VIEW, *VIEW, c_uint32, *VIEW]
     library.elisa_ridge_train.argtypes = [c_void_p, c_void_p, c_void_p]
-    for name in ("elisa_ridge_begin", "elisa_ridge_finish", "elisa_ridge_train"):
+    library.elisa_ridge_train_across.argtypes = [c_void_p, c_void_p, c_void_p, c_void_p, *VIEW]
+    for name in ("elisa_ridge_begin", "elisa_ridge_finish", "elisa_ridge_train", "elisa_ridge_train_across"):
         getattr(library, name).restype = c_int32
     return library
 
@@ -85,7 +93,7 @@ def finish(group: ProcessGroup, upper: array, targets: array, weights: array, wi
 
 
 def _joined(group: ProcessGroup, status: int, message: Any) -> int:
-    if status == _PARTED:
+    if status == PARTED:
         raise GroupError(group._described(message))
     return status
 
@@ -96,6 +104,13 @@ def train(rows: str | os.PathLike[str], checkpoint: str | os.PathLike[str], pena
     lost = c_uint32()
     job = Job(os.fsencode(rows), os.fsencode(checkpoint), penalty, save_every, processes, retries, timeout, resume)
     return _library().elisa_ridge_train(byref(job), byref(lost), cancelled), lost.value
+
+
+def train_across(job: Job, place: Place, cancelled: Any) -> tuple[int, int, str]:
+    """The status, how often the machines lost each other or could not meet, and why they last did."""
+    lost, message = c_uint32(), create_string_buffer(_MESSAGE_BYTES)
+    status = _library().elisa_ridge_train_across(byref(job), byref(place), byref(lost), cancelled, message, _MESSAGE_BYTES)
+    return status, lost.value, message.value.decode(errors="replace")
 
 
 def described(status: int) -> str:

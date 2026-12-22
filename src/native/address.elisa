@@ -1,7 +1,6 @@
 """
 IPv4 addresses written as four numbers from 0 to 255 joined by dots, such
-as 10.0.0.1. Python resolves host names to this form before it connects,
-so the transport needs no name lookup of its own.
+as 10.0.0.1. Any other text is a machine's name, which `Hosts` looks up.
 """
 
 module Address:

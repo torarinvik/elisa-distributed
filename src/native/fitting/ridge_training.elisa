@@ -29,6 +29,8 @@ error TrainError:
     Group
     Processes
     Withdrawn
+    # The machines were given different work, or one of them could not do its part.
+    Unlike
 
 struct TrainOptions:
     rows: cstr
@@ -50,9 +52,9 @@ struct TrainPart:
     # Where it keeps what it has learned so far.
     name: darray[u8]
 
-# Told of every process that was lost, as it happens.
+# Told of every process that was lost, as it happens, and the reason where more is known than that.
 effect Losses:
-    def happened() -> void
+    def happened(reason: view[u8]) -> void
 
 module RidgeTraining:
     private:
@@ -84,6 +86,7 @@ module RidgeTraining:
                 TrainError.Checkpoint: 6
                 TrainError.Processes: 7
                 TrainError.Withdrawn: 8
+                TrainError.Unlike: 9
                 TrainError.Group: Workers::TryAgain
 
         def reason_of(status: i32) -> TrainError:
@@ -93,33 +96,13 @@ module RidgeTraining:
                 5: TrainError.Learner
                 6: TrainError.Checkpoint
                 8: TrainError.Withdrawn
+                9: TrainError.Unlike
                 _: TrainError.Processes
-
-        def shape_of(path: cstr) -> RowsHeader error[TrainError] can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe.PointerCast]:
-            stream: mutable heap void& = get fopen(path.cast[u8&], "rb") else raise TrainError.Rows
-            defer block:
-                _ = fclose(stream)
-            catch Rows::header(stream):
-                shape: shape
-                error _: raise TrainError.Rows
 
         # Where the rows of RANK begin when SIZE processes share them. The first ones take what is left over.
         def bound(rows: usize, size: u32, rank: u32) -> usize:
             left = rows % size.usize()
             rank.usize() * (rows / size.usize()) + (rank.usize() if rank.usize() < left else left)
-
-        # The name says all that the part depends on but the rows themselves.
-        def part(options: TrainOptions&, shape: RowsHeader, rank: u32) -> TrainPart can[Memory.Allocate, Abort.Panic]:
-            name: mutable darray[u8] = [byte for byte in options.checkpoint[0:options.checkpoint.len]]
-            name.extend(".part-")
-            name <- CommandLine::digits(name, rank.u64())
-            _ = |name|
-                values: u64[5] = [options.processes.u64(), shape.width.u64(), shape.outputs.u64(), shape.rows.u64(), f64_to_bits(options.penalty)]
-                for value in values[:] |name|:
-                    name <- name.push(45)
-                    name <- CommandLine::digits(name, value)
-            name <- name.push(0)
-            TrainPart{rank: rank, first: bound(shape.rows, options.processes, rank), last: bound(shape.rows, options.processes, rank + 1), name: name}
 
         # Begin with this part's share of the prior, or with what a lost process had saved.
         def begun(learner: RidgeLearner, options: TrainOptions&, shape: RowsHeader, own: TrainPart&) -> void error[TrainError] can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe.PointerCast]:
@@ -129,14 +112,6 @@ module RidgeTraining:
                     pass
                 error _:
                     raise TrainError.Learner
-
-        def resumed(learner: RidgeLearner, path: cstr, most: u64) -> void error[TrainError] can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe.PointerCast]:
-            catch RidgeCheckpoints::resume(learner, path):
-                _:
-                    pass
-                error _:
-                    raise TrainError.Checkpoint
-            raise TrainError.Checkpoint if learner.counts[2] > most
 
         def prior(learner: RidgeLearner, options: TrainOptions&, shape: RowsHeader) -> void error[LearnerError] can[Memory.Allocate, Abort.Panic]:
             try RidgeLearners::begin(learner, shape.width.u64(), shape.outputs.u64(), options.penalty)
@@ -178,13 +153,6 @@ module RidgeTraining:
                 next <- next + count
             try kept(learner, own)
 
-        def accumulated(learner: RidgeLearner, options: TrainOptions&, shape: RowsHeader, own: TrainPart&) -> void error[TrainError] can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe.PointerCast, Cancellation]:
-            stream: mutable heap void& = get fopen(options.rows.cast[u8&], "rb") else raise TrainError.Rows
-            defer block:
-                _ = fclose(stream)
-            try begun(learner, options, shape, own)
-            try taught(learner, options, shape, own, stream)
-
         def joined(options: TrainOptions&, rank: u32, port: u16, sockets: mutable view[i32], ring: mutable view[i32]) -> void error[TrainError] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast, Thread.Sleep]:
             prefix = Ports::local_prefix("elisa-ridge-", port)
             places: mutable darray[u64] = [0 for _ in 0..<sockets.len]
@@ -192,21 +160,7 @@ module RidgeTraining:
             address: darray[u8] = [byte for byte in "127.0.0.1"]
             raise TrainError.Group if Group::connect(rank, address[:], port, prefix[:], options.timeout, sockets, ring, places[:], message[:]) == 0
 
-        # Merge every part, and let rank 0 write the whole before any part goes.
-        def merged(seat: StateReduction::Seat, learner: RidgeLearner, options: TrainOptions&) -> void error[ReductionError] can[Withdrawal, Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe.PointerCast]:
-            _ =
-                identity: u8[8] = [(f64_to_bits(options.penalty) >> (8 * place).u64()).u8() for place in 0..<8]
-                try RidgeFit::fit(seat, learner, identity[:])
-            written: bool =
-                if seat.rank != 0:
-                    true
-                else:
-                    catch RidgeCheckpoints::save(learner, options.checkpoint):
-                        _: true
-                        error _: false
-            try StateReduction::voted(seat, written)
-
-        def together(learner: RidgeLearner, options: TrainOptions&, own: TrainPart&, parent: i32, port: u16) -> void error[TrainError] can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe.PointerCast, Thread.Sleep]:
+        def together(learner: RidgeLearner, options: TrainOptions&, rows: usize, own: TrainPart&, parent: i32, port: u16) -> void error[TrainError] can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe.PointerCast, Thread.Sleep]:
             sockets: mutable darray[i32] = [-1 for _ in 0..<options.processes.usize()]
             ring: mutable i32[2] = [-1, -1]
             defer block:
@@ -214,7 +168,7 @@ module RidgeTraining:
                 Group::close(ring[:])
             try joined(options, own.rank, port, sockets[:], ring[:])
             can Withdrawal with Abandoned(parent):
-                catch merged(StateReduction::Seat{rank: own.rank, timeout: options.timeout, sockets: sockets[:], ring: ring[:]}, learner, options):
+                catch merged(StateReduction::Seat{rank: own.rank, timeout: options.timeout, sockets: sockets[:], ring: ring[:]}, learner, options, rows.u64()):
                     _:
                         pass
                     error reason:
@@ -227,15 +181,10 @@ module RidgeTraining:
             own = part(options, shape, rank)
             try completed(RidgeLearner{counts: counts[:], cells: cells[:]}, options, shape, &own, parent, port)
 
-        def cells_for(shape: RowsHeader) -> darray[f64] error[TrainError] can[Memory.Allocate, Abort.Panic]:
-            catch RidgeLearners::cells(shape.width.u64(), shape.outputs.u64()):
-                count: [0.0 for _ in 0..<count]
-                error _: raise TrainError.Rows
-
         def completed(learner: RidgeLearner, options: TrainOptions&, shape: RowsHeader, own: TrainPart&, parent: i32, port: u16) -> void error[TrainError] can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe.PointerCast, Thread.Sleep]:
             can Cancellation with Orphaned(parent):
                 try accumulated(learner, options, shape, own)
-            try together(learner, options, own, parent, port)
+            try together(learner, options, shape.rows, own, parent, port)
             _ = unlink(&own.name[0])
 
         # A port for the workers to meet at, or whose number names the sockets they meet through.
@@ -299,13 +248,70 @@ module RidgeTraining:
             tidied(options, shape)
 
     public:
+        def shape_of(path: cstr) -> RowsHeader error[TrainError] can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe.PointerCast]:
+            stream: mutable heap void& = get fopen(path.cast[u8&], "rb") else raise TrainError.Rows
+            defer block:
+                _ = fclose(stream)
+            catch Rows::header(stream):
+                shape: shape
+                error _: raise TrainError.Rows
+
+        # The name says all that the part depends on but the rows themselves.
+        def part(options: TrainOptions&, shape: RowsHeader, rank: u32) -> TrainPart can[Memory.Allocate, Abort.Panic]:
+            name: mutable darray[u8] = [byte for byte in options.checkpoint[0:options.checkpoint.len]]
+            name.extend(".part-")
+            name <- CommandLine::digits(name, rank.u64())
+            _ = |name|
+                values: u64[5] = [options.processes.u64(), shape.width.u64(), shape.outputs.u64(), shape.rows.u64(), f64_to_bits(options.penalty)]
+                for value in values[:] |name|:
+                    name <- name.push(45)
+                    name <- CommandLine::digits(name, value)
+            name <- name.push(0)
+            TrainPart{rank: rank, first: bound(shape.rows, options.processes, rank), last: bound(shape.rows, options.processes, rank + 1), name: name}
+
+        def resumed(learner: RidgeLearner, path: cstr, most: u64) -> void error[TrainError] can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe.PointerCast]:
+            catch RidgeCheckpoints::resume(learner, path):
+                _:
+                    pass
+                error _:
+                    raise TrainError.Checkpoint
+            raise TrainError.Checkpoint if learner.counts[2] > most
+
+        def accumulated(learner: RidgeLearner, options: TrainOptions&, shape: RowsHeader, own: TrainPart&) -> void error[TrainError] can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe.PointerCast, Cancellation]:
+            stream: mutable heap void& = get fopen(options.rows.cast[u8&], "rb") else raise TrainError.Rows
+            defer block:
+                _ = fclose(stream)
+            try begun(learner, options, shape, own)
+            try taught(learner, options, shape, own, stream)
+
+        def cells_for(shape: RowsHeader) -> darray[f64] error[TrainError] can[Memory.Allocate, Abort.Panic]:
+            catch RidgeLearners::cells(shape.width.u64(), shape.outputs.u64()):
+                count: [0.0 for _ in 0..<count]
+                error _: raise TrainError.Rows
+
+        # Merge every part, and let rank 0 write the whole before any part goes. All must name the same number of ROWS.
+        def merged(seat: StateReduction::Seat, learner: RidgeLearner, options: TrainOptions&, rows: u64) -> void error[ReductionError] can[Withdrawal, Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe.PointerCast]:
+            _ =
+                identity: darray[u8] =
+                    words: u64[2] = [f64_to_bits(options.penalty), rows]
+                    [((word >> (8 * place).u64()) & 255).u8() for word in words for place in 0..<8]
+                try RidgeFit::fit(seat, learner, identity[:])
+            written: bool =
+                if seat.rank != 0:
+                    true
+                else:
+                    catch RidgeCheckpoints::save(learner, options.checkpoint):
+                        _: true
+                        error _: false
+            try StateReduction::voted(seat, written)
+
         # Train as OPTIONS say, and answer how many times processes were lost. The parts stay where the training fails.
         def run(options: TrainOptions, cancelled: u32&?) -> u32 error[TrainError] can[Losses, Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe{PointerCast,PointerArithmetic}, Thread.Sleep]:
             raise TrainError.Usage if options.processes == 0 or options.processes > 1024 or options.save_every == 0 or options.timeout == 0
             try prepared(&options)
             for attempt in 0..<(options.retries + 1):
                 return attempt if try attempted(&options, cancelled, attempt)
-                Losses.happened()
+                Losses.happened(CommandLine::bytes(""))
                 tidied(&options, try shape_of(options.rows))
             raise TrainError.Processes
 

@@ -92,6 +92,10 @@ module Platform:
         def without_delay(socket: i32) -> bool:
             flag_set(socket, TCP_LEVEL, NO_DELAY)
 
+        # Sets the option `option` of `socket` at `level` to `value`: whether the system agreed.
+        def number_set(socket: i32, level: i32, option: i32, value: i32) -> bool:
+            set_number_option(handle_of(socket), level, option, &value, 4) == 0
+
         # Lets a listener take a port whose last connections are still closing, on systems where that is safe to ask.
         def address_reused(socket: i32) -> bool:
             reuse_address() == 0 or flag_set(socket, socket_level(), reuse_address())
@@ -154,9 +158,19 @@ module Platform:
                 limit: i32 = milliseconds_in(seconds)
                 set_number_option(handle_of(socket), socket_level(), SEND_TIMEOUT, &limit, 4) == 0 and set_number_option(handle_of(socket), socket_level(), RECEIVE_TIMEOUT, &limit, 4) == 0
 
+            # Has a close of `socket` wait up to `seconds` until what was sent has arrived, through the socket's option `option`.
+            def closing_waits(socket: i32, option: i32, seconds: i32) -> bool:
+                wait: Linger = Linger{enabled: 1, seconds: seconds.u16()}
+                set_linger_option(handle_of(socket), socket_level(), option, &wait, 4) == 0
+
             # Makes every call on `socket` return at once rather than wait, through `ioctlsocket`'s FIONBIO.
             def kept_from_waiting(socket: i32) -> bool:
                 enabled: mutable u32 = 1
+                control_socket(handle_of(socket), NOT_WAITING, &enabled) == 0
+
+            # Lets calls on `socket` wait again.
+            def let_wait(socket: i32) -> bool:
+                enabled: mutable u32 = 0
                 control_socket(handle_of(socket), NOT_WAITING, &enabled) == 0
 
             # Starts Winsock for this process; each start is counted, and the system ends them when the process ends.
@@ -180,10 +194,20 @@ module Platform:
                 limit: TimeValue = TimeValue{seconds: seconds.i64(), microseconds: 0}
                 set_time_option(socket, socket_level(), send_timeout(), &limit, size_of(TimeValue).u32()) == 0 and set_time_option(socket, socket_level(), receive_timeout(), &limit, size_of(TimeValue).u32()) == 0
 
+            # Has a close of `socket` wait up to `seconds` until what was sent has arrived, through the socket's option `option`.
+            def closing_waits(socket: i32, option: i32, seconds: i32) -> bool:
+                wait: Linger = Linger{enabled: 1, seconds: seconds}
+                set_linger_option(socket, socket_level(), option, &wait, 8) == 0
+
             # Makes every call on `socket` return at once rather than wait, through `fcntl`'s O_NONBLOCK.
             def kept_from_waiting(socket: i32) -> bool:
                 flags: i32 = control_descriptor(socket, GET_FLAGS)
                 flags >= 0 and control_descriptor(socket, SET_FLAGS, flags | not_waiting()) == 0
+
+            # Lets calls on `socket` wait again.
+            def let_wait(socket: i32) -> bool:
+                flags: i32 = control_descriptor(socket, GET_FLAGS)
+                flags >= 0 and control_descriptor(socket, SET_FLAGS, flags & ~not_waiting()) == 0
 
             # POSIX systems need nothing started before sockets open.
             def sockets_started() -> bool:
@@ -253,8 +277,7 @@ module Platform:
 
         # Turns on the option `option` of `socket` at `level`: whether the system agreed.
         def flag_set(socket: i32, level: i32, option: i32) -> bool:
-            enabled: i32 = 1
-            set_number_option(handle_of(socket), level, option, &enabled, 4) == 0
+            number_set(socket, level, option, 1)
 
         # The bytes of `address` that C reads: its first two, its path and the zero byte that ends the path.
         def local_length(address: LocalAddress) -> usize:
@@ -327,6 +350,14 @@ module Platform:
             @callconv(winapi)
             @link_name(setsockopt)
             extern set_number_option(socket: u64, level: i32, option: i32, value: i32&, length: i32) -> i32
+            # Whether a close waits, and how long, as C lays out Winsock's `linger`.
+            struct Linger layout(c):
+                enabled: u16
+                seconds: u16
+
+            @callconv(winapi)
+            @link_name(setsockopt)
+            extern set_linger_option(socket: u64, level: i32, option: i32, value: Linger&, length: i32) -> i32
             @callconv(winapi)
             extern bind(socket: u64, address: SocketAddress&, length: AddressLength) -> i32
             @callconv(winapi)
@@ -414,6 +445,13 @@ module Platform:
             extern set_number_option(socket: i32, level: i32, option: i32, value: i32&, length: u32) -> i32
             @link_name(setsockopt)
             extern set_time_option(socket: i32, level: i32, option: i32, value: TimeValue&, length: u32) -> i32
+            # Whether a close waits, and how long, as C lays out `linger`.
+            struct Linger layout(c):
+                enabled: i32
+                seconds: i32
+
+            @link_name(setsockopt)
+            extern set_linger_option(socket: i32, level: i32, option: i32, value: Linger&, length: u32) -> i32
             extern bind(socket: i32, address: SocketAddress&, length: u32) -> i32
             @link_name(bind)
             extern bind_local(socket: i32, address: LocalAddress&, length: u32) -> i32

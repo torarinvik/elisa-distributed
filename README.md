@@ -322,6 +322,46 @@ run the program `ridge_train`, or `ridge_train.exe` on Windows, which must lie
 in the library's folder, where `make ridge` puts it, or be named by the
 environment variable `ELISA_RIDGE_TRAIN`.
 
+### On several machines
+
+Each machine runs the command itself, with its own rank and the address of
+rank 0's machine:
+
+```sh
+# On host-a:
+ELISA_GROUP_SECRET=... build/ridge_train rows.bin model.ridge --penalty 0.5 --machines 2 --rank 0 --address host-a
+# On host-b:
+ELISA_GROUP_SECRET=... build/ridge_train rows.bin model.ridge --penalty 0.5 --machines 2 --rank 1 --address host-a
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--machines N`, `--rank R` | How many machines there are, and which of them this is, from 0. |
+| `--address HOST`, `--port PORT` | Where rank 0's machine is, by name or IPv4 address, and the port it listens on, 29500 by default. |
+| `--own-rows` | The file holds this machine's rows alone. Without it every machine has the same file and learns its part of it. |
+| `--everywhere` | Listen on every address without a secret. See [Who may join](#who-may-join). |
+
+Each machine learns its rows by itself, keeps its part beside its checkpoint,
+and only then meets the others to merge. Rank 0 writes `model.ridge`, which
+has the same bytes as one from as many processes of one machine.
+
+A machine that is lost while it learns is not missed until the merge. One
+that is lost during the merge makes the others go back to their parts and
+wait up to `--timeout` seconds for it, `--retries` times. Start it again with
+`--resume`. If all machines read the same rows, any other machine may take its
+rank. If the checkpoint is on a disk they share, the new machine goes on from
+the lost one's part; otherwise it learns the part anew. Nothing starts a
+machine again by itself.
+
+If a machine is lost just as the last votes are exchanged, rank 0 may have
+written the checkpoint while another machine still reports a loss. The
+checkpoint is then whole, and the other machine's part can be deleted.
+
+C calls `elisa_ridge_train_across(&job, &place, &lost, &cancelled, message, length)`
+and Python calls `ridge.train_across(..., rank=0, machines=2, address="host-a", secret=...)`.
+
+### Fits within a group
+
 The library also has `elisa_ridge_fit`, which merges and solves the learners
 that the processes of a group taught their own rows, on one machine or several.
 [`ridge_interface.elisa`](src/native/fitting/ridge_interface.elisa) is the
@@ -478,8 +518,29 @@ RANK=0 WORLD_SIZE=2 MASTER_ADDR=host-a python3 train.py
 RANK=1 WORLD_SIZE=2 MASTER_ADDR=host-a python3 train.py
 ```
 
-Rank 0 listens on every network interface of its machine, so the other
-machines must be able to reach its port.
+The other machines must be able to reach rank 0's port, and all machines
+each other's ports for the ring, which the system picks. They may start in any
+order. `MASTER_ADDR` may be a name or an IPv4 address. A name is looked up
+again while a machine waits, so rank 0's machine may come up later.
+
+### Who may join
+
+Set `ELISA_GROUP_SECRET` to the same text of at least 16 bytes on every
+machine, or pass `secret=` to `ProcessGroup`. Make it long and random, for
+example with `openssl rand -hex 32`. Every process then proves that it knows
+the secret before it takes part, and never sends the secret itself. Rank 0
+turns others away and goes on waiting for the right ones.
+
+Without a secret, anyone who can reach the port can join. Each process then
+listens only at the address through which it reaches the group, rank 0 at
+`MASTER_ADDR`. If that name stands for a loopback address on rank 0's own
+machine, as on Debian, no other machine can reach it, and the message says so:
+use the network address, or a secret. `ELISA_GROUP_EVERYWHERE=1`, or
+`listen_everywhere=True`, listens on every address without a secret.
+
+The secret guards joining only. What the processes send afterwards is neither
+encrypted nor signed, so whoever can change the network's traffic can change
+the training. On a network you do not trust, use a VPN.
 
 ### Under Slurm
 
@@ -526,6 +587,25 @@ process trains its share of a population on the CPU and another trains its
 share on Metal, and each network learns as it does on its own device in one
 process.
 
+Sums have the same bits on every system, but training may round differently
+from one system or device to another. The promise of the same bits as one
+machine therefore holds for machines of one kind. In groups of a Mac and
+ARM64 and x86-64 Linux machines, compared with one machine that did all the
+work:
+
+| Work | Largest relative difference |
+| --- | --- |
+| Transport: every sum and gather | none |
+| Ridge fit, on Linux ARM64 with Linux x86-64 | none |
+| Ridge fit, on a Mac with Linux, where the Mac uses Accelerate | 2e-15 |
+| Population losses, FP32 | 2e-7 |
+
+`DataParallelNetwork` keeps a copy of the weights on every process and takes
+every step on each. Devices that round alike keep identical copies on macOS and
+Linux. Between devices that do not, the copies stray: by 5e-8 after 16 blocks
+in a test. A checkpoint holds rank 0's copy, so resuming from it makes them
+equal again.
+
 ## Use the process group directly
 
 `ProcessGroup` also offers the operations the population is built on, for
@@ -562,18 +642,23 @@ process and the cause. Examples:
   every process must call the same collectives in the same order`
 - `rank 0 of 4: only 2 of the 3 other processes connected to rank 0 before
   the timeout`
+- `rank 1 of 3: rank 0 refused: two processes claimed rank 1`
+
+When a machine loses its power or its network, the others notice within the
+timeout, or within about two minutes if the timeout is longer. A program that
+is stopped but still there is noticed only after the timeout.
 
 [docs/transport.md](docs/transport.md) explains how the processes connect
-and talk, and what the transport does not do. It does not authenticate or
-encrypt anything, so run groups only on networks you trust.
+and talk, and what the transport does not do.
 
 ## Platforms
 
 | System | Processor | State |
 | --- | --- | --- |
-| macOS | ARM64 | Tested: the whole test suite passes, over Unix-domain sockets and TCP, on the CPU and on Metal. |
+| macOS | ARM64 | Tested: the whole test suite passes, over Unix-domain sockets and TCP, on the CPU and on Metal. Also tested in groups with Linux machines. |
 | macOS | x86-64 | Built by `make cross`; not run. |
-| Linux | x86-64, ARM64 | Built by `make cross`, with the programs and C tests; not run. |
+| Linux | ARM64 | The native libraries are tested in containers and virtual machines, with `make test-machines`; the Python library is not run. |
+| Linux | x86-64 | The native libraries are tested in an emulated virtual machine, in groups with ARM64 Linux and macOS; the Python library is not run. |
 | FreeBSD | x86-64, ARM64 | Built by `make cross`; not run. |
 | Windows | ARM64 | The C tests pass on Windows 11: the transport, the launcher, populations and ridge training. Training one network over blocks is built, but no GPU library was there to run it. The Python package is not tested. |
 | Windows | x86-64 | The same, under the emulation of Windows 11 on ARM64; not run on an x86-64 processor. |
@@ -586,8 +671,11 @@ encrypt anything, so run groups only on networks you trust.
 | CUDA | The core library's `make cross` builds its kernels and its host library for Linux on x86-64 and ARM64; not run. |
 | ROCm | The core library's `make cross` builds its kernels and its host library for Linux on x86-64 and ARM64; not run. |
 
-Only an ARM64 Mac with an Apple GPU and Windows 11 in a virtual machine on it
-were at hand, so every other system and device has only been built. The transport's code for each system differs
+Only an ARM64 Mac with an Apple GPU was at hand. Windows 11 ran in a virtual
+machine on it, and the Linux machines were containers and virtual machines on it,
+each with its own network address, so groups of separate computers, real networks
+between them, and every other system and device are untested. The transport's code
+for each system differs
 in a few numbers and in Windows' socket calls, all in
 `src/native/platform.elisa` and `src/native/system_errors.elisa`, so a
 failure on an untested system will most likely show there. The transport
@@ -598,7 +686,13 @@ process joins a group as a CPU or Metal process does.
 
 `make check` needs no compiler: it runs `ruff` and fails when Python gains
 loops beyond those listed in `tests/python_loops.txt`, since recurring work
-belongs in Elisa. `make test` runs every test:
+belongs in Elisa. `make test-machines` gives every process a machine of its
+own: a container with its own address, on a network that no other computer
+reaches. It needs a running Docker and Zig, fetches nothing, and takes about
+two minutes once built. It says so and fails where no Docker answers. On 2, 3,
+4 and 8 machines it compares the transport and every kind of training with one
+machine. It also delays, narrows, cuts and silences the network, and stops,
+kills and replaces machines. `make test` runs every other test:
 
 - `tests/group/` checks the transport: every collective, the ring's sums
   for every small group size and many buffer lengths, its order of
@@ -627,7 +721,7 @@ the core library has a backend for one.
 | `src/native/` | The transport, the launcher and the ridge trainer, in Elisa. `group.elisa`, `launch.elisa` and `ridge_train.elisa` are their entry files. `fitting/` holds the fits of populations and ridge models, and `blocks/` the training of one network. |
 | `examples/` | Scripts to run through the launcher. |
 | `benchmarks/` | Timings of the transport, run through the launcher. |
-| `tests/` | The tests: `group/` for the transport, `population/` for populations, `data_parallel/` for one network on many processes, `native/` for the C interfaces and the programs, `windows/` for a run on Windows. |
+| `tests/` | The tests: `group/` for the transport, `population/` for populations, `data_parallel/` for one network on many processes, `native/` for the C interfaces and the programs, `machines/` for groups of several machines, `windows/` for a run on Windows. |
 | `docs/` | How the transport works, and what comes next. |
 
 [docs/roadmap.md](docs/roadmap.md) describes what has been done and the

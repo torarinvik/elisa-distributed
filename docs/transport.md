@@ -41,27 +41,48 @@ it with `ctypes`.
    process of the rank before it: on a port of its own, which the system
    picks, or at a Unix-domain socket's path when every process runs on one
    machine (see [Processes of one machine](#processes-of-one-machine)).
-2. Rank 0 listens on the group's port, on every network interface.
-3. Every other process connects to rank 0, retrying every 100 ms until it
-   gets through or the timeout passes.
+2. Rank 0 listens on the group's port: on every address of its machine if the
+   group has a secret or the caller asked for it, and otherwise only at the
+   group's address.
+3. Every other process looks up rank 0's address, if it is a name, and
+   connects, retrying every 100 ms until it gets through or the timeout
+   passes. It looks the name up again every 5 seconds, since a machine that
+   starts again may have another address. It listens for its neighbour at the
+   address it reached rank 0 from.
 4. The two greet each other. Rank 0's greeting, the *welcome*, holds the
-   version of the protocol it speaks. The newcomer's, the *hello*, holds its
-   version, its rank, the size of the group it believes it belongs to and
-   its ring port. Each side checks the other's version first, and stops
-   with a fault naming both versions when they differ.
-5. Rank 0 checks each hello. It turns away a process that names another
-   group size, a rank outside the group, or a rank another process has
-   already claimed. It notes the address the process connected from.
-6. Once every process has joined, rank 0 tells each one where its
+   version of the protocol it speaks, whether the group has a secret, and a
+   random number of 16 bytes. The newcomer's, the *hello*, holds its version,
+   its rank, the size of the group it believes it belongs to, its ring port,
+   whether it has a secret, and a random number of its own.
+5. If the group has a secret, the newcomer and then rank 0 send a *proof*
+   (see [Proofs](#proofs)).
+6. Rank 0 checks each newcomer. One that names another group size or a rank
+   outside the group, or speaks another version in a group without a secret,
+   was started wrongly, so rank 0 tells everyone and the group ends. Rank 0
+   waits on after any other stranger, and tells it why it is refused where it
+   can: one that sends other bytes or none, that does not know the secret, or
+   that claims a rank whose process is still connected.
+7. Once every process has joined, rank 0 tells each one where its
    right-hand neighbour listens: the address and ring port of the next
    rank, and rank 0's own port for the last rank. Processes of one machine
    already know, from the paths.
-7. Every process connects to its right-hand neighbour and says its rank,
+8. Every process connects to its right-hand neighbour and says its rank,
    then takes the connection of its left-hand neighbour and checks that
-   neighbour's rank. The group is ready.
+   neighbour's rank, both with proofs if the group has a secret. The group is
+   ready.
 
-If the processes do not all connect within the timeout, rank 0 reports
-how many did, and the others report that they could not reach it.
+If the processes do not all connect within the timeout, rank 0 reports how
+many did and why it last turned one away, and tells those that came. Another
+thread can cancel a process that is joining, through a flag.
+
+### Proofs
+
+A proof is the HMAC-SHA256, under the group's secret, of both random numbers
+and five little-endian 32-bit numbers: what the proof is for, the rank, the
+group's size, the ring port and whether there is a secret. What it is for
+differs for a newcomer, rank 0 and either side of a ring connection, so a
+proof cannot be sent back to the one who made it, and the random numbers keep
+an old one from serving again. Proofs are compared in constant time.
 
 A group of one process opens no connection at all.
 
@@ -120,6 +141,8 @@ follows, is stored least significant byte first:
 | 3 | barrier | 8 | ring all-reduce |
 | 4 | broadcast | 9 | ring hello |
 | 5 | gather | 10 | where the right-hand neighbour listens |
+| 13 | proof | 14 | refusal |
+| 15 | answer to a ring hello | | |
 
 The receiver knows which step it is in and how many bytes it expects. It
 checks both against the header before reading the data. A mismatch means
@@ -129,8 +152,9 @@ both are reported by name.
 The hello and the welcome are *greetings*: their bytes start with the
 sender's protocol version, a 4-byte number, which the receiver checks
 before it checks the length. Later versions may greet with other bytes, and
-the check still names both versions. This is version 2 of the protocol;
-version 1, the first release's, had no greetings and no ring.
+the check still names both versions. This is version 3 of the protocol.
+Version 2 had no proofs and no refusals; version 1, the first release's, had
+no greetings and no ring.
 
 ## The collectives
 
@@ -191,6 +215,21 @@ the ring: `((x_c + x_c+1) + x_c+2) + ...`. Each route therefore gives the
 same bits on every process and on every run of a group of the same size,
 but the two routes, or two group sizes, may differ in the last bits.
 
+The ring needs many more trips between machines than the star: on a group of
+`N`, `4(N - 1) + 2` one-way delays rather than 2, since each of its steps waits
+for the neighbour's header before it sends. On a slow network the star
+therefore stays ahead for larger buffers than 64 KiB. Sums of FP32 numbers over
+4 machines, simulated by containers with a delay on every packet, took, in
+milliseconds:
+
+| One trip | Star, 256 KiB | Ring, 256 KiB | Star, 4 MiB | Ring, 4 MiB |
+| --- | --- | --- | --- | --- |
+| none | 0.5 | 0.8 | 12 | 12 |
+| 3 ms | 6 | 42 | 40 | 42 |
+| 22 ms | 45 | 331 | 1175 | 335 |
+| 102 ms | 615 | 1548 | 6222 | 1445 |
+| 3 ms, 100 Mbit/s | 27 | 78 | 1175 | 568 |
+
 `benchmarks/all_reduce.py` times both routes. Run through the launcher, it
 prints the median and the fastest time of each, as seen by the slowest
 process, and how many of the rounds each route won, a round being one sum
@@ -226,6 +265,14 @@ A group has one timeout, in seconds. It bounds:
 - how long processes wait for the group to form;
 - how long any one send or receive waits, so a stopped process is noticed
   rather than waited on forever.
+
+A stranger that connects and says nothing holds rank 0 up for a quarter of the
+timeout or 10 seconds, whichever is less, but at least a second.
+
+Over TCP, the system also asks a silent machine whether it is still there. One
+that has lost its power or its network is noticed after the timeout, or about
+two minutes if the timeout is longer. A machine whose program is busy or
+stopped still answers, so it is waited for until the timeout.
 
 The default of 1800 seconds leaves room for a process that is busy
 training between two collectives. A collective waits for the slowest
@@ -281,14 +328,14 @@ send.
 
 ## What it does not do
 
-- **No security.** Nothing is authenticated or encrypted. Anyone who can
-  reach rank 0's port can try to join, so run groups only on networks you
-  trust.
-- **IPv4 only.**
-- **One last attempt may outlast the timeout.** A process stops trying to
-  reach rank 0 once the timeout has passed, but an attempt already under
-  way to a machine that does not answer at all waits as long as the system
-  lets a connection try, a minute or two, before it gives up.
+- **No protection after joining.** A secret decides who may join. The
+  messages that follow are neither encrypted nor signed, so someone who can
+  change the network's traffic can change a sum. Without a secret, anyone who
+  can reach rank 0's port can join. A short secret can be guessed from a
+  recorded proof, so use a long random one.
+- **IPv4 only.** A name that stands only for IPv6 addresses is not found.
+- **Looking up a name may outlast the timeout,** since the system's lookup
+  cannot be interrupted.
 - **Rank 0 must see each process's real address.** Rank 0 tells each
   process where its ring neighbour is, using the address that neighbour
   connected from. Behind network address translation, that address may not
@@ -308,7 +355,8 @@ the interface as a pointer and a length.
 | --- | --- |
 | `elisa_distributed_abi_version` | The version of the C interface of this library and of the others that hold the transport. |
 | `elisa_group_protocol_version` | The version of the protocol this transport speaks. |
-| `elisa_group_connect` | Join the group, filling the star's sockets, the ring's two, and rank 0's table of ring ports. Its `local` view starts the paths of the Unix-domain sockets of a group on one machine, and is empty for TCP. |
+| `elisa_group_join` | Join the group at a name or an IPv4 address, with a secret or none, until another thread sets the flag at `cancelled`, which may be null. The rest is as in `elisa_group_connect`. |
+| `elisa_group_connect` | Join the group without a secret, filling the star's sockets, the ring's two, and rank 0's table of ring ports. Its `local` view starts the paths of the Unix-domain sockets of a group on one machine, and is empty for TCP. |
 | `elisa_group_close` | Close every socket of a view. |
 | `elisa_group_barrier` | Barrier, waiting at most `timeout` seconds at a time for any process. |
 | `elisa_group_broadcast` | Broadcast bytes from a root. |
@@ -339,6 +387,11 @@ further ones as shared libraries.
 | `platform.elisa` | Every system call, written once for macOS, Linux and FreeBSD and once for Windows, and the byte-order check. |
 | `system_errors.elisa` | The number of the last failed call, and what each system's numbers mean. |
 | `address.elisa` | Reading a dotted IPv4 address. |
+| `hosts.elisa` | Looking up a machine's name. |
+| `authentication.elisa` | The proofs that a process knows the group's secret. |
+| `randomness.elisa` | Random bytes from the system. |
+| `refusals.elisa` | Why rank 0 turns a process away, as it is sent. |
+| `liveness.elisa` | Noticing a machine that is gone, and delivering the last message on closing. |
 | `faults.elisa` | The error set of everything that can go wrong. |
 | `messages.elisa` | Turning a fault into a sentence. |
 | `memory.elisa` | Addresses of views and records, for system calls. |

@@ -1,0 +1,101 @@
+"""
+How the processes of a group show each other that they know its secret,
+without sending it. Each side of a new connection picks a nonce, some random
+bytes that it never uses again, and the other answers with a proof: the
+HMAC-SHA256, under the secret, of the nonces and of what the message says. An
+answer kept from an earlier connection is therefore worthless, and a message
+whose numbers were changed on the way has no valid proof.
+
+A group without a secret works out its proofs under an empty one. They then
+show only that both sides belong to the same group.
+"""
+include "std:sha256.elisa"
+
+module Authentication:
+    public:
+        # Shorter secrets are refused, since whoever hears a proof can try secrets against it.
+        const SHORTEST_SECRET: usize = 16
+
+        struct Nonce layout(c):
+            bytes: u8[NONCE_BYTES]
+
+        struct Proof layout(c):
+            bytes: u8[PROOF_BYTES]
+
+        # What a proof is for, so that one given in a step is of no use in another.
+        const enum Purpose of u32:
+            Join = 1
+            Welcome = 2
+            RingHello = 3
+            RingAnswer = 4
+
+        # A nonce of zero bytes, where a proof needs only one.
+        def no_nonce() -> Nonce:
+            Nonce{bytes: zeroed}
+
+        # Random bytes that no other connection gets.
+        def fresh_nonce() -> Nonce error[Faults::Fault]:
+            nonce: mutable Nonce = no_nonce()
+            raise Faults::Fault.NoRandomness(SystemErrors::last_error()) if not Randomness::filled(&nonce.bytes)
+            nonce
+
+        # What shows that its sender knows `secret`, saw both nonces and means these `numbers`.
+        def proof(secret: view[u8], purpose: Purpose, first: Nonce, second: Nonce, numbers: u32[4]) -> Proof can[Abort.Panic]:
+            statement: u8[STATEMENT_BYTES] =
+                words: u32[5] = [purpose.u32(), numbers[0], numbers[1], numbers[2], numbers[3]]
+                for index in 0..<STATEMENT_BYTES |statement: u8[STATEMENT_BYTES] = []| -> statement:
+                    statement[index] <-
+                        if index < NONCE_BYTES:
+                            first.bytes[index]
+                        elif index < 2 * NONCE_BYTES:
+                            second.bytes[index - NONCE_BYTES]
+                        else:
+                            byte_of(words[(index - 2 * NONCE_BYTES) / 4], index % 4)
+            Proof{bytes: code(secret, statement[:])}
+
+        # Whether two proofs are the same. It takes as long wherever they differ, so its time tells a stranger nothing.
+        def matches(one: Proof, other: Proof) -> bool:
+            difference: u8 =
+                for index in 0..<PROOF_BYTES |difference: u8 = 0| -> difference:
+                    difference <- difference | (one.bytes[index] ^ other.bytes[index])
+            difference == 0
+
+    private:
+        const NONCE_BYTES: usize = Randomness::BYTES
+        const PROOF_BYTES: usize = 32
+        # Two nonces and five numbers of four bytes.
+        const STATEMENT_BYTES: usize = 52
+        # The bytes SHA-256 reads at a time, to which HMAC pads its key.
+        const BLOCK_BYTES: usize = 64
+        const INNER_PAD: u8 = 0x36
+        const OUTER_PAD: u8 = 0x5c
+
+        # Byte `place` of `word`, the least significant first.
+        def byte_of(word: u32, place: usize) -> u8:
+            requires place < 4
+            ((word >> (8 * place).u32()) & 255).u8()
+
+        # HMAC-SHA256 of `statement` under `key`, as RFC 2104 defines it.
+        def code(key: view[u8], statement: view[u8]) -> u8[PROOF_BYTES] can[Abort.Panic]:
+            requires statement.len == STATEMENT_BYTES
+            message: u8[BLOCK_BYTES + PROOF_BYTES] =
+                padded: u8[BLOCK_BYTES] = padded_key(key)
+                inner: u8[PROOF_BYTES] = inner_code(padded, statement)
+                for index in 0..<(BLOCK_BYTES + PROOF_BYTES) |message: u8[BLOCK_BYTES + PROOF_BYTES] = []| -> message:
+                    message[index] <- padded[index] ^ OUTER_PAD if index < BLOCK_BYTES else inner[index - BLOCK_BYTES]
+            Sha256::digest(message[:])
+
+        def inner_code(padded: u8[BLOCK_BYTES], statement: view[u8]) -> u8[PROOF_BYTES] can[Abort.Panic]:
+            requires statement.len == STATEMENT_BYTES
+            message: u8[BLOCK_BYTES + STATEMENT_BYTES] =
+                for index in 0..<(BLOCK_BYTES + STATEMENT_BYTES) |message: u8[BLOCK_BYTES + STATEMENT_BYTES] = []| -> message:
+                    message[index] <- padded[index] ^ INNER_PAD if index < BLOCK_BYTES else statement[index - BLOCK_BYTES]
+            Sha256::digest(message[:])
+
+        # `key`, or its digest where it is longer than a block, followed by zeroes.
+        def padded_key(key: view[u8]) -> u8[BLOCK_BYTES] can[Abort.Panic]:
+            if key.len > BLOCK_BYTES:
+                digest: u8[PROOF_BYTES] = Sha256::digest(key)
+                return padded_key(digest[:])
+            for index in 0..<key.len |padded: u8[BLOCK_BYTES] = []| -> padded:
+                padded[index] <- key[index]

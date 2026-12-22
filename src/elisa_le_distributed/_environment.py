@@ -1,6 +1,9 @@
 """Where this process stands in its group, read from the environment its launcher set."""
-from dataclasses import dataclass
+from __future__ import annotations
+
 import os
+from collections.abc import Mapping
+from dataclasses import dataclass
 
 # The port rank 0 listens on when the environment names none, the one PyTorch's launchers use too.
 DEFAULT_PORT = 29500
@@ -49,6 +52,16 @@ def device_from_environment(default="cpu", environment=None):
     process, or `default` where it is unset. A group's processes may each train on a device of their own."""
     environment = os.environ if environment is None else environment
     return environment.get("ELISA_DEVICE") or default
+
+
+def secret_from_environment(environment: Mapping[str, str] | None = None) -> str | None:
+    """The secret that every process of the group knows, from ELISA_GROUP_SECRET, or None where it is unset or empty."""
+    return (os.environ if environment is None else environment).get("ELISA_GROUP_SECRET") or None
+
+
+def listens_everywhere(environment: Mapping[str, str] | None = None) -> bool:
+    """Whether ELISA_GROUP_EVERYWHERE asks the group to listen at every address of its machines without a secret."""
+    return bool(_number(os.environ if environment is None else environment, "ELISA_GROUP_EVERYWHERE", 0))
 
 
 def _number(environment, name, default=None):

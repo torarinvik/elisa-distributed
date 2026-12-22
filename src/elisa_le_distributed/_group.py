@@ -4,7 +4,6 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
-import socket
 import struct
 import sys
 import tempfile
@@ -14,7 +13,7 @@ from math import ceil
 from operator import index
 from threading import Lock
 
-from ._environment import DEFAULT_PORT, placement_from_environment
+from ._environment import DEFAULT_PORT, listens_everywhere, placement_from_environment, secret_from_environment
 from ._transport import transport
 
 # Room for a failure's message from the transport.
@@ -49,12 +48,21 @@ def _bytes_in(data):
     return (c_uint8 * len(data)).from_buffer_copy(data) if len(data) else None
 
 
-def _socket_prefix(host, port):
-    """The start of the paths of the Unix-domain sockets that the processes of a group at `host` and `port` meet
-    through, or nothing where they meet over TCP: where `host` is not a loopback address, so that some process
+def _is_loopback(address):
+    """Whether `address` says that every process runs on this machine. The name of a machine never does, although it
+    may stand for a loopback address there, since it stands for another elsewhere."""
+    try:
+        return ipaddress.ip_address(address).is_loopback
+    except ValueError:
+        return address == "localhost"
+
+
+def _socket_prefix(address, port):
+    """The start of the paths of the Unix-domain sockets that the processes of a group at `address` and `port` meet
+    through, or nothing where they meet over TCP: where `address` is not a loopback address, so that some process
     may run on another machine, on Windows, and where the folder for temporary files has too long a path. The
     user's number and the port make the paths differ between groups of this machine."""
-    if sys.platform == "win32" or not ipaddress.ip_address(host).is_loopback:
+    if sys.platform == "win32" or not _is_loopback(address):
         return b""
     prefix = os.fsencode(os.path.join(tempfile.gettempdir(), f"elisa-{os.getuid()}-{port}"))
     return prefix if len(prefix) <= _LONGEST_SOCKET_PREFIX else b""
@@ -81,12 +89,19 @@ class ProcessGroup:
     processes must then run as one user, who owns that folder.
     `unix_sockets=False` keeps them on TCP. Windows groups always use TCP.
 
-    `ProcessGroup.from_environment()` takes the rank, size, address and port
-    that a launcher put in the environment.
+    With a `secret`, bytes or text of at least 16 bytes that every process
+    passes alike, only processes that know it can join. Without one, anyone who
+    can reach the port can, so each process then listens only at the address
+    through which it reaches the group, rank 0 at `address`.
+    `listen_everywhere=True` makes them listen at every address of their
+    machines nevertheless, as they do with a secret.
+
+    `ProcessGroup.from_environment()` takes the rank, size, address, port and
+    secret from the environment.
     """
 
     def __init__(self, rank, size, address="127.0.0.1", port=DEFAULT_PORT, *, timeout=DEFAULT_TIMEOUT,
-                 unix_sockets=True):
+                 unix_sockets=True, secret=None, listen_everywhere=False):
         rank, size, port = index(rank), index(size), index(port)
         if size < 1 or not 0 <= rank < size:
             raise ValueError(f"rank must lie from 0 below size, and size must be at least 1; found {rank} of {size}")
@@ -102,14 +117,15 @@ class ProcessGroup:
         self._open = False
         self._block_sums = self._block_scratch = ()
         self._block_loss = (c_double * 1)()
-        host = socket.gethostbyname(address)
-        prefix = _socket_prefix(host, port) if unix_sockets else b""
+        host = address.encode()
+        prefix = _socket_prefix(address, port) if unix_sockets else b""
+        secret = b"" if secret is None else secret.encode() if isinstance(secret, str) else bytes(secret)
         self._unix_sockets = bool(prefix) and size > 1
         message = create_string_buffer(_MESSAGE_BYTES)
         places = (c_uint64 * size)()
-        if not transport().elisa_group_connect(rank, host.encode("ascii"), len(host), port, prefix, len(prefix),
-                                               self._timeout, self._sockets, size, self._ring, 2, places, size,
-                                               message, len(message)):
+        if not transport().elisa_group_join(rank, host, len(host), port, prefix, len(prefix), secret, len(secret),
+                                            bool(listen_everywhere), self._timeout, None, self._sockets, size, self._ring,
+                                            2, places, size, message, len(message)):
             self._closed_connections()
             raise GroupError(self._described(message))
         self._message = message
@@ -118,10 +134,12 @@ class ProcessGroup:
     @classmethod
     def from_environment(cls, *, timeout=DEFAULT_TIMEOUT, environment=None, unix_sockets=True):
         """The group that RANK, WORLD_SIZE, MASTER_ADDR and MASTER_PORT describe, or a group of this process alone
-        where they are unset."""
+        where they are unset. ELISA_GROUP_SECRET holds its secret, and ELISA_GROUP_EVERYWHERE=1 has its processes listen
+        everywhere without one."""
         placement = placement_from_environment(environment)
         return cls(placement.rank, placement.size, placement.address, placement.port, timeout=timeout,
-                   unix_sockets=unix_sockets)
+                   unix_sockets=unix_sockets, secret=secret_from_environment(environment),
+                   listen_everywhere=listens_everywhere(environment))
 
     @property
     def rank(self):

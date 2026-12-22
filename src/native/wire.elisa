@@ -15,8 +15,8 @@ else changed between them.
 
 module Wire:
     public:
-        # The version of the protocol this transport speaks. Version 1 had no greetings.
-        const VERSION: u32 = 2
+        # The version of the protocol this transport speaks. Version 1 had no greetings, and version 2 no proofs.
+        const VERSION: u32 = 3
 
         # What sent a message: a step of joining the group, or one of the collectives.
         const enum Operation of u32:
@@ -35,6 +35,12 @@ module Wire:
             Neighbour = 10
             Pair = 11
             Tree = 12
+            # A process joining the group shows that it knows the secret.
+            Proof = 13
+            # Rank 0 says why it turns a process away or gives the group up.
+            Refusal = 14
+            # A process tells its left-hand neighbour that it is the one on its right.
+            RingAnswer = 15
 
         """
         Sends the `count` bytes at `data` to the process of rank `peer` on
@@ -121,6 +127,9 @@ module Wire:
                 10: "the step that joins the ring"
                 11: "a pair exchange"
                 12: "a tree transfer"
+                13: "the step that joins the group"
+                14: "the step that joins the group"
+                15: "the step that joins the ring"
                 _: "a message of no known collective"
 
     private:

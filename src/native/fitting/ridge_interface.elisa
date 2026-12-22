@@ -10,6 +10,15 @@ run the program `ridge_train` (`ridge_train.exe` on Windows), which must lie in
 the folder of the library, or of the program that holds the library's code. The
 environment variable ELISA_RIDGE_TRAIN names it where it lies elsewhere.
 
+`elisa_ridge_train_across` does the same with several machines, each of which
+calls it for its own part; `processes` is the number of machines. Each keeps its
+part beside `checkpoint` on its own disk, and rank 0 writes the checkpoint. When
+a machine is lost the others wait for it, up to `retries` times `timeout`
+seconds, and it may return through a call with `resume`, from any machine that
+has its rows and its part or can read the rows of all. `lost` receives how often
+the machines lost each other, and `message` why they did so last. A call that
+is cancelled ends on this machine, and during the merge on all of them.
+
 `elisa_ridge_fit` merges learners that the processes of a group have taught
 their own rows. Each began with the same penalty and an equal share of it, from
 `elisa_learn_ridge_share`. `identity` is any bytes that must be the same on all
@@ -35,6 +44,7 @@ be thrown away. When any thread of any process stores a nonzero value where
 its `cancelled` points, `elisa_ridge_fit` ends on all of them.
 """
 include "./ridge_training.elisa"
+include "./ridge_machines.elisa"
 include "./factor_fit.elisa"
 
 struct ElisaRidgeJob layout(c):
@@ -51,6 +61,19 @@ struct ElisaRidgeJob layout(c):
     timeout: u32
     # Whether to go on from what an earlier call kept.
     resume: u32
+
+# Where several machines meet to train one learner, and which of them this one is.
+struct ElisaRidgePlace layout(c):
+    # The name or IPv4 address of the machine of rank 0, and the port it listens on.
+    address: cstr
+    # What all machines know, 16 bytes or more, and nobody else. Null or empty where anyone who reaches the port may join.
+    secret: cstr
+    port: u32
+    rank: u32
+    # Nonzero to listen on every address of each machine although there is no secret.
+    everywhere: u32
+    # Nonzero where each machine's file holds its own rows alone, and zero where all read the rows of all.
+    own_rows: u32
 
 module RidgeInterface:
     private:
@@ -71,8 +94,20 @@ module RidgeInterface:
 
         # The caller hears how many there were once the training is over.
         handler static Counted for Losses:
-            def happened() -> void:
+            def happened(reason: view[u8]) -> void:
                 pass
+
+        # The caller hears how many there were even where the training fails.
+        handler static Tallied(losses: mutable u32&) for Losses:
+            def happened(reason: view[u8]) -> void:
+                losses[0] <- losses[0] + 1
+
+        def options_of(job: ElisaRidgeJob&, program: sview) -> TrainOptions:
+            TrainOptions{rows: job.rows, checkpoint: job.checkpoint, penalty: job.penalty, processes: job.processes, retries: job.retries, save_every: job.save_every.usize(), timeout: job.timeout, resume: job.resume != 0, program: program}
+
+        # The bytes of TEXT, or none where it is null.
+        def bytes_of(text: cstr) -> view[u8] can[Unsafe.PointerCast]:
+            view_from_parts[u8](text.cast[void&], 0 if text.cast[uintptr] == 0 else text.len)
 
         handler static Asked(cancelled: u32&?) for Withdrawal:
             def requested() -> bool:
@@ -103,6 +138,7 @@ module RidgeInterface:
                 TrainError.Processes: 68
                 TrainError.Group: Parted
                 TrainError.Withdrawn: Cancelled
+                TrainError.Unlike: 70
 
         def reducing(reason: ReductionError) -> i32:
             match reason:
@@ -153,12 +189,20 @@ module RidgeInterface:
         def train(job: ElisaRidgeJob&, lost: mutable u32&, cancelled: u32&?) -> i32 can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe{PointerCast,PointerArithmetic}, Thread.Sleep]:
             program: darray[u8] = program()
             can Losses with Counted():
-                catch RidgeTraining::run(TrainOptions{rows: job.rows, checkpoint: job.checkpoint, penalty: job.penalty, processes: job.processes, retries: job.retries, save_every: job.save_every.usize(), timeout: job.timeout, resume: job.resume != 0, program: program[:].sview()}, cancelled):
+                catch RidgeTraining::run(options_of(job, program[:].sview()), cancelled):
                     count:
                         lost[0] <- count
                         Success
                     error reason:
                         training(reason)
+
+        def train_across(job: ElisaRidgeJob&, place: ElisaRidgePlace&, lost: mutable u32&, cancelled: u32&?, message: mutable view[u8]) -> i32 can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe{PointerCast,PointerArithmetic}, Thread.Sleep]:
+            return Shape if place.port == 0 or place.port > 65535
+            lost[0] <- 0
+            can Losses with Tallied(lost):
+                catch RidgeMachines::run(options_of(job, ""), MachinePlace{rank: place.rank, port: place.port.u16(), address: bytes_of(place.address), secret: bytes_of(place.secret), everywhere: place.everywhere != 0, own_rows: place.own_rows != 0}, cancelled, message):
+                    _: Success
+                    error reason: training(reason)
 
         def fit(counts: mutable view[u64], cells: mutable view[f64], identity: view[u8], cancelled: u32&?, rank: u32, sockets: view[i32], ring: view[i32], timeout: u32) -> i32 can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
             return Shape if counts.len != RidgeLearners::Counts or cells.len == 0 or rank.usize() >= sockets.len or ring.len != 2 or timeout == 0
@@ -192,6 +236,7 @@ module RidgeInterface:
 
 export fn elisa_ridge_status_text(status: i32) -> cstr = RidgeInterface::text
 export fn elisa_ridge_train(job: ElisaRidgeJob&, lost: mutable u32&, cancelled: u32&?) -> i32 = RidgeInterface::train
+export fn elisa_ridge_train_across(job: ElisaRidgeJob&, place: ElisaRidgePlace&, lost: mutable u32&, cancelled: u32&?, message: mutable view[u8]) -> i32 = RidgeInterface::train_across
 export fn elisa_ridge_fit(counts: mutable view[u64], cells: mutable view[f64], identity: view[u8], cancelled: u32&?, rank: u32, sockets: view[i32], ring: view[i32], timeout: u32) -> i32 = RidgeInterface::fit
 export fn elisa_ridge_times(size: u64) -> u64 = RidgeInterface::times
 export fn elisa_ridge_begin(upper: mutable view[f64], targets: mutable view[f64], width: u64, identity: view[u8], probe: uintptr, watched: mutable u32&, rank: u32, sockets: view[i32], timeout: u32, message: mutable view[u8]) -> i32 = RidgeInterface::begin
