@@ -42,7 +42,7 @@ class DataParallelExampleTest(unittest.TestCase):
             self.assertEqual(finished.returncode, 0, finished.stderr)
             printed.append(finished.stdout)
         self.assertEqual(printed[1], printed[0])
-        losses = [float(line.split()[-1]) for line in printed[0].splitlines()]
+        losses = [float(line.split()[-1]) for line in printed[0].splitlines() if "loss" in line]
         self.assertEqual(len(losses), 5)
         self.assertLess(losses[3], losses[0], "the training loss falls")
 
