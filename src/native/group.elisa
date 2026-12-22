@@ -127,6 +127,16 @@ module Group:
                 value: SUCCEEDED
                 error fault: Messages::failure(message, fault)
 
+        def pair(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, local: view[f64], incoming: mutable view[f64], message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
+            return Messages::refusal(message, NOT_CONNECTED) if not connected(rank, sockets) or not ring_connected(sockets, ring)
+            return Messages::refusal(message, "invalid pair timeout") if timeout == 0
+            return Messages::refusal(message, "invalid pair destination") if incoming.len != (local.len if rank % 2 == 0 and rank.usize() + 1 < sockets.len else 0)
+            return SUCCEEDED if sockets.len == 1
+            links: Ring::Links = Ring::Links{seat: Ring::Seat{rank: rank, size: sockets.len.u32()}, left: ring[Rendezvous::LEFT], right: ring[Rendezvous::RIGHT], milliseconds: Platform::milliseconds_in(timeout)}
+            catch Ring::paired(links, local, incoming):
+                value: SUCCEEDED
+                error fault: Messages::failure(message, fault)
+
         # The entry points for each kind of number a sum adds, which C cannot call generically.
         def star_sum_f32(rank: u32, sockets: view[i32], values: mutable view[f32], arrivals: mutable view[f32], message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
             star_sum[f32](rank, sockets, values, arrivals, message)
@@ -200,3 +210,4 @@ export fn elisa_group_star_sum_f64(rank: u32, sockets: view[i32], values: mutabl
 export fn elisa_group_ring_sum_f32(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, values: mutable view[f32], scratch: mutable view[f32], message: mutable view[u8]) -> i32 = Group::ring_sum_f32
 export fn elisa_group_ring_sum_f64(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, values: mutable view[f64], scratch: mutable view[f64], message: mutable view[u8]) -> i32 = Group::ring_sum_f64
 export fn elisa_group_exchange_block(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, use_ring: bool, share: usize, batch: usize, gradient: mutable view[f32], calibration: mutable view[f32], loss: mutable view[f64], sums: mutable view[f64], scratch: mutable view[f64], message: mutable view[u8]) -> i32 = Group::exchange_block
+export fn elisa_group_pair(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, local: view[f64], incoming: mutable view[f64], message: mutable view[u8]) -> i32 = Group::pair

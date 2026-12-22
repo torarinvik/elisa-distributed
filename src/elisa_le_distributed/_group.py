@@ -189,19 +189,33 @@ class ProcessGroup:
         gathered = self._gathered(data, counts, "elisa_group_gather")
         return self._split(gathered, counts) if self.is_root else None
 
-    def _gather_equal_doubles(self, local: array) -> array | None:
+    def _pair_doubles(self, local: array) -> array | None:
+        """Receive a private copy of the next odd rank's state on each paired even rank."""
+        if local.typecode != "d" or not local:
+            raise ValueError("expected nonempty double array")
+        received = destination = None
+        if self._rank % 2 == 0 and self._rank + 1 < self._size:
+            received = array("d", [0.0]) * len(local)
+            destination = (c_double * len(local)).from_buffer(received)
+        source = (c_double * len(local)).from_buffer(local)
+        self._called("elisa_group_pair", self._ring, 2, self._timeout, *_view(source), *_view(destination))
+        return received
+
+    def _gather_equal_doubles(self, local: array, *, paired=False) -> array | None:
         """Gather private FP64 work arrays after agreeing on their layout."""
         if local.typecode != "d" or not local:
             raise ValueError("expected nonempty double array")
         if self._size == 1:
             return local
         length = len(local) * local.itemsize
-        lengths = (c_uint64 * self._size)(*([length] * self._size))
-        source = (c_uint8 * length).from_buffer(local)
+        step = 2 if paired else 1
+        count = len(range(0, self._size, step))
+        lengths = (c_uint64 * self._size)(*(0 if i % step else length for i in range(self._size)))
+        source = None if self._rank % step else (c_uint8 * length).from_buffer(local)
         gathered = destination = None
         if self.is_root:
-            gathered = array("d", [0.0]) * (len(local) * self._size)
-            destination = (c_uint8 * (length * self._size)).from_buffer(gathered)
+            gathered = array("d", [0.0]) * (len(local) * count)
+            destination = (c_uint8 * (length * count)).from_buffer(gathered)
         self._called("elisa_group_gather", self._timeout, *_view(source), *_view(destination),
                      lengths, self._size)
         return gathered

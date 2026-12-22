@@ -17,8 +17,8 @@ for Python imports. Elisa Distributed supports three training modes.
   had trained it on the whole batch.
 
 - **Independent ridge fits.** Each rank adds its own observations to a
-  share of one prior. Rank zero collects the factors, merges them in a
-  fixed binary tree and solves for the coefficients once.
+  share of one prior. A fixed binary tree merges the
+  factors. Rank zero solves for the coefficients once.
 
 The processes may run on different machines, processors, operating systems
 and devices, and join one group with no special setup: a Mac training on
@@ -233,10 +233,20 @@ ranks receive `None`. A reported accumulation or merge failure raises
 transport failure, create a fresh group first.
 
 `Training::reduce` orders pairs through the static `Combine` effect.
-The ridge handler uses Learn's QR merge. Rank zero needs memory proportional
-to group size times factor size. Accumulation runs in parallel, while
-merges currently execute on one CPU. The collective does not save or
-activate a candidate.
+The ridge handler uses Learn's QR merge. By default rank zero collects
+and merges every state. With `paired=True` on all ranks, each odd rank
+sends its factor and targets to its preceding neighbor over the ring.
+Even ranks merge those pairs concurrently. An unpaired final rank keeps
+its own state. Rank zero then collects one state per pair or singleton
+and finishes the same tree, preserving the order of arithmetic. The
+extra synchronization may outweigh the benefit for small groups.
+Rebuild both the transport and the ridge module before enabling this mode.
+
+With CPU measurement enabled on all ranks, `pair_cpu_ns` on the root
+contains each rank's native pair merge time, with zeros for ranks that
+did no merge. The root's `reduction_cpu_ns` covers the remaining tree
+and solve. Storage on rank zero still grows with group size.
+The collective does not save or activate a candidate.
 
 ## Start the processes
 

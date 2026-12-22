@@ -1,7 +1,7 @@
 """The native transport, loaded once per process, with the C signatures of its entry points."""
+import sys
 from ctypes import CDLL, c_bool, c_int, c_size_t, c_uint16, c_uint32, c_void_p
 from pathlib import Path
-import sys
 from threading import Lock
 
 # An Elisa view parameter crosses the C interface as where its values start and how many there are.
@@ -47,11 +47,11 @@ def _declared(native):
         getattr(native, name).argtypes = [c_uint32, *VIEW, c_uint32, *VIEW, *VIEW, *VIEW, *VIEW]
     for name in ("elisa_group_star_sum_f32", "elisa_group_star_sum_f64"):
         getattr(native, name).argtypes = [c_uint32, *VIEW, *VIEW, *VIEW, *VIEW]
-    for name in ("elisa_group_ring_sum_f32", "elisa_group_ring_sum_f64"):
+    for name in ("elisa_group_ring_sum_f32", "elisa_group_ring_sum_f64", "elisa_group_pair"):
         getattr(native, name).argtypes = [c_uint32, *VIEW, *VIEW, c_uint32, *VIEW, *VIEW, *VIEW]
     for name in ("elisa_group_connect", "elisa_group_barrier", "elisa_group_broadcast", "elisa_group_gather",
                  "elisa_group_all_gather", "elisa_group_star_sum_f32", "elisa_group_star_sum_f64",
-                 "elisa_group_ring_sum_f32", "elisa_group_ring_sum_f64"):
+                 "elisa_group_ring_sum_f32", "elisa_group_ring_sum_f64", "elisa_group_pair"):
         getattr(native, name).restype = c_int
     return native
 

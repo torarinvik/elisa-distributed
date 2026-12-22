@@ -42,8 +42,15 @@ module RidgeTree:
             try solve(count, width, triangles, targets, weights)
             (try thread_time(clock)) - start
 
+        def measured_merge(upper: mutable view[f64], targets: mutable view[f64], width: usize, right: view[f64], responses: mutable view[f64], clock: i32) -> u64 error[RidgeError] can[Memory.Allocate, Abort.Panic]:
+            start = try thread_time(clock)
+            try SquareRootRidge::merge(upper, targets, width, right, responses)
+            (try thread_time(clock)) - start
+
 export pymodule _ridge:
+    fn measured_merge = RidgeTree::measured_merge
     fn measured_solve = RidgeTree::measured_solve
     fn solve = RidgeTree::solve
     fn share_prior = SquareRootRidge::share_prior
+    fn merge = SquareRootRidge::merge
     fn update = SquareRootRidge::update

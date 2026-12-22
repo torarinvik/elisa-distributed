@@ -44,6 +44,14 @@ module Ring:
             requires seat.rank < seat.size
             (seat.rank + seat.size - 1) % seat.size
 
+        # Odd ranks send their state to their immediate left. Empty headers
+        # keep every link in step, including an unpaired last rank.
+        def paired(links: Links, local: view[f64], incoming: mutable view[f64]) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
+            outgoing = Exchange::Transfer{socket: links.left, peer: left_of(links.seat), data: Memory::start_of[f64](local), count: (Memory::bytes_of[f64](local) if links.seat.rank % 2 == 1 else 0)}
+            arriving = Exchange::Transfer{socket: links.right, peer: right_of(links.seat), data: Memory::start_of[f64](incoming), count: Memory::bytes_of[f64](incoming)}
+            try Wire::headers_swapped(Wire::Operation.Pair, outgoing, arriving, links.milliseconds)
+            try Exchange::exchanged(outgoing, arriving, links.milliseconds)
+
         # How many values the scratch of a sum of `count` values over `size` processes needs room for: its longest chunk.
         def chunk_room(count: usize, size: u32) -> usize:
             requires size > 0

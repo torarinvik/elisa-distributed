@@ -33,6 +33,7 @@ module Wire:
             RingHello = 9
             # Rank 0 tells a process where its right-hand neighbour on the ring listens.
             Neighbour = 10
+            Pair = 11
 
         """
         Sends the `count` bytes at `data` to the process of rank `peer` on
@@ -117,6 +118,7 @@ module Wire:
                 8: "a ring all-reduce"
                 9: "the step that joins the ring"
                 10: "the step that joins the ring"
+                11: "a pair exchange"
                 _: "a message of no known collective"
 
     private:

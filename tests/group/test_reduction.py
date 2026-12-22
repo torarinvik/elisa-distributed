@@ -28,6 +28,11 @@ def worker():
 
         timed = hasattr(time, "CLOCK_THREAD_CPUTIME_ID")
         candidate = fit(group, PLAN, group.rank, *prior(), add, measure_cpu=timed)
+        paired = fit(group, PLAN, group.rank, *prior(), add, paired=True)
+        if group.is_root:
+            unittest.TestCase().assertEqual(candidate.upper, paired.upper)
+            unittest.TestCase().assertEqual(candidate.targets, paired.targets)
+            unittest.TestCase().assertEqual(candidate.weights, paired.weights)
         if not group.is_root:
             assert candidate is None
             return
@@ -47,10 +52,37 @@ def worker():
 
 class ReductionTest(unittest.TestCase):
     def test_process_tree(self):
-        for count in (1, 3, 4, 5):
+        for count in (1, 2, 3, 4, 5):
             with self.subTest(count=count):
                 result = launched(count, "-c", "from group.test_reduction import worker; worker()")
                 self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_pair_failure_and_mode_mismatch_allow_retry(self):
+        def run(group):
+            def invalid(triangle, targets):
+                if group.rank == 1:
+                    triangle[0] = 0.0
+
+            with self.assertRaisesRegex(ReductionError, "incompatible"):
+                fit(group, PLAN, group.rank, *prior(), invalid, paired=group.is_root)
+            with self.assertRaisesRegex(ReductionError, "pair reduction"):
+                fit(group, PLAN, group.rank, *prior(), invalid, paired=True)
+            result = fit(group, PLAN, group.rank, *prior(), lambda *_: None, paired=True)
+            self.assertEqual(group.is_root, result is not None)
+
+        collectively(4, run, unix_sockets=False)
+
+    def test_pair_transfer_exceeds_socket_buffers(self):
+        def run(group):
+            local = array("d", [group.rank]) * 262144
+            right = group._pair_doubles(local)
+            if group.rank in (0, 2):
+                self.assertEqual(right, array("d", [group.rank + 1]) * len(local))
+            else:
+                self.assertIsNone(right)
+            self.assertEqual(group.all_reduce_sum([group.rank]), (10.0,))
+
+        collectively(5, run, unix_sockets=False)
 
     def test_mismatches_fail_on_every_rank_before_work(self):
         def run(group):

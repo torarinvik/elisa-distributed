@@ -29,6 +29,7 @@ class RidgeFit:
     targets: array
     weights: array
     reduction_cpu_ns: int | None = None
+    pair_cpu_ns: tuple[int, ...] = ()
 
 
 class ReductionError(ValueError):
@@ -53,15 +54,16 @@ def _manifest(plan, shard, upper, targets):
 
 
 def fit(group: ProcessGroup, plan: RidgePlan, shard: int, upper: array, targets: array,
-        accumulate: Callable[[array, array], None], *, measure_cpu: bool = False) -> RidgeFit | None:
+        accumulate: Callable[[array, array], None], *, measure_cpu: bool = False, paired: bool = False) -> RidgeFit | None:
     """Fit one shard per rank, returning a private candidate only on rank zero.
 
     Each callback adds independent rows to its private share of the prior.
-    Set measure_cpu on rank zero to time native merge and solve with the thread clock.
+    With paired=True adjacent ranks merge before the root gathers survivors.
+    Set measure_cpu on all ranks for local pair and root reduction thread times.
     Empty shards leave it untouched. All ranks must participate in order.
     """
     try:
-        manifest = _manifest(plan, shard, upper, targets)
+        manifest = _manifest(plan, shard, upper, targets) + [bool(paired)]
     except (ValueError, TypeError, AttributeError, BufferError):
         manifest = None
     manifests = group.all_gather_objects(manifest)
@@ -81,19 +83,38 @@ def fit(group: ProcessGroup, plan: RidgePlan, shard: int, upper: array, targets:
     if not all(group.all_gather_objects(error is None)):
         raise ReductionError("shard accumulation failed") from error
 
-    factors = group._gather_equal_doubles(triangle)
-    projected = group._gather_equal_doubles(responses)
+    count = group.size
+    pair_times = ()
+    if paired and count > 1:
+        right = group._pair_doubles(triangle)
+        other = group._pair_doubles(responses)
+        elapsed = 0
+        if right is not None:
+            try:
+                if measure_cpu:
+                    elapsed = _ridge.measured_merge(triangle, responses, plan.width, right, other,
+                                                    time.CLOCK_THREAD_CPUTIME_ID)
+                else:
+                    _ridge.merge(triangle, responses, plan.width, right, other)
+            except Exception as exc:  # noqa: BLE001 - agree on failure before the gather
+                error = exc
+        pair_times = tuple(group.all_gather_objects(elapsed if error is None else None))
+        if None in pair_times:
+            raise ReductionError("pair reduction failed") from error
+        count = (count + 1) // 2
+    factors = group._gather_equal_doubles(triangle, paired=paired)
+    projected = group._gather_equal_doubles(responses, paired=paired)
     result = None
     if group.is_root:
         try:
             weights = array("d", [0.0]) * len(targets)
             reduction_cpu_ns = None
             if measure_cpu:
-                reduction_cpu_ns = _ridge.measured_solve(group.size, plan.width, factors, projected,
+                reduction_cpu_ns = _ridge.measured_solve(count, plan.width, factors, projected,
                                                          weights, time.CLOCK_THREAD_CPUTIME_ID)
             else:
-                _ridge.solve(group.size, plan.width, factors, projected, weights)
-            result = RidgeFit(factors[:len(upper)], projected[:len(targets)], weights, reduction_cpu_ns)
+                _ridge.solve(count, plan.width, factors, projected, weights)
+            result = RidgeFit(factors[:len(upper)], projected[:len(targets)], weights, reduction_cpu_ns, pair_times)
         except Exception as exc:  # noqa: BLE001 - every rank must receive the failure before returning
             error = exc
     if not group.broadcast_object(error is None):
