@@ -6,5 +6,4 @@
 1 15 src/elisa_le_distributed/_ridge_library.py
 4 57 src/elisa_le_distributed/_shared_blocks.py
 4 20 src/elisa_le_distributed/_transport.py
-11 58 src/elisa_le_distributed/_windows_launch.py
 5 94 src/elisa_le_distributed/ridge.py
