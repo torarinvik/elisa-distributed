@@ -33,18 +33,19 @@ class ExampleTest(unittest.TestCase):
                 self.assertEqual(finished.stdout, alone.stdout)
 
 
-@unittest.skipUnless(block_device(), "block learning needs a GPU: build the core library's Metal, CUDA or ROCm backend")
 class DataParallelExampleTest(unittest.TestCase):
     def test_two_processes_print_what_one_prints(self):
-        printed = []
-        for processes in (1, 2):
-            finished = launched(processes, DATA_PARALLEL_EXAMPLE, "--device", block_device())
-            self.assertEqual(finished.returncode, 0, finished.stderr)
-            printed.append(finished.stdout)
-        self.assertEqual(printed[1], printed[0])
-        losses = [float(line.split()[-1]) for line in printed[0].splitlines() if "loss" in line]
-        self.assertEqual(len(losses), 5)
-        self.assertLess(losses[3], losses[0], "the training loss falls")
+        for device in filter(None, ("cpu", block_device())):
+            with self.subTest(device=device):
+                printed = []
+                for processes in (1, 2):
+                    finished = launched(processes, DATA_PARALLEL_EXAMPLE, "--device", device)
+                    self.assertEqual(finished.returncode, 0, finished.stderr)
+                    printed.append(finished.stdout)
+                self.assertEqual(printed[1], printed[0])
+                losses = [float(line.split()[-1]) for line in printed[0].splitlines() if "loss" in line]
+                self.assertEqual(len(losses), 5)
+                self.assertLess(losses[3], losses[0], "the training loss falls")
 
 
 if __name__ == "__main__":
