@@ -224,7 +224,10 @@ The callback receives private copies scaled by the inverse square root of
 the group size. Add the local rows in place using Learn's native update.
 For an empty shard, leave both arrays untouched. The caller owns row
 assignment and must ensure disjoint data and accurate identifiers.
-Rank zero receives a `RidgeFit` with updated factors and weights. Other
+Rank zero receives a `RidgeFit` with updated factors and weights.
+On platforms with a thread CPU clock, `measure_cpu=True` records native
+merge and solve CPU time in `reduction_cpu_ns`. The counter excludes
+transport, argument conversion, result construction and the local fit. Other
 ranks receive `None`. A reported accumulation or merge failure raises
 `ReductionError` on every rank. Retry with the original prior. After a
 transport failure, create a fresh group first.

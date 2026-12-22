@@ -1,10 +1,17 @@
 """Reduce rank-ordered square-root states using Elisa Learn."""
 include "std:effects.elisa"
+include "std:elisacore_runtime_clock.elisa"
 include "./training.elisa"
 include "estimation/square_root_ridge.elisa"
 
 module RidgeTree:
     private:
+        def thread_time(clock: i32) -> u64 error[RidgeError]:
+            can Time.Read:
+                stamp: mutable MonotonicClockTime = MonotonicClockTime{seconds: 0, nanoseconds: 0}
+                raise RidgeError.Shape if monotonic_clock_read(clock, &stamp) != 0
+                (stamp.seconds * 1000000000 + stamp.nanoseconds).u64()
+
         handler static Factors(width: usize, triangles: mutable view[f64], targets: mutable view[f64], right: mutable view[f64], responses: mutable view[f64]) for Training::Combine:
             def merge(left: usize, other: usize) -> bool:
                 for index, value in triangles[other * right.len:(other + 1) * right.len].enumerate() |right|:
@@ -29,7 +36,14 @@ module RidgeTree:
                     raise RidgeError.Shape if not Training::reduce(count)
             try SquareRootRidge::coefficients(triangles[0:triangles.len / count], targets[0:weights.len], width, weights)
 
+        # Exclude argument conversion and result construction from native CPU.
+        def measured_solve(count: usize, width: usize, triangles: mutable view[f64], targets: mutable view[f64], weights: mutable view[f64], clock: i32) -> u64 error[RidgeError] can[Memory.Allocate, Abort.Panic]:
+            start = try thread_time(clock)
+            try solve(count, width, triangles, targets, weights)
+            (try thread_time(clock)) - start
+
 export pymodule _ridge:
+    fn measured_solve = RidgeTree::measured_solve
     fn solve = RidgeTree::solve
     fn share_prior = SquareRootRidge::share_prior
     fn update = SquareRootRidge::update

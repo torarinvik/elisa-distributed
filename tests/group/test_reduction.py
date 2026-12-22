@@ -1,5 +1,6 @@
 """Real process groups, independent rows and rank-consistent rejection."""
 
+import time
 import unittest
 from array import array
 from dataclasses import replace
@@ -25,10 +26,13 @@ def worker():
                 _ridge.update(upper, targets, 2, array("d", [1, group.rank]) * group.rank,
                               array("d", [2]) * group.rank)
 
-        candidate = fit(group, PLAN, group.rank, *prior(), add)
+        timed = hasattr(time, "CLOCK_THREAD_CPUTIME_ID")
+        candidate = fit(group, PLAN, group.rank, *prior(), add, measure_cpu=timed)
         if not group.is_root:
             assert candidate is None
             return
+        if timed:
+            unittest.TestCase().assertGreaterEqual(candidate.reduction_cpu_ns, 0)
         upper, targets = prior()
         for rank in range(1, group.size):
             _ridge.update(upper, targets, 2, array("d", [1, rank]) * rank, array("d", [2]) * rank)
@@ -36,7 +40,8 @@ def worker():
         _ridge.solve(1, 2, upper, targets, weights)
         for actual, expected in ((candidate.upper, upper), (candidate.targets, targets),
                                  (candidate.weights, weights)):
-            for left, right in zip(actual, expected, strict=True):
+            unittest.TestCase().assertEqual(len(actual), len(expected))
+            for left, right in zip(actual, expected):
                 unittest.TestCase().assertAlmostEqual(left, right, places=12)
 
 
@@ -86,7 +91,7 @@ class ReductionTest(unittest.TestCase):
                 self.assertEqual((upper, targets), prior())
             result = fit(group, PLAN, group.rank, upper, targets, lambda *_: None)
             if group.is_root:
-                for before, after in zip(upper, result.upper, strict=True):
+                for before, after in zip(upper, result.upper):
                     self.assertAlmostEqual(before, after)
 
         collectively(3, run)

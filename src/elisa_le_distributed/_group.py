@@ -1,15 +1,17 @@
 """The processes that train together, and the collectives they call on each other."""
-from array import array
-from ctypes import c_double, c_float, c_int, c_uint8, c_uint64, create_string_buffer
+from __future__ import annotations
+
 import ipaddress
 import json
-from math import ceil
-from operator import index
 import os
 import socket
 import struct
 import sys
 import tempfile
+from array import array
+from ctypes import c_double, c_float, c_int, c_uint8, c_uint64, create_string_buffer
+from math import ceil
+from operator import index
 from threading import Lock
 
 from ._environment import DEFAULT_PORT, placement_from_environment
@@ -186,6 +188,23 @@ class ProcessGroup:
                   if self.is_root else [len(data) if position == self._rank else 0 for position in range(self._size)])
         gathered = self._gathered(data, counts, "elisa_group_gather")
         return self._split(gathered, counts) if self.is_root else None
+
+    def _gather_equal_doubles(self, local: array) -> array | None:
+        """Gather private FP64 work arrays after agreeing on their layout."""
+        if local.typecode != "d" or not local:
+            raise ValueError("expected nonempty double array")
+        if self._size == 1:
+            return local
+        length = len(local) * local.itemsize
+        lengths = (c_uint64 * self._size)(*([length] * self._size))
+        source = (c_uint8 * length).from_buffer(local)
+        gathered = destination = None
+        if self.is_root:
+            gathered = array("d", [0.0]) * (len(local) * self._size)
+            destination = (c_uint8 * (length * self._size)).from_buffer(gathered)
+        self._called("elisa_group_gather", self._timeout, *_view(source), *_view(destination),
+                     lengths, self._size)
+        return gathered
 
     def all_gather_bytes(self, data):
         """Every process's `data`, in rank order, on every process."""

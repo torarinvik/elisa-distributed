@@ -1,5 +1,7 @@
 """One collective fit from compatible, independent square-root ridge shards."""
+from __future__ import annotations
 
+import time
 from array import array
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -26,6 +28,7 @@ class RidgeFit:
     upper: array
     targets: array
     weights: array
+    reduction_cpu_ns: int | None = None
 
 
 class ReductionError(ValueError):
@@ -50,10 +53,11 @@ def _manifest(plan, shard, upper, targets):
 
 
 def fit(group: ProcessGroup, plan: RidgePlan, shard: int, upper: array, targets: array,
-        accumulate: Callable[[array, array], None]) -> RidgeFit | None:
+        accumulate: Callable[[array, array], None], *, measure_cpu: bool = False) -> RidgeFit | None:
     """Fit one shard per rank, returning a private candidate only on rank zero.
 
     Each callback adds independent rows to its private share of the prior.
+    Set measure_cpu on rank zero to time native merge and solve with the thread clock.
     Empty shards leave it untouched. All ranks must participate in order.
     """
     try:
@@ -77,16 +81,19 @@ def fit(group: ProcessGroup, plan: RidgePlan, shard: int, upper: array, targets:
     if not all(group.all_gather_objects(error is None)):
         raise ReductionError("shard accumulation failed") from error
 
-    triangles = group.gather_bytes(triangle)
-    responses_by_rank = group.gather_bytes(responses)
+    factors = group._gather_equal_doubles(triangle)
+    projected = group._gather_equal_doubles(responses)
     result = None
     if group.is_root:
         try:
-            factors = array("d", b"".join(triangles))
-            projected = array("d", b"".join(responses_by_rank))
             weights = array("d", [0.0]) * len(targets)
-            _ridge.solve(group.size, plan.width, factors, projected, weights)
-            result = RidgeFit(factors[:len(upper)], projected[:len(targets)], weights)
+            reduction_cpu_ns = None
+            if measure_cpu:
+                reduction_cpu_ns = _ridge.measured_solve(group.size, plan.width, factors, projected,
+                                                         weights, time.CLOCK_THREAD_CPUTIME_ID)
+            else:
+                _ridge.solve(group.size, plan.width, factors, projected, weights)
+            result = RidgeFit(factors[:len(upper)], projected[:len(targets)], weights, reduction_cpu_ns)
         except Exception as exc:  # noqa: BLE001 - every rank must receive the failure before returning
             error = exc
     if not group.broadcast_object(error is None):
