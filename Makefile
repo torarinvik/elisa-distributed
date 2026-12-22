@@ -198,6 +198,69 @@ build/elisa_blocks.h: src/native/blocks/blocks.elisa $(BLOCK_SOURCES)
 	mkdir -p build
 	"$(ELISAC)" -I "$(CORE)/src" -emit header -o "$@" "$<"
 
+# Groups whose every process has a machine of its own: containers on a network that no other computer reaches. The
+# programs hold all they need, so nothing is fetched. `run.sh` says so where no Docker answers, and that is no success.
+MACHINE ?= $(if $(filter x86_64 amd64,$(shell uname -m 2>/dev/null)),x86_64,aarch64)
+MACHINES := build/machines/$(MACHINE)
+MACHINE_CC := $(ZIG) cc -target $(MACHINE)-linux-musl -static -O2 -Wall -Wextra -Werror -Ibuild -Ibuild/machines
+MACHINE_ELISA = ELISA_STAGE1_PIC=1 "$(ELISAC)" -I "$(CORE)/src" -Wnever-leak=strict -O2 -target-triple $(MACHINE)-unknown-linux-gnu -emit obj
+MACHINE_COMMON := tests/machines/machine.h tests/machines/small_library.c
+# Elisa Learn's library for the containers' system, built here so that its checkout stays as it is.
+MACHINE_LEARN := $(MACHINES)/elisa_learn.o $(MACHINES)/elisa_learn_networks.o
+LEARN_SOURCES := $(wildcard $(CORE)/src/*.elisa $(CORE)/src/*/*.elisa $(CORE)/src/gpu/blocks/*.elisa $(CORE)/src/gpu/newton/*.elisa)
+
+.PHONY: test-machines
+test-machines: $(foreach program,group ridge population blocks ridge_train network,$(MACHINES)/$(program))
+	sh tests/machines/run.sh "$(MACHINES)" $(MACHINE_TESTS)
+
+$(MACHINES)/transport.o: $(NATIVE_SOURCES)
+	mkdir -p "$(@D)"
+	$(MACHINE_ELISA) -o "$@" src/native/group.elisa
+
+$(MACHINES)/ridge_fit.o: src/native/fitting/ridge_interface.elisa $(FITTING_SOURCES)
+	mkdir -p "$(@D)"
+	$(MACHINE_ELISA) -fstrict-fp -o "$@" "$<"
+
+$(MACHINES)/ridge_train.o: $(FITTING_SOURCES)
+	mkdir -p "$(@D)"
+	$(MACHINE_ELISA) -fstrict-fp -o "$@" "$<"
+
+$(MACHINES)/population.o: $(POPULATION_SOURCES)
+	mkdir -p "$(@D)"
+	$(MACHINE_ELISA) -o "$@" "$<"
+
+$(MACHINES)/blocks.o: src/native/blocks/blocks.elisa $(BLOCK_SOURCES)
+	mkdir -p "$(@D)"
+	$(MACHINE_ELISA) -fstrict-fp -o "$@" "$<"
+
+$(MACHINES)/elisa_learn.o: $(CORE)/src/interface/elisa_learn.elisa $(LEARN_SOURCES)
+	mkdir -p "$(@D)"
+	$(MACHINE_ELISA) -fstrict-fp -o "$@" "$<"
+
+$(MACHINES)/elisa_learn_networks.o: $(CORE)/src/interface/elisa_learn_networks.elisa $(LEARN_SOURCES)
+	mkdir -p "$(@D)"
+	$(MACHINE_ELISA) -o "$@" "$<"
+
+build/machines/elisa_learn.h build/machines/elisa_learn_networks.h: build/machines/%.h: $(CORE)/src/interface/%.elisa $(LEARN_SOURCES)
+	mkdir -p "$(@D)"
+	"$(ELISAC)" -emit header -o "$@" "$<"
+
+$(MACHINES)/group: tests/machines/group.c $(MACHINE_COMMON) $(MACHINES)/transport.o build/elisa_group.h
+	$(MACHINE_CC) -o "$@" "$<" tests/machines/small_library.c $(MACHINES)/transport.o -lm
+
+$(MACHINES)/ridge: tests/machines/ridge.c $(MACHINE_COMMON) $(MACHINES)/ridge_fit.o $(MACHINES)/elisa_learn.o build/elisa_ridge.h build/machines/elisa_learn.h
+	$(MACHINE_CC) -o "$@" "$<" tests/machines/small_library.c $(MACHINES)/ridge_fit.o $(MACHINES)/elisa_learn.o -lm
+
+$(MACHINES)/population $(MACHINES)/blocks: $(MACHINES)/%: tests/machines/%.c $(MACHINE_COMMON) $(MACHINES)/%.o $(MACHINE_LEARN) build/elisa_%.h build/machines/elisa_learn_networks.h
+	$(MACHINE_CC) -o "$@" "$<" tests/machines/small_library.c $(MACHINES)/$*.o $(MACHINE_LEARN) -lm
+
+$(MACHINES)/ridge_train: $(MACHINES)/ridge_train.o tests/machines/small_library.c
+	$(MACHINE_CC) -o "$@" $^ -lm
+
+$(MACHINES)/network: tests/machines/network.c
+	mkdir -p "$(@D)"
+	$(MACHINE_CC) -o "$@" "$<"
+
 empty :=
 space := $(empty) $(empty)
 learn_estimation := $(subst $(space),\$(space),$(CORE))/src/estimation
