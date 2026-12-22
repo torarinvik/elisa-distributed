@@ -349,6 +349,13 @@ class ProcessGroup:
             self._require_open()
             self._call_locked(getattr(transport(), entry), arguments)
 
+    def _lent(self, work):
+        """What `work` returns for this process's rank, the sockets, how many there are and the timeout, which it
+        may use until it returns."""
+        with self._lock:
+            self._require_open()
+            return work(self._rank, self._sockets, self._size, self._timeout)
+
     def _require_open(self):
         if not self._open:
             raise GroupError(f"rank {self._rank} of {self._size}: the group has been closed")

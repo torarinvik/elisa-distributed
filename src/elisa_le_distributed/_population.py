@@ -6,8 +6,10 @@ import os
 from pathlib import Path
 
 from elisa_learn import DeviceChunk, GLEPopulation, MultilayerGLE, PopulationFitting
+from elisa_learn._workflow import _fit_history
 
 from ._shards import shard_bounds
+from ._shared_fit import taken_together
 
 
 def _doubles(data):
@@ -173,7 +175,7 @@ class DistributedPopulation(PopulationFitting):
         share them. A `callback` sees every network's losses and must decide
         alike on every process.
         """
-        return super().fit(inputs, targets, verbose=verbose and self._group.is_root, **options)
+        return super().fit(inputs, targets, verbose=verbose, **options)
 
     def reset_state(self):
         """Start a new trajectory on every network, keeping the weights and biases."""
@@ -225,6 +227,26 @@ class DistributedPopulation(PopulationFitting):
     def _sequences(self, inputs, targets):
         """This process's networks' packed inputs and targets and how many frames they hold, for `fit`."""
         return self._local._sequences(self._own(inputs, "inputs"), self._own(targets, "targets"))
+
+    def _native_fit(self, lessons, *rest, **plan):
+        """The history of every pass, taken in one native call on each process, or None where Python has to take
+        them on all."""
+        *settled, validation, settings = rest
+
+        def prepared():
+            if type(self) is not DistributedPopulation or not {"train", "evaluate"}.isdisjoint(vars(self)):
+                return None
+            own = [self._own(values, name) for values, name in zip(lessons, ("inputs", "targets"))]
+            held = validation and tuple(self._own(values, name) for values, name in zip(validation, ("inputs", "targets")))
+            return self._local._prepared_fit(own, *settled, held, settings, **plan)
+
+        fitted = taken_together(self._group, self._count, prepared)
+        return None if fitted is None else _fit_history(fitted)
+
+    def _report(self, line):
+        """Print on rank 0 alone."""
+        if self._group.is_root:
+            print(line)
 
     def _scores(self, score):
         """Every network's score, from what `score` gives this process's networks."""

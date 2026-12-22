@@ -1,0 +1,139 @@
+"""
+One fit of a population whose networks are shared out among the processes of
+a group. Elisa Learn trains each process's networks. After every pass the
+processes send each other the losses, so that all of them stop, and keep the
+best pass, alike.
+
+A process that cannot go on says so in place of its losses, and the others
+then end their fits too. What a process sends is a verdict and then, first of
+all, its number of networks and a digest of the plan, and after each pass one
+loss for each network. All of it travels as 64-bit words, the lowest byte first.
+"""
+
+module PopulationFit:
+    public:
+        # A process's place in a group that `Group::connect` made. MESSAGE receives what went wrong.
+        struct Place:
+            rank: u32
+            timeout: u32
+            sockets: view[i32]
+            message: mutable view[u8]
+
+    private:
+        const Fine: u64 = 0
+        const Failed: u64 = 1
+        const Withdrawn: u64 = 2
+        # The verdict, the number of networks and the four words of the digest.
+        const Introduction: usize = 6
+        const Digest: usize = 4
+
+        def spelled(words: view[u64]) -> darray[u8] can[Memory.Allocate, Abort.Panic]:
+            [((word >> (8 * place).u64()) & 255).u8() for word in words for place in 0..<8]
+
+        def word_at(bytes: view[u8], first: usize) -> u64 can[Abort.Panic]:
+            (word | (bytes[first + place].u64() << (8 * place).u64()) for place in 0..<8 with word: u64 = 0)
+
+        # Every process's words, in rank order, where each sends as many as LENGTHS says. None where the group is lost.
+        def gathered(place: Place, own: view[u64], lengths: view[u64]) -> darray[u64] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            sent = spelled(own)
+            sizes: darray[u64] = [8 * length for length in lengths]
+            bytes: mutable darray[u8] = [0.u8() for _ in 0..<(total + size.usize() for size in sizes with total: usize = 0)]
+            return [] if Group::all_gather(place.rank, place.sockets, place.timeout, sent[:], bytes[:], sizes[:], place.message) == 0
+            [word_at(bytes[:], 8 * index) for index in 0..<bytes.count / 8]
+
+        def refused(place: Place, text: sview) -> bool:
+            _ = Messages::refusal(place.message, text)
+            false
+
+        # Whether every process goes on. If not, WORST keeps why, and the message says it.
+        def going_on(place: Place, verdict: u64, worst: mutable view[u64]) -> bool can[Abort.Panic]:
+            return true if verdict == Fine
+            worst[0] <- verdict
+            refused(place, "another process withdrew from the fit" if verdict == Withdrawn else "another process could not take its part in the fit")
+
+        # Note how many networks each process has. False unless all of them bring networks and the same plan.
+        def introduced(place: Place, verdict: u64, own: u64, digest: view[u64], shares: mutable view[u64], worst: mutable view[u64]) -> bool can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            words =
+                sent: u64[Introduction] = [verdict, own, digest[0], digest[1], digest[2], digest[3]]
+                lengths: darray[u64] = [Introduction.u64() for _ in place.sockets]
+                gathered(place, sent[:], lengths[:])
+            return false if words.count == 0
+            return false if not going_on(place, (words[index * Introduction] if words[index * Introduction] > found else found for index in 0..<place.sockets.len with found: u64 = Fine), worst)
+            return refused(place, "the processes were given different plans for the fit") if any index, word in words.enumerate() where index % Introduction >= 2 and word != digest[index % Introduction - 2]
+            for index in 0..<shares.len |shares|:
+                shares[index] <- words[index * Introduction + 1]
+            all share in shares where share > 0
+
+        # Fill in every process's losses from the words they sent. False unless each of them has some.
+        def noted(place: Place, words: view[u64], shares: view[u64], worst: mutable view[u64], losses: mutable view[f64]) -> bool can[Abort.Panic]:
+            for process, share in shares.enumerate() |first: mutable usize = 0, worst, losses|:
+                return false if not going_on(place, words[first], worst)
+                for index in 0..<share.usize() |losses|:
+                    # Every process before this one sent one verdict beside its losses.
+                    losses[first - process + index] <- f64_from_bits(words[first + 1 + index])
+                first <- first + 1 + share.usize()
+            true
+
+        # Send this process's verdict and losses, and fill in everyone's.
+        def reported(place: Place, verdict: u64, own: view[f64], shares: view[u64], worst: mutable view[u64], losses: mutable view[f64]) -> bool can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            words =
+                sent: darray[u64] = [verdict if index == 0 else f64_to_bits(own[index - 1]) for index in 0..<own.len + 1]
+                lengths: darray[u64] = [share + 1 for share in shares]
+                gathered(place, sent[:], lengths[:])
+            words.count > 0 and noted(place, words[:], shares, worst, losses)
+
+        # SHARES receives each process's number of networks, and WORST why the fit ended elsewhere.
+        handler static Processes(place: Place, digest: view[u64], shares: mutable view[u64], worst: mutable view[u64]) for Companions:
+            def everyone(own: usize) -> usize:
+                can Memory.Allocate, Abort.Panic, Unsafe.PointerCast:
+                    return 0 if not introduced(place, Fine, own.u64(), digest, shares, worst)
+                (total + share.usize() for share in shares with total: usize = 0)
+
+            def assembled(own: view[f64], losses: mutable view[f64]) -> bool:
+                can Memory.Allocate, Abort.Panic, Unsafe.PointerCast:
+                    reported(place, Fine, own, shares, worst, losses)
+
+        def word_of(answer: bool) -> u64:
+            1 if answer else 0
+
+        # What must be the same everywhere: the plan, the shape of the networks and the steps behind them.
+        def digest_of(counts: view[u64], plan: NetworkFitting::FitPlan, validated: bool) -> darray[u64] can[Memory.Allocate, Abort.Panic]:
+            digest =
+                words =
+                    rates: darray[u64] = [f64_to_bits(rate) for rate in plan.rates]
+                    settings: u64[9] = [plan.chunk.u64(), plan.copies.u64(), word_of(plan.shuffled), plan.hold.u64(), plan.seed, word_of(plan.rested), plan.patience, f64_to_bits(plan.margin), word_of(validated)]
+                    rates.extend(settings[:]).extend(counts)
+                Sha256::digest(spelled(words[:])[:])
+            [word_at(digest[:], 8 * index) for index in 0..<Digest]
+
+        # Tell the others, who wait for this process's losses or its introduction, that there will be none.
+        def withdrawn(place: Place, verdict: u64, digest: view[u64], shares: mutable view[u64], worst: mutable view[u64]) -> void can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            if shares[place.rank.usize()] == 0:
+                _ = introduced(place, verdict, 0, digest, shares, worst)
+            else:
+                none: darray[f64] = [0.0 for _ in 0..<shares[place.rank.usize()].usize()]
+                losses: mutable darray[f64] = [0.0 for _ in 0..<(total + share.usize() for share in shares with total: usize = 0)]
+                _ = reported(place, verdict, none[:], shares, worst, losses[:])
+
+    public:
+        # `NetworkFitting::fit` over the networks of all processes. RECORD has room for all of their losses.
+        # Every process makes this call at the same time, with the same plan.
+        def fit(place: Place, network: DenseNetwork, rule: NetworkRule, plan: NetworkFitting::FitPlan, lessons: NetworkFitting::Lessons, held_out: NetworkFitting::Lessons, record: NetworkFitting::FitRecord) -> void error[FitError] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast, Cancellation]:
+            digest = digest_of(network.counts, plan, held_out.inputs.len > 0)
+            shares: mutable darray[u64] = [0 for _ in place.sockets]
+            worst: mutable u64[1] = [Fine]
+            can Companions with Processes(place, digest[:], shares[:], worst[:]):
+                catch NetworkFitting::fit(network, rule, plan, lessons, held_out, record):
+                    _:
+                        pass
+                    error reason:
+                        match reason:
+                            FitError.Parted:
+                                raise FitError.Cancelled if worst[0] == Withdrawn
+                            FitError.Diverged:
+                                pass
+                            FitError.Cancelled:
+                                withdrawn(place, Withdrawn, digest[:], shares[:], worst[:])
+                            _:
+                                withdrawn(place, Failed, digest[:], shares[:], worst[:])
+                        raise reason

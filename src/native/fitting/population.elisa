@@ -1,0 +1,34 @@
+"""
+The C interface of a fit whose networks are shared out among processes. The
+library holds the transport of `group.elisa` too, whose connections the fit
+borrows. The networks, settings and statuses are those of Elisa Learn's
+`elisa_learn_networks.elisa`.
+
+A process passes the networks it trains, the frames for them, and the rank and
+sockets `elisa_group_connect` gave it. Every process calls at the same time
+with the same plan. `losses`, and `validation` with held-out frames, have
+room for every network of all the processes in each pass, those of rank 0
+first. The statuses are Elisa Learn's: 13 says that another process ended the
+fit or the group was lost, and `message` says how. When any process's
+`cancelled` is set, the fit ends as cancelled on all of them.
+"""
+include "../group.elisa"
+include "std:sha256.elisa"
+include "std:elisacore_fmt_float.elisa"
+include "interface/flag.elisa"
+include "interface/network_settings.elisa"
+include "./population_fit.elisa"
+
+module PopulationInterface:
+    private:
+        const Shape: i32 = 1
+
+    public:
+        def fit(counts: mutable view[u64], cells: mutable view[f32], rule: ElisaLearnNetworkRule&, plan: ElisaLearnFitPlan&, rates: view[f64], inputs: view[f32], targets: view[f32], held_inputs: view[f32], held_targets: view[f32], losses: mutable view[f64], validation: mutable view[f64], seconds: mutable view[f64], passes: mutable view[u64], cancelled: u32&?, rank: u32, sockets: view[i32], timeout: u32, message: mutable view[u8]) -> i32 can[Abort.Panic, Memory.Allocate, Unsafe.PointerCast]:
+            return Shape if rank.usize() >= sockets.len or timeout == 0
+            can Cancellation with Flagged(cancelled):
+                catch PopulationFit::fit(PopulationFit::Place{rank: rank, timeout: timeout, sockets: sockets, message: message}, DenseNetwork{counts: counts, cells: cells}, NetworkSettings::rule_of(rule), NetworkSettings::plan_of(plan, rates), NetworkFitting::Lessons{inputs: inputs, targets: targets}, NetworkFitting::Lessons{inputs: held_inputs, targets: held_targets}, NetworkFitting::FitRecord{losses: losses, validation: validation, seconds: seconds, passes: passes}):
+                    _: 0
+                    error reason: NetworkSettings::status(reason)
+
+export fn elisa_population_fit(counts: mutable view[u64], cells: mutable view[f32], rule: ElisaLearnNetworkRule&, plan: ElisaLearnFitPlan&, rates: view[f64], inputs: view[f32], targets: view[f32], held_inputs: view[f32], held_targets: view[f32], losses: mutable view[f64], validation: mutable view[f64], seconds: mutable view[f64], passes: mutable view[u64], cancelled: u32&?, rank: u32, sockets: view[i32], timeout: u32, message: mutable view[u8]) -> i32 = PopulationInterface::fit

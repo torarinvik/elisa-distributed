@@ -1,0 +1,68 @@
+"""A fit that every process takes in one native call against the same fit in Python and in a single process."""
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+from elisa_learn import GLEPopulation
+from harness import TESTS, launched
+
+from population import native_worker
+
+WORKER = TESTS / "population" / "native_worker.py"
+
+
+class NativeFitTest(unittest.TestCase):
+    def reports(self, case: str, processes: int) -> list[dict[str, Any]]:
+        with tempfile.TemporaryDirectory() as folder:
+            finished = launched(processes, WORKER, case, folder)
+            self.assertEqual(finished.returncode, 0, finished.stderr)
+            return [json.loads((Path(folder) / f"{rank}.json").read_text()) for rank in range(processes)]
+
+    def test_native_python_and_one_process_agree(self) -> None:
+        alone = []
+        for case in native_worker.CASES:
+            population = GLEPopulation.from_widths(native_worker.COUNT, native_worker.BATCH, native_worker.WIDTHS, seed=5)
+            settings = {**native_worker.TIMING, "epochs": 12, "eta": 0.05, **case}
+            if settings.pop("held", False):
+                settings["validation"] = native_worker.frames(3, 3), native_worker.frames(4, 2)
+            history = population.fit(native_worker.frames(1, 3), native_worker.frames(2, 2), **settings)
+            alone.append(json.loads(json.dumps([history, history.validation, history.best_epoch, population.state_dicts()])))
+        for processes in (1, 2, 3):
+            reports = self.reports("alike", processes)
+            for number, expected in enumerate(alone):
+                with self.subTest(processes=processes, case=number):
+                    cases = [report["cases"][number] for report in reports]
+                    for case in cases:
+                        self.assertEqual(case["calls"], [1, 0])
+                        self.assertEqual(case["native"], case["python"])
+                        self.assertEqual(case["native"][:3], expected[:3])
+                    self.assertEqual([state for case in cases for state in case["native"][3]], expected[3])
+
+    def test_python_takes_every_share_where_one_process_must(self) -> None:
+        first, second = self.reports("mixed", 2)
+        self.assertEqual(first, second)
+        self.assertEqual(first["calls"], 0)
+
+    def test_an_interrupted_process_ends_the_fit_of_all(self) -> None:
+        first, second, third = self.reports("withdrawn", 3)
+        self.assertEqual(second["error"], "KeyboardInterrupt")
+        for other in (first, third):
+            self.assertEqual(other["error"], "GroupError")
+            self.assertIn("another process withdrew", other["message"])
+
+    def test_different_plans_are_refused(self) -> None:
+        for report in self.reports("different", 2):
+            self.assertEqual(report["error"], "GroupError")
+            self.assertIn("different plans", report["message"])
+
+    def test_divergence_is_reported_alike(self) -> None:
+        for report in self.reports("diverging", 2):
+            self.assertEqual(len(report["messages"]), 2)
+            self.assertEqual(*report["messages"])
+
+
+if __name__ == "__main__":
+    unittest.main()

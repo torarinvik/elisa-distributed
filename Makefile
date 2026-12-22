@@ -37,7 +37,7 @@ build/transport.o: $(NATIVE_SOURCES)
 	ELISA_STAGE1_PIC=1 "$(ELISAC)" -Wnever-leak=strict -O2 -emit obj -o "$@" src/native/group.elisa
 
 .PHONY: test
-test: all ridge
+test: all ridge population
 	PYTHONPATH="src:$(CORE)/src$${PYTHONPATH:+:$$PYTHONPATH}" "$(PYTHON)" -m unittest discover -s tests -v
 
 # Each system the transport is built for by `make cross`: the compiler's name for it, then zig's.
@@ -68,7 +68,7 @@ build/cross/big-endian.log: $(NATIVE_SOURCES)
 
 .PHONY: clean
 clean:
-	rm -rf build src/elisa_le_distributed/_transport.dylib src/elisa_le_distributed/_transport.so src/elisa_le_distributed/_transport.dll src/elisa_le_distributed/_launch $(RIDGE_MODULE)
+	rm -rf build src/elisa_le_distributed/_transport.dylib src/elisa_le_distributed/_transport.so src/elisa_le_distributed/_transport.dll src/elisa_le_distributed/_launch $(RIDGE_MODULE) $(POPULATION)
 
 # The C header of the transport, and a trainer that needs neither Python nor any other program.
 FITTING_SOURCES := src/native/ridge_train.elisa $(wildcard src/native/fitting/*.elisa) $(NATIVE_SOURCES) $(CORE)/src/checkpoints/files.elisa $(wildcard $(CORE)/src/estimation/ridge_*.elisa) $(CORE)/src/estimation/square_root_ridge.elisa $(CORE)/src/estimation/linear.elisa
@@ -89,10 +89,17 @@ build/elisa_group.h: $(NATIVE_SOURCES)
 build/group_consumer: tests/native/group_consumer.c build/transport.o build/elisa_group.h
 	$(CC) -Wall -Wextra -Werror -O2 -Ibuild -o "$@" "$<" build/transport.o
 
+# A fit shared out among processes, by a program that takes its networks from Elisa Learn's library.
+build/population_consumer: tests/native/population_consumer.c build/population.o build/elisa_population.h
+	$(MAKE) -C "$(CORE)" library
+	$(CC) -Wall -Wextra -Werror -O2 -Ibuild -I"$(CORE)/build" -o "$@" "$<" build/population.o "$(CORE)/build/libelisa_learn.a" \
+		-lm -lpthread $(if $(filter Darwin,$(shell uname -s 2>/dev/null)),-framework Accelerate)
+
 # `make test-native PYTHON=` runs what needs no Python: a C group, and a trainer whose results agree with themselves.
-test-native: native build/group_consumer
+test-native: native population build/group_consumer build/population_consumer
 	./build/group_consumer
-	for file in build/ridge_train build/group_consumer $(LAUNCHER); do \
+	./build/population_consumer
+	for file in build/ridge_train build/group_consumer build/population_consumer $(POPULATION) $(LAUNCHER); do \
 		$(LINKED) "$$file" > build/linked || exit 1; \
 		if grep -i 'libpython\|Python\.framework' build/linked; then echo "$$file needs Python" >&2; exit 1; fi; \
 	done
@@ -103,6 +110,26 @@ test-native: native build/group_consumer
 RIDGE_MODULE := src/elisa_le_distributed/_ridge$(if $(filter Windows_NT,$(OS)),.pyd,.so)
 .PHONY: ridge
 ridge: $(RIDGE_MODULE)
+
+# The fit of a population shared out among processes, which trains with Elisa Learn's networks. Like them it may fuse
+# a product and a sum, which a ridge fit must not.
+POPULATION := src/elisa_le_distributed/_population_fit$(EXTENSION)
+POPULATION_SOURCES := src/native/fitting/population.elisa src/native/fitting/population_fit.elisa $(NATIVE_SOURCES) \
+	$(wildcard $(CORE)/src/*.elisa $(CORE)/src/networks/*.elisa $(CORE)/src/matrices/*.elisa) $(CORE)/src/objectives/grouping.elisa \
+	$(CORE)/src/control/cancellation.elisa $(CORE)/src/interface/flag.elisa $(CORE)/src/interface/network_settings.elisa
+.PHONY: population
+population: $(POPULATION) build/elisa_population.h
+
+$(POPULATION): build/population.o
+	$(CC) -shared -o "$@" "$<" $(SYSTEM_LIBRARIES) -lm -lpthread $(if $(filter Darwin,$(shell uname -s 2>/dev/null)),-framework Accelerate)
+
+build/population.o: $(POPULATION_SOURCES)
+	mkdir -p build
+	ELISA_STAGE1_PIC=1 "$(ELISAC)" -I "$(CORE)/src" -Wnever-leak=strict -O2 -emit obj -o "$@" "$<"
+
+build/elisa_population.h: $(POPULATION_SOURCES)
+	mkdir -p build
+	"$(ELISAC)" -I "$(CORE)/src" -emit header -o "$@" "$<"
 
 empty :=
 space := $(empty) $(empty)

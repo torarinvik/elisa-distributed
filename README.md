@@ -51,6 +51,19 @@ while they train. They exchange only what reports on every network:
 Predictions stay with the process that made them, since rates are large
 and a score needs only its own networks'.
 
+Once `make population CORE=../elisa-learn` has built it, `fit` takes all its
+passes in one native call on each process, with the same results. The passes
+stay in Python where a `callback`, `score`, `checkpoint` or `verbose` comes
+between them, on a GPU, for fewer than ten chunks, or where any one process
+needs it. When one process is interrupted or fails, the others end the fit
+with a `GroupError` that says so.
+
+A C program makes the same call, `elisa_population_fit`, over the
+networks of Elisa Learn's library.
+[`population.elisa`](src/native/fitting/population.elisa) is the contract, and
+[`population_consumer.c`](tests/native/population_consumer.c) a complete
+program.
+
 ## Get started
 
 You need:
