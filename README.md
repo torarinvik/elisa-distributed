@@ -232,6 +232,17 @@ ranks receive `None`. A reported accumulation or merge failure raises
 `ReductionError` on every rank. Retry with the original prior. After a
 transport failure, create a fresh group first.
 
+Pass `cancelled=event.is_set` on any rank to enable cooperative cancellation.
+Use a fast, nonblocking probe returning a boolean. Participants vote before
+and after accumulation, after each distributed merge level and after the
+root solve. A withdrawal raises `ReductionCancelled` (a `ReductionError`)
+on every rank. A probe exception or invalid result fails the fit collectively.
+In-flight native calls and transfers finish before the next vote. A request
+after the last vote cannot withdraw the returned candidate. Check again
+before publishing it. With no probe the fit adds no voting collectives.
+Retry the batch from the unchanged prior with the request cleared. The
+accumulator must keep any external side effects idempotent.
+
 `Training::reduce` orders pairs through the static `Combine` effect.
 The ridge handler uses Learn's QR merge. By default rank zero collects
 and merges every state. With `paired=True` on all ranks, each odd rank

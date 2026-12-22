@@ -37,6 +37,27 @@ class ReductionError(ValueError):
     """No candidate was produced. The caller may retry from the original prior."""
 
 
+class ReductionCancelled(ReductionError):
+    """At least one participant withdrew before the final vote."""
+
+
+def _check_cancellation(group, cancelled):
+    # Even a broken local probe must participate in the same collective.
+    error = None
+    try:
+        stop = cancelled() if cancelled is not None else False
+        if type(stop) is not bool:
+            raise TypeError("cancellation probe must return a bool")
+    except Exception as exc:  # noqa: BLE001 - report probe failure to every rank
+        error = exc
+        stop = False
+    failures, withdrawals = group.all_reduce_sum((error is not None, stop))
+    if failures:
+        raise ReductionError("cancellation probe failed") from error
+    if withdrawals:
+        raise ReductionCancelled("ridge fit cancelled")
+
+
 def _manifest(plan, shard, upper, targets):
     if any(type(n) is not int or n <= 0 for n in (plan.width, plan.outputs)):
         raise ValueError("invalid dimensions")
@@ -63,26 +84,31 @@ def _merge(triangle, responses, width, right, other, measure_cpu):
 
 def fit(group: ProcessGroup, plan: RidgePlan, shard: int, upper: array, targets: array,
         accumulate: Callable[[array, array], None], *, measure_cpu: bool = False, paired: bool = False,
-        tree: bool = False) -> RidgeFit | None:
+        tree: bool = False, cancelled: Callable[[], bool] | None = None) -> RidgeFit | None:
     """Fit one shard per rank, returning a private candidate only on rank zero.
 
     Each callback adds independent rows to its private share of the prior.
     With paired=True adjacent ranks merge before the root gathers survivors.
     With tree=True reduce at every level before solving on rank zero.
     Set measure_cpu on all ranks for local merge and root reduction thread times.
+    Supply a nonblocking cancelled probe on any rank to enable collective
+    withdrawal between stages. No candidate escapes a cancelled fit.
     Empty shards leave it untouched. All ranks must participate in order.
     """
     try:
-        manifest = _manifest(plan, shard, upper, targets) + [bool(paired), bool(tree)]
+        manifest = _manifest(plan, shard, upper, targets) + [bool(paired), bool(tree), cancelled is not None]
         if paired and tree:
             manifest = None
     except (ValueError, TypeError, AttributeError, BufferError):
         manifest = None
     manifests = group.all_gather_objects(manifest)
-    if any(not item or item[0] != rank or item[1:] != manifests[0][1:]
+    if any(not item or item[0] != rank or item[1:-1] != manifests[0][1:-1]
            for rank, item in enumerate(manifests)):
         raise ReductionError("invalid shard assignment or incompatible ridge plans or priors")
 
+    watch = any(item[-1] for item in manifests)
+    if watch:
+        _check_cancellation(group, cancelled)
     error = None
     try:
         triangle, responses = upper[:], targets[:]
@@ -98,6 +124,8 @@ def fit(group: ProcessGroup, plan: RidgePlan, shard: int, upper: array, targets:
     if not all(group.all_gather_objects(error is None)):
         raise ReductionError("shard accumulation failed") from error
 
+    if watch:
+        _check_cancellation(group, cancelled)
     count = group.size
     pair_times = ()
     tree_times = ()
@@ -112,6 +140,8 @@ def fit(group: ProcessGroup, plan: RidgePlan, shard: int, upper: array, targets:
                     timings.append(_merge(triangle, responses, plan.width, right, other, measure_cpu))
                 except Exception as exc:  # noqa: BLE001 - drain transfers before rejecting on all ranks
                     error = exc
+            if watch:
+                _check_cancellation(group, cancelled)
         reports = group.all_gather_objects(timings if error is None else None)
         if None in reports:
             raise ReductionError("tree reduction failed") from error
@@ -131,6 +161,8 @@ def fit(group: ProcessGroup, plan: RidgePlan, shard: int, upper: array, targets:
             pair_times = tuple(group.all_gather_objects(elapsed if error is None else None))
             if None in pair_times:
                 raise ReductionError("pair reduction failed") from error
+            if watch:
+                _check_cancellation(group, cancelled)
             count = (count + 1) // 2
         factors = group._gather_equal_doubles(triangle, paired=paired)
         projected = group._gather_equal_doubles(responses, paired=paired)
@@ -149,4 +181,6 @@ def fit(group: ProcessGroup, plan: RidgePlan, shard: int, upper: array, targets:
             error = exc
     if not group.broadcast_object(error is None):
         raise ReductionError("factor reduction failed") from error
+    if watch:
+        _check_cancellation(group, cancelled)
     return result

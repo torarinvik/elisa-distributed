@@ -1,5 +1,7 @@
 """Real process groups, independent rows and rank-consistent rejection."""
 
+import os
+import sys
 import time
 import unittest
 from array import array
@@ -8,7 +10,13 @@ from dataclasses import replace
 from harness import TIMEOUT, launched
 
 from elisa_le_distributed import ProcessGroup
-from elisa_le_distributed.ridge import ReductionError, RidgePlan, _ridge, fit
+from elisa_le_distributed.ridge import (
+    ReductionCancelled,
+    ReductionError,
+    RidgePlan,
+    _ridge,
+    fit,
+)
 from group.test_collectives import collectively
 
 PLAN = RidgePlan(2, 1, "encoder-a", "output-a", "v1", "batch-a")
@@ -18,7 +26,7 @@ def prior():
     return array("d", [2, 1, 3]), array("d", [1, -1])
 
 
-def worker():
+def worker(*, lose_worker=False):
     with ProcessGroup.from_environment(timeout=TIMEOUT) as group:
         # Uneven shards, including an empty rank. The prior is nontrivial.
         def add(upper, targets):
@@ -26,7 +34,27 @@ def worker():
                 _ridge.update(upper, targets, 2, array("d", [1, group.rank]) * group.rank,
                               array("d", [2]) * group.rank)
 
+            if lose_worker and group.rank == 1:
+                print("leaving after local accumulation", file=sys.stderr, flush=True)
+                os._exit(33)
+
         timed = hasattr(time, "CLOCK_THREAD_CPUTIME_ID")
+        # Only the last rank watches for cancellation. On three processes
+        # the fifth vote is after the root has solved both tree levels.
+        if group.size == 3:
+            votes = 0
+
+            def withdraw():
+                nonlocal votes
+                votes += 1
+                return votes == 5
+
+            inputs = prior()
+            with unittest.TestCase().assertRaises(ReductionCancelled):
+                fit(group, PLAN, group.rank, *inputs, add, tree=True,
+                    cancelled=withdraw if group.rank == 2 else None)
+            unittest.TestCase().assertEqual(inputs, prior())
+
         candidate = fit(group, PLAN, group.rank, *prior(), add, measure_cpu=timed)
         paired = fit(group, PLAN, group.rank, *prior(), add, paired=True)
         tree = fit(group, PLAN, group.rank, *prior(), add, tree=True, measure_cpu=timed)
@@ -61,6 +89,16 @@ class ReductionTest(unittest.TestCase):
             with self.subTest(count=count):
                 result = launched(count, "-c", "from group.test_reduction import worker; worker()")
                 self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_new_group_after_worker_disappears(self):
+        command = "from group.test_reduction import worker; "
+        lost = launched(3, "-c", command + "worker(lose_worker=True)")
+        self.assertNotEqual(lost.returncode, 0)
+        self.assertIn("leaving after local accumulation", lost.stderr)
+        # The new workers recreate the same prior and compare against one
+        # serial update over each shard, including the interrupted shard.
+        retry = launched(3, "-c", command + "worker()")
+        self.assertEqual(retry.returncode, 0, retry.stderr)
 
     def test_tree_relay_and_recovery(self):
         def run(group):
@@ -160,3 +198,48 @@ class ReductionTest(unittest.TestCase):
                     self.assertAlmostEqual(before, after)
 
         collectively(3, run)
+
+    def test_withdrawal_at_every_boundary_preserves_retry(self):
+        def run(group):
+            upper, targets = prior()
+            additions = 0
+
+            def append(factor, projected):
+                nonlocal additions
+                additions += 1
+                _ridge.update(factor, projected, 2, array("d", [1, group.rank]), array("d", [2]))
+
+            for options, checkpoints in (({}, 3), ({"paired": True}, 4), ({"tree": True}, 5)):
+                expected = fit(group, PLAN, group.rank, upper, targets, append, **options)
+                for boundary in range(1, checkpoints + 1):
+                    additions = 0
+                    votes = 0
+
+                    def withdraw(boundary=boundary):
+                        nonlocal votes
+                        votes += 1
+                        return votes == boundary
+
+                    with self.assertRaises(ReductionCancelled):
+                        fit(group, PLAN, group.rank, upper, targets, append, **options,
+                            cancelled=withdraw if group.rank == 1 else None)
+                    self.assertEqual(additions, int(boundary > 1))
+                    self.assertEqual((upper, targets), prior())
+                    actual = fit(group, PLAN, group.rank, upper, targets, append,
+                                 cancelled=lambda: False, **options)
+                    self.assertEqual(actual, expected)
+
+        collectively(3, run)
+
+    def test_probe_failure_is_collective(self):
+        def run(group):
+            def broken():
+                raise RuntimeError("probe failed")
+
+            for probe in (broken, lambda: None):
+                with self.assertRaisesRegex(ReductionError, "probe failed"):
+                    fit(group, PLAN, group.rank, *prior(), self.fail,
+                        cancelled=probe if group.is_root else None)
+            self.assertEqual(group.all_reduce_sum([1]), (2.0,))
+
+        collectively(2, run)
