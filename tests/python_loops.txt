@@ -1,8 +1,10 @@
 # loops, statements of the functions that hold them, file: see test_python_loops.py
-13 56 src/elisa_le_distributed/_data_parallel.py
+13 62 src/elisa_le_distributed/_data_parallel.py
 1 13 src/elisa_le_distributed/_environment.py
 8 37 src/elisa_le_distributed/_group.py
 19 53 src/elisa_le_distributed/_population.py
+1 14 src/elisa_le_distributed/_ridge_library.py
+4 55 src/elisa_le_distributed/_shared_blocks.py
 4 20 src/elisa_le_distributed/_transport.py
 11 58 src/elisa_le_distributed/_windows_launch.py
 5 94 src/elisa_le_distributed/ridge.py
