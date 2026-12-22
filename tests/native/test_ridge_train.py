@@ -107,6 +107,17 @@ class RidgeTrainTest(unittest.TestCase):
                     self.assertEqual(python.read_bytes(), learner.coefficients().tobytes())
                     self.assertEqual(self.left(), [])
 
+    def test_drafts_of_killed_workers_go(self) -> None:
+        write_rows(self.rows, 24, 3, 50)
+        penalty = struct.unpack("<Q", struct.pack("<d", 0.5))[0]
+        drafts = [self.folder / f"tidy.part-{rank}-2-24-3-50-{penalty}.a1B2c3" for rank in range(2)]
+        others = [self.folder / name for name in ("tidy.a1B2c3", f"tidy.part-0-2-24-3-50-{penalty}.a1B2c34", "tidy.part-0.a1B2c3")]
+        for path in (*drafts, *others):
+            path.write_bytes(b"half")
+        done = self.train("tidy", "--processes", 2)
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        self.assertEqual([path.exists() for path in (*drafts, *others)], [False, False, True, True, True])
+
     def test_killed_workers_do_not_change_a_byte(self) -> None:
         write_rows(self.rows, 512, 4, 20_000)
         self.assertEqual(self.train("whole", "--processes", 3).returncode, 0)

@@ -1,0 +1,46 @@
+"""
+Files that a killed process was still writing. A checkpoint is written beside
+its place as `NAME.XXXXXX`, with six characters the system picks, and takes the
+place when it is whole. A process killed in between leaves that draft.
+"""
+include "std:collections.elisa"
+include "std:posix_file.elisa"
+include "std:elisacore_directories.elisa"
+
+module Drafts:
+    private:
+        const SuffixBytes: usize = 7
+
+        # Where the file's own name begins in its path.
+        def name_start(path: view[u8]) -> usize:
+            (start if byte != 47 else index + 1 for index, byte in path.enumerate() with start: usize = 0)
+
+        def folder_of(path: view[u8]) -> darray[u8] can[Abort.Panic, Memory.Allocate]:
+            folder: darray[u8] = [byte for byte in path[0:name_start(path)]]
+            [46, 0] if folder.count == 0 else folder.push(0)
+
+        def drafted(found: view[u8], name: view[u8]) -> bool can[Abort.Panic]:
+            return false if found.len != name.len + SuffixBytes or found[name.len] != 46
+            all index in 0..<name.len where found[index] == name[index]
+
+        def matching(folder: Directory, name: view[u8]) -> darray[darray[u8]] can[Abort.Panic, Memory.Allocate, Blocking.IO, Unsafe.PointerCast]:
+            while Directories::next(&folder) is entry |found: mutable darray[darray[u8]] = []| -> found:
+                bytes: darray[u8] = [byte for byte in entry]
+                found.push(bytes) if drafted(bytes[:], name)
+
+    public:
+        # Remove the drafts of the file at PATH, which nobody may be writing now. A folder that cannot be read keeps them.
+        def removed(path: view[u8]) -> void can[Abort.Panic, Memory{Allocate,Release}, Blocking.IO, Unsafe.PointerCast]:
+            folder = folder_of(path)
+            catch Directories::open((&folder[0]).cast[cstr]):
+                opened:
+                    found = matching(opened, path[name_start(path):path.len])
+                    _ = Directories::close(opened)
+                    for name in found:
+                        _ =
+                            draft =
+                                folder_part: darray[u8] = [byte for byte in path[0:name_start(path)]]
+                                folder_part.extend(name[:]).push(0)
+                            unlink(&draft[0])
+                error _:
+                    pass

@@ -25,6 +25,7 @@ include "./fitting/reduction.elisa"
 include "./fitting/ridge_fit.elisa"
 include "./fitting/rows.elisa"
 include "./fitting/processes.elisa"
+include "./fitting/drafts.elisa"
 include "./command_line.elisa"
 
 error TrainError:
@@ -253,6 +254,12 @@ module RidgeTrain:
                 own = part(options, shape, rank)
                 _ = unlink(&own.name[0])
 
+        # Remove what killed workers had half written. No worker may be running.
+        def tidied(options: TrainOptions&, shape: RowsHeader) -> void can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe.PointerCast]:
+            for rank in 0..<options.processes:
+                own = part(options, shape, rank)
+                Drafts::removed(own.name[0:own.name.count - 1])
+
         def attempted(options: TrainOptions&, attempt: u32) -> bool error[TrainError] can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe{PointerCast,PointerArithmetic}, Thread.Sleep]:
             port = try free_port(attempt)
             can Processes::Work with Worker(options, port):
@@ -297,9 +304,12 @@ module RidgeTrain:
         def run(arguments: view[cstr]) -> void error[TrainError] can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe{PointerCast,PointerArithmetic}, Thread.Sleep]:
             _ =
                 options = try options_of(arguments)
-                forgotten(&options, try shape_of(options.rows)) if not options.resume
+                shape = try shape_of(options.rows)
+                forgotten(&options, shape) if not options.resume
+                tidied(&options, shape)
                 for attempt in 0..<(options.retries + 1):
                     return if try attempted(&options, attempt)
+                    tidied(&options, shape)
                     CommandLine::said("ridge_train: a process was lost\n")
             raise TrainError.Processes
 
