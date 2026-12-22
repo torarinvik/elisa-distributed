@@ -71,7 +71,7 @@ clean:
 	rm -rf build src/elisa_le_distributed/_transport.dylib src/elisa_le_distributed/_transport.so src/elisa_le_distributed/_transport.dll src/elisa_le_distributed/_launch $(RIDGE_MODULE)
 
 # The C header of the transport, and a trainer that needs neither Python nor any other program.
-FITTING_SOURCES := src/native/ridge_train.elisa $(wildcard src/native/fitting/*.elisa) $(NATIVE_SOURCES) $(wildcard $(CORE)/src/estimation/ridge_*.elisa) $(CORE)/src/estimation/square_root_ridge.elisa $(CORE)/src/estimation/linear.elisa
+FITTING_SOURCES := src/native/ridge_train.elisa $(wildcard src/native/fitting/*.elisa) $(NATIVE_SOURCES) $(CORE)/src/checkpoints/files.elisa $(wildcard $(CORE)/src/estimation/ridge_*.elisa) $(CORE)/src/estimation/square_root_ridge.elisa $(CORE)/src/estimation/linear.elisa
 # Lists the libraries a program needs.
 LINKED := $(if $(filter Darwin,$(shell uname -s 2>/dev/null)),otool -L,ldd)
 

@@ -11,7 +11,7 @@ from array import array
 from pathlib import Path
 
 from elisa_learn.estimation import RidgeLearner
-from elisa_learn.estimation._ridge_learner import _library
+from elisa_learn._library_binding import library
 from harness import REPOSITORY, TIMEOUT, launched
 
 from elisa_le_distributed import ProcessGroup
@@ -22,7 +22,7 @@ PROGRAM = REPOSITORY / "build" / "ridge_train"
 
 def built() -> bool:
     try:
-        _library()
+        library()
     except ImportError:
         return False
     return PROGRAM.is_file()
