@@ -127,6 +127,18 @@ module Group:
                 value: SUCCEEDED
                 error fault: Messages::failure(message, fault)
 
+        # Each left subtree receives one factor from its right subtree.
+        # Root edges use the star. Other edges form disjoint leftward
+        # paths on the ring, with retired ranks forwarding the message.
+        def tree(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, stride: u32, local: view[f64], incoming: mutable view[f64], message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
+            return Messages::refusal(message, NOT_CONNECTED) if not connected(rank, sockets) or not ring_connected(sockets, ring)
+            return Messages::refusal(message, "invalid tree transfer") if:
+                timeout == 0 or stride == 0 or stride.usize() >= sockets.len
+                local.len == 0 or incoming.len != local.len
+            catch transferred(rank, sockets, ring, timeout, stride, local, incoming):
+                value: SUCCEEDED
+                error fault: Messages::failure(message, fault)
+
         def pair(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, local: view[f64], incoming: mutable view[f64], message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
             return Messages::refusal(message, NOT_CONNECTED) if not connected(rank, sockets) or not ring_connected(sockets, ring)
             return Messages::refusal(message, "invalid pair timeout") if timeout == 0
@@ -163,6 +175,31 @@ module Group:
             Wire::VERSION
 
     private:
+        def transferred(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, stride: u32, local: view[f64], incoming: mutable view[f64]) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
+            count = Memory::bytes_of[f64](local)
+            if rank == 0:
+                return try Wire::received(sockets[stride.usize()], stride, Wire::Operation.Tree, Memory::start_of[f64](incoming), count)
+            if rank == stride:
+                return try Wire::sent(sockets[0], 0, Wire::Operation.Tree, Memory::start_of[f64](local), count)
+            offset = rank.u64() % (2.u64() * stride.u64())
+            return if:
+                rank < stride or offset > stride.u64()
+                rank.u64() - offset + stride.u64() >= sockets.len.u64()
+            if offset < stride.u64():
+                try relay(ring[Rendezvous::RIGHT], rank + 1, Memory::start_of[f64](incoming), count, false, timeout)
+            if offset > 0:
+                data = Memory::start_of[f64](local) if offset == stride.u64() else Memory::start_of[f64](incoming)
+                try relay(ring[Rendezvous::LEFT], rank - 1, data, count, true, timeout)
+
+        # Ring sockets are nonblocking. Exchange headers in both directions
+        # with the same peer, then move the payload toward the left subtree.
+        def relay(socket: i32, peer: u32, data: uintptr, count: usize, sending: bool, timeout: u32) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
+            milliseconds = Platform::milliseconds_in(timeout)
+            outgoing = Exchange::Transfer{socket: socket, peer: peer, data: data, count: (count if sending else 0)}
+            arriving = Exchange::Transfer{..outgoing, count: (0 if sending else count)}
+            try Wire::headers_swapped(Wire::Operation.Tree, outgoing, arriving, milliseconds)
+            try Exchange::exchanged(outgoing, arriving, milliseconds)
+
         const SUCCEEDED: i32 = 1
         const NOT_CONNECTED: sview = "the group is not connected, or has been closed"
         const LENGTHS_MISFIT: sview = "lengths must hold one length per process, this process's own the length of its bytes, and the gathered bytes must have room for all of them"
@@ -210,4 +247,5 @@ export fn elisa_group_star_sum_f64(rank: u32, sockets: view[i32], values: mutabl
 export fn elisa_group_ring_sum_f32(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, values: mutable view[f32], scratch: mutable view[f32], message: mutable view[u8]) -> i32 = Group::ring_sum_f32
 export fn elisa_group_ring_sum_f64(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, values: mutable view[f64], scratch: mutable view[f64], message: mutable view[u8]) -> i32 = Group::ring_sum_f64
 export fn elisa_group_exchange_block(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, use_ring: bool, share: usize, batch: usize, gradient: mutable view[f32], calibration: mutable view[f32], loss: mutable view[f64], sums: mutable view[f64], scratch: mutable view[f64], message: mutable view[u8]) -> i32 = Group::exchange_block
+export fn elisa_group_tree(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, stride: u32, local: view[f64], incoming: mutable view[f64], message: mutable view[u8]) -> i32 = Group::tree
 export fn elisa_group_pair(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, local: view[f64], incoming: mutable view[f64], message: mutable view[u8]) -> i32 = Group::pair

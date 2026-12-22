@@ -34,6 +34,7 @@ module Wire:
             # Rank 0 tells a process where its right-hand neighbour on the ring listens.
             Neighbour = 10
             Pair = 11
+            Tree = 12
 
         """
         Sends the `count` bytes at `data` to the process of rank `peer` on
@@ -119,6 +120,7 @@ module Wire:
                 9: "the step that joins the ring"
                 10: "the step that joins the ring"
                 11: "a pair exchange"
+                12: "a tree transfer"
                 _: "a message of no known collective"
 
     private:

@@ -189,6 +189,16 @@ class ProcessGroup:
         gathered = self._gathered(data, counts, "elisa_group_gather")
         return self._split(gathered, counts) if self.is_root else None
 
+    def _tree_doubles(self, local: array, incoming: array, stride: int):
+        """Transfer a fixed-size state along one level of the binary tree."""
+        if local.typecode != "d" or incoming.typecode != "d" or not local or local is incoming:
+            raise ValueError("expected distinct nonempty double arrays")
+        if len(local) != len(incoming) or not 0 < stride < self._size:
+            raise ValueError("invalid tree layout")
+        buffer = c_double * len(local)
+        self._called("elisa_group_tree", self._ring, 2, self._timeout, stride,
+                     *_view(buffer.from_buffer(local)), *_view(buffer.from_buffer(incoming)))
+
     def _pair_doubles(self, local: array) -> array | None:
         """Receive a private copy of the next odd rank's state on each paired even rank."""
         if local.typecode != "d" or not local:

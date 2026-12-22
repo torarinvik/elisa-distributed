@@ -29,6 +29,7 @@ module RidgeTree:
             raise RidgeError.Shape if:
                 count == 0 or triangles.len % count != 0 or targets.len % count != 0
                 width == 0 or triangles.len < count or weights.len == 0 or weights.len != targets.len / count
+            return try SquareRootRidge::coefficients(triangles, targets, width, weights) if count == 1
             _ = |triangles, targets|
                 right: mutable darray[f64] = [0.0 for _ in 0..<triangles.len / count]
                 responses: mutable darray[f64] = [0.0 for _ in 0..<weights.len]

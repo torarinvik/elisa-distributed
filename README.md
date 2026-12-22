@@ -246,6 +246,20 @@ With CPU measurement enabled on all ranks, `pair_cpu_ns` on the root
 contains each rank's native pair merge time, with zeros for ranks that
 did no merge. The root's `reduction_cpu_ns` covers the remaining tree
 and solve. Storage on rank zero still grows with group size.
+Alternatively, pass `tree=True` on every rank to distribute every
+merge level. Choose at most one of `paired` and `tree`. At stride S,
+rank 2kS merges rank (2k+1)S if it exists. Strides double from one.
+The root receives directly over the star. Other subtrees forward
+over disjoint segments of the ring, using the existing connections.
+Each rank reuses one incoming factor and projected target buffer.
+The root solves once and avoids gathering a factor array proportional
+to the number of ranks. Metadata still grows with the group. Relays
+can increase total bytes transferred, especially for large strides.
+`tree_cpu_ns` lists native merge times by rank in ascending level order
+(zero per merge without timing). In this mode `reduction_cpu_ns` covers
+the final solve. A failed merge drains the remaining transfers before
+every rank rejects the candidate.
+
 The collective does not save or activate a candidate.
 
 ## Start the processes

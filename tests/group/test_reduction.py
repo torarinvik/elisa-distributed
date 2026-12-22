@@ -29,7 +29,12 @@ def worker():
         timed = hasattr(time, "CLOCK_THREAD_CPUTIME_ID")
         candidate = fit(group, PLAN, group.rank, *prior(), add, measure_cpu=timed)
         paired = fit(group, PLAN, group.rank, *prior(), add, paired=True)
+        tree = fit(group, PLAN, group.rank, *prior(), add, tree=True, measure_cpu=timed)
         if group.is_root:
+            unittest.TestCase().assertEqual(candidate.upper, tree.upper)
+            unittest.TestCase().assertEqual(candidate.targets, tree.targets)
+            unittest.TestCase().assertEqual(candidate.weights, tree.weights)
+            unittest.TestCase().assertEqual(sum(map(len, tree.tree_cpu_ns)), group.size - 1)
             unittest.TestCase().assertEqual(candidate.upper, paired.upper)
             unittest.TestCase().assertEqual(candidate.targets, paired.targets)
             unittest.TestCase().assertEqual(candidate.weights, paired.weights)
@@ -56,6 +61,34 @@ class ReductionTest(unittest.TestCase):
             with self.subTest(count=count):
                 result = launched(count, "-c", "from group.test_reduction import worker; worker()")
                 self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_tree_relay_and_recovery(self):
+        def run(group):
+            local = array("d", [group.rank]) * 262144
+            incoming = array("d", [-1]) * len(local)
+            group._tree_doubles(local, incoming, 2)
+            if group.rank in (0, 4):
+                self.assertEqual(incoming, array("d", [group.rank + 2]) * len(local))
+            self.assertEqual(local[0], group.rank)
+
+            def invalid(triangle, targets):
+                if group.rank == 5:
+                    triangle[0] = 0.0
+
+            with self.assertRaisesRegex(ReductionError, "incompatible"):
+                fit(group, PLAN, group.rank, *prior(), invalid, tree=group.is_root)
+            with self.assertRaisesRegex(ReductionError, "tree reduction"):
+                fit(group, PLAN, group.rank, *prior(), invalid, tree=True)
+            reference = fit(group, PLAN, group.rank, *prior(), lambda *_: None)
+            result = fit(group, PLAN, group.rank, *prior(), lambda *_: None, tree=True)
+            if group.is_root:
+                self.assertEqual(result.weights, reference.weights)
+                self.assertEqual(list(map(len, result.tree_cpu_ns)), [3, 0, 1, 0, 2, 0, 0])
+            else:
+                self.assertIsNone(result)
+
+        for local in (True, False):
+            collectively(7, run, unix_sockets=local)
 
     def test_pair_failure_and_mode_mismatch_allow_retry(self):
         def run(group):
