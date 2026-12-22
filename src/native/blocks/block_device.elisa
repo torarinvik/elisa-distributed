@@ -1,12 +1,14 @@
 """
-One process's share of a network on its GPU, as Elisa Learn's Metal, CUDA and
-ROCm libraries hold it. Those libraries differ from machine to machine, so a
-caller names the functions of the one it loaded instead of linking it here.
+One process's share of a network on its device: a GPU, as Elisa Learn's Metal,
+CUDA and ROCm libraries hold it, or the processor, as `elisa_learn_processor_*`
+of Elisa Learn's own library do. Those libraries differ from machine to
+machine, so a caller names the functions of the one it loaded instead of linking
+it here.
 """
 include "gpu/blocks/block_host.elisa"
 include "gpu/newton/newton_layout.elisa"
 
-# A trainer that `elisa_gpu_create_compiled` or its siblings made, and the addresses of the functions of the
+# A trainer that `elisa_gpu_create_compiled`, its siblings or `elisa_learn_processor_create` made, and the addresses of the functions of the
 # same library that serve it. The last five are zero where the library keeps no curvature.
 struct ElisaBlockDevice layout(c):
     trainer: uintptr
@@ -72,6 +74,18 @@ module BlockDevices:
 
         def curvature_values(layers: view[Layout::LayerLayout]) -> usize:
             2 * factors(layers) + 1 + (total + 2 * (layer.inputs.usize() + 1) * layer.outputs.usize() + 2 + NewtonStatuses::A_LAYER.usize() for layer in layers with total: usize = 0)
+
+        # How many numbers the doubles of the factors and their inverses take, two to each. A device that computes in double precision keeps them after all of `curvature_values`.
+        def curvature_doubles(layers: view[Layout::LayerLayout]) -> usize:
+            4 * factors(layers)
+
+        # Whether a device that has a curvature keeps its doubles. One without them refuses to read so far.
+        def keeps_doubles(share: Share) -> bool can[Unsafe{PointerCast,IndirectCall}, Abort.Panic]:
+            unread: mutable u8[1] = [0]
+            last: mutable f32[1] = [0.0]
+            catch read_curvature(Share{..share, message: unread[:]}, last[:], curvature_values(share.layers) + curvature_doubles(share.layers) - 1):
+                _: true
+                error _: false
 
         # Run the plan's phases, and answer the loss of the frames.
         def passed(share: Share, pace: Pace, plan: BlockHost::Plan, frames: Frames) -> f64 error[BlockError] can[Unsafe{PointerCast,IndirectCall}, Abort.Panic]:

@@ -1,5 +1,6 @@
 """A network that several processes train, each on its share of every batch, learns as one trained on the whole
 batch in one process."""
+from array import array
 import json
 from pathlib import Path
 import shutil
@@ -9,7 +10,8 @@ from unittest.mock import patch
 
 from elisa_learn import MultilayerGLE
 from elisa_learn._library_binding import Cancellation
-from elisa_le_distributed import DataParallelNetwork, GroupError, ProcessGroup, TrainingCancelled
+from elisa_learn.networks import BlockLearner, DenseNetwork
+from elisa_le_distributed import DataParallelNetwork, GroupError, ProcessGroup, TrainingCancelled, _shared_blocks
 from elisa_le_distributed._data_parallel import samples_of
 from data_parallel import scenario
 from harness import TESTS, TIMEOUT, block_device, free_port, in_threads, launched
@@ -22,14 +24,22 @@ TOLERANCE = 1e-4
 
 def reference(settings, calls=scenario.CALLS, first=0, start=None):
     """Each block's loss and each call's when one process trains on the whole batch, from scratch or from the
-    checkpoint file `start`."""
-    model = (MultilayerGLE.from_widths(scenario.BATCH, scenario.WIDTHS, device=DEVICE, **scenario.OPTIONS)
-             if start is None else MultilayerGLE.load(start, device=DEVICE))
-    return scenario.trained(model, settings, calls=calls, first=first)
+    checkpoint file `start`: a MultilayerGLE on this machine's GPU, or a group of one where it has none."""
+    if DEVICE is not None:
+        model = (MultilayerGLE.from_widths(scenario.BATCH, scenario.WIDTHS, device=DEVICE, **scenario.OPTIONS)
+                 if start is None else MultilayerGLE.load(start, device=DEVICE))
+        return scenario.trained(model, settings, calls=calls, first=first)
+    with ProcessGroup(0, 1, port=free_port()) as group:
+        model = (DataParallelNetwork.from_widths(scenario.BATCH, scenario.WIDTHS, group=group, **scenario.OPTIONS)
+                 if start is None else DataParallelNetwork.load(start, group=group))
+        return scenario.trained(model, settings, calls=calls, first=first)
 
 
-@unittest.skipUnless(DEVICE, "block learning needs a GPU: build the core library's Metal, CUDA or ROCm backend")
-class DataParallelNetworkTest(unittest.TestCase):
+class ProcessorNetworkTest(unittest.TestCase):
+    """Networks on the processor, which every machine has. The next class trains them on a GPU."""
+
+    device = "cpu"
+
     @classmethod
     def setUpClass(cls):
         cls._folders = tempfile.TemporaryDirectory()
@@ -45,7 +55,7 @@ class DataParallelNetworkTest(unittest.TestCase):
         return folder
 
     def run_workers(self, processes, step, settings, folder):
-        finished = launched(processes, WORKER, step, settings, DEVICE, folder)
+        finished = launched(processes, WORKER, step, settings, self.device, folder)
         self.assertEqual(finished.returncode, 0, finished.stderr)
         return [json.loads((folder / f"{rank}.json").read_text()) for rank in range(processes)]
 
@@ -77,14 +87,6 @@ class DataParallelNetworkTest(unittest.TestCase):
         self.assertEqual(reports[0], reports[1])
         self.assertEqual((runs[0] / "final.json").read_bytes(), (runs[1] / "final.json").read_bytes())
 
-    def test_the_library_gives_the_bits_that_python_gives(self):
-        for settings in scenario.SETTINGS:
-            with self.subTest(settings=settings):
-                python, native = (self.run_workers(2, step, settings, self.folder(f"{step}-{settings}"))
-                                  for step in ("hooked", "native"))
-                for one, other in zip(python, native):
-                    self.assertEqual((one["returned"], one["parameters"]), (other["returned"], other["parameters"]))
-
     def test_a_checkpoint_goes_on_as_if_training_had_not_stopped(self):
         for settings in scenario.SETTINGS:
             with self.subTest(settings=settings):
@@ -109,17 +111,31 @@ class DataParallelNetworkTest(unittest.TestCase):
                     self.assert_close(report["blocks"], expected["blocks"], f"rank {rank} of {processes}")
 
 
-@unittest.skipUnless(DEVICE, "block learning needs a GPU: build the core library's Metal, CUDA or ROCm backend")
-class EndingTest(unittest.TestCase):
+@unittest.skipUnless(DEVICE, "needs a GPU: build the core library's Metal, CUDA or ROCm backend")
+class DeviceNetworkTest(ProcessorNetworkTest):
+    device = DEVICE
+
+    def test_the_library_gives_the_bits_that_python_gives(self):
+        for settings in scenario.SETTINGS:
+            with self.subTest(settings=settings):
+                python, native = (self.run_workers(2, step, settings, self.folder(f"{step}-{settings}"))
+                                  for step in ("hooked", "native"))
+                for one, other in zip(python, native):
+                    self.assertEqual((one["returned"], one["parameters"]), (other["returned"], other["parameters"]))
+
+
+class ProcessorEndingTest(unittest.TestCase):
     """How a call of the library ends early, on every process of a group."""
+
+    device = "cpu"
 
     def ended(self, options, before=None, steps=20):
         (inputs, targets), port = scenario.frames(0, steps), free_port()
 
         def run(rank):
             with ProcessGroup(rank, 2, port=port, timeout=TIMEOUT) as group:
-                network = DataParallelNetwork.from_widths(scenario.BATCH, scenario.WIDTHS, group=group, device=DEVICE,
-                                                          **scenario.OPTIONS)
+                network = DataParallelNetwork.from_widths(scenario.BATCH, scenario.WIDTHS, group=group,
+                                                          device=self.device, **scenario.OPTIONS)
                 if before is not None:
                     before(network)
                 settings = {**scenario.SETTINGS["momentum"], **options(rank)}
@@ -158,9 +174,103 @@ class EndingTest(unittest.TestCase):
             file.write(b"ELBLOCK1 and nothing more")
             file.flush()
             with ProcessGroup(0, 1, port=free_port()) as group:
-                network = DataParallelNetwork.from_widths(4, (2, 1), group=group, device=DEVICE)
+                network = DataParallelNetwork.from_widths(4, (2, 1), group=group, device=self.device)
                 with self.assertRaisesRegex(ValueError, "not a whole checkpoint"):
                     network.resume(file.name)
+
+
+@unittest.skipUnless(DEVICE, "needs a GPU: build the core library's Metal, CUDA or ROCm backend")
+class DeviceEndingTest(ProcessorEndingTest):
+    device = DEVICE
+
+
+class ProcessorTest(unittest.TestCase):
+    """What only the processor's networks do, and what they refuse."""
+
+    def network(self, group, **options):
+        return DataParallelNetwork.from_widths(scenario.BATCH, scenario.WIDTHS, group=group, **scenario.OPTIONS, **options)
+
+    def test_one_process_ends_in_the_bits_of_a_whole_training(self):
+        inputs, targets = scenario.frames(0, 60)
+        frames, wanted = (array("f", (value for step in part for row in step for value in row)) for part in (inputs, targets))
+        whole = DenseNetwork(scenario.BATCH, scenario.WIDTHS, ("tanh", "linear"), seed=3, optimizer="momentum")
+        BlockLearner(whole, block=5).train(frames, wanted, rates=[0.05], dt=0.1, tau_m=0.4, tau_r=0.3, momentum=0.5)
+        for threads in (1, 2):
+            with ProcessGroup(0, 1, port=free_port()) as group:
+                network = self.network(group, threads=threads)
+                network.train_blocks(inputs, targets, **scenario.SETTINGS["momentum"])
+                for place, layer in enumerate(network.local.layers):
+                    self.assertEqual(list(layer.weights), list(whole.part(place, "weights")))
+
+    def test_the_layers_may_change_between_calls(self):
+        inputs, targets = scenario.frames(0, 10)
+        with ProcessGroup(0, 1, port=free_port()) as group:
+            network = self.network(group)
+            network.train_blocks(inputs, targets, **scenario.SETTINGS["momentum"])
+            network.set_eta_scale(0, 0.0)
+            network.local.layers[1].bias[0] = 3.0
+            frozen = list(network.local.layers[0].weights)
+            network.train_blocks(inputs, targets, **scenario.SETTINGS["momentum"])
+            self.assertEqual(list(network.local.layers[0].weights), frozen)
+            self.assertAlmostEqual(network.local.layers[1].bias[0], 3.0, delta=2.0)
+
+    def test_what_it_lacks_is_refused_with_the_reason(self):
+        inputs, targets = scenario.frames(0, 10)
+        plain = scenario.SETTINGS["momentum"]
+        with ProcessGroup(0, 1, port=free_port()) as group:
+            network = self.network(group)
+            before = network.state_dict()
+            for settings, error, reason in (({"before_step": id}, ValueError, "pauses the blocks of a GPU"),
+                                            ({"matrix_precision": "half"}, ValueError, "single precision"),
+                                            ({"tape_precision": "half"}, ValueError, "CUDA or ROCm"),
+                                            ({"eta": float("nan")}, ValueError, "eta"),
+                                            ({"unknown": 1}, TypeError, "does not know")):
+                with self.subTest(settings=settings), self.assertRaisesRegex(error, reason):
+                    network.train_blocks(inputs, targets, **{**plain, **settings})
+            with self.assertRaisesRegex(ValueError, "the same number of frames"):
+                network.train_blocks(inputs, targets[:5], **plain)
+            with patch.object(_shared_blocks, "_library", return_value=None), self.assertRaisesRegex(ImportError, "make blocks"):
+                network.train_blocks(inputs, targets, **plain)
+            with self.assertRaisesRegex(ValueError, "threads"):
+                self.network(group, threads=0)
+            after = network.state_dict()
+            self.assertEqual([layer["weights"] for layer in after["layers"]], [layer["weights"] for layer in before["layers"]])
+
+    def test_one_process_that_cannot_train_ends_the_call_of_all(self):
+        (inputs, targets), port = scenario.frames(0, 10), free_port()
+
+        def run(rank):
+            with ProcessGroup(rank, 2, port=port, timeout=TIMEOUT) as group:
+                hook = {"before_step": id} if rank == 1 else {}
+                try:
+                    return self.network(group).train_blocks(inputs, targets, **hook, **scenario.SETTINGS["momentum"])
+                finally:
+                    group.barrier()
+
+        other, asked = in_threads(2, run)
+        self.assertIsInstance(asked, ValueError)
+        self.assertIsInstance(other, GroupError)
+        self.assertRegex(str(other), r"ranks \[1\] train on the processor")
+
+    def test_a_group_does_not_mix_the_processor_with_a_gpu(self):
+        port = free_port()
+
+        def run(rank):
+            with ProcessGroup(rank, 2, port=port, timeout=TIMEOUT) as group:
+                return self.network(group, device=("cpu", "metal")[rank])
+
+        for outcome in in_threads(2, run):
+            self.assertIsInstance(outcome, ValueError)
+            self.assertRegex(str(outcome), r"only ranks \[0\] chose the processor")
+
+    def test_the_device_is_the_one_asked_for_and_told(self):
+        with ProcessGroup(0, 1, port=free_port()) as group:
+            self.assertEqual(self.network(group).device, "cpu")
+            self.assertEqual(self.network(group, device="auto").device, DEVICE or "cpu")
+            with patch("elisa_le_distributed._data_parallel.available_devices", return_value=("cpu",)):
+                self.assertIn("device='cpu'", repr(self.network(group, device="auto")))
+            with self.assertRaises(RuntimeError):
+                self.network(group, device="rocm")
 
 
 class SharingTest(unittest.TestCase):
@@ -193,9 +303,10 @@ class SharingTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "a batch of 2 samples cannot be shared by 3 processes"):
             samples_of(2, 3, 0)
 
+    @unittest.skipUnless(DEVICE, "the processor's blocks do not pause")
     def test_one_process_only_pauses_for_a_user_hook(self):
         with ProcessGroup(0, 1, port=free_port()) as group:
-            network = DataParallelNetwork.from_widths(2, (2, 1), group=group)
+            network = DataParallelNetwork.from_widths(2, (2, 1), group=group, device=DEVICE)
             with patch.object(MultilayerGLE, "train_blocks") as train:
                 network.train_blocks([], [])
                 self.assertIsNone(train.call_args.kwargs["before_step"])

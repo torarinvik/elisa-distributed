@@ -89,7 +89,7 @@ build/population_consumer: tests/native/population_consumer.c tests/native/membe
 	$(CC) -Wall -Wextra -Werror -O2 -Ibuild -I"$(CORE)/build" -o "$@" "$<" build/population.o "$(CORE)/build/libelisa_learn.a" \
 		-lm -lpthread $(if $(filter Darwin,$(shell uname -s 2>/dev/null)),-framework Accelerate)
 
-# One network shared by processes that hold their parts on this machine's GPU. It passes over a machine without Metal.
+# One network shared by processes that hold their parts on the processor, and on this machine's GPU where Metal is built.
 build/blocks_consumer: tests/native/blocks_consumer.c tests/native/members.h build/blocks.o build/elisa_blocks.h
 	$(MAKE) -C "$(CORE)" library
 	$(CC) -Wall -Wextra -Werror -O2 -Ibuild -I"$(CORE)/build" -o "$@" "$<" build/blocks.o "$(CORE)/build/libelisa_learn.a" \

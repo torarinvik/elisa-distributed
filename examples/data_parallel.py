@@ -4,7 +4,7 @@ Each of the batch's streams carries two sine waves of its own phases, and
 the network learns to output their product as the waves go by. Start the
 script through the launcher, which runs one copy of it for each process:
 
-    python -m elisa_le_distributed.launch --processes 2 examples/data_parallel.py --device metal
+    python -m elisa_le_distributed.launch --processes 2 examples/data_parallel.py --device auto
 
 Each process trains on its share of the batch's streams and keeps a copy of
 the network's parameters. After every block of steps the processes add up
@@ -51,15 +51,12 @@ def main(device):
         network.reset_state()
         held_out = network.evaluate(*streams(BATCH, STEPS), **DYNAMICS)
         if group.is_root:
+            print(f"trained on {network.device}")
             print(f"loss on unseen streams {held_out:.4f}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    gpus = [device for device in available_devices() if device != "cpu"]
-    parser.add_argument("--device", choices=gpus, default=gpus[0] if gpus else None,
-                        help="the GPU each process learns on; block learning needs one")
-    arguments = parser.parse_args()
-    if arguments.device is None:
-        parser.error("block learning needs a GPU: build the core library's Metal, CUDA or ROCm backend")
-    main(arguments.device)
+    parser.add_argument("--device", choices=("auto", *available_devices()), default="auto",
+                        help="what each process learns on; auto takes a GPU where there is one")
+    main(parser.parse_args().device)

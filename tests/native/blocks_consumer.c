@@ -1,5 +1,5 @@
-/* Processes that train one network over blocks on this machine's GPU, as C programs would: Elisa Learn's library makes
-   the network, and its Metal library, in the folder given as the argument, holds it. */
+/* Processes that train one network over blocks, as C programs would. Elisa Learn's library makes the network, and holds
+   it on the processor. Where its Metal library lies in the folder given as the argument, the GPU trains it too. */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -9,8 +9,11 @@
 #include "members.h"
 #include "elisa_learn_networks.h"
 
-enum { MOST = 2, BATCH = 6, INPUTS = 3, HIDDEN = 8, OUTPUTS = 2, STEPS = 40, LENGTH = 5, BLOCKS = STEPS / LENGTH,
-       LAYERS = 2, COUNTS = 12, WORDS = 32 * LAYERS, MANY = 4000 };
+enum { MOST = 4, BATCH = 6, INPUTS = 3, HIDDEN = 8, OUTPUTS = 2, STEPS = 40, LENGTH = 5, BLOCKS = STEPS / LENGTH,
+       LAYERS = 2, COUNTS = 12, WORDS = 32 * LAYERS, MANY = 4000,
+       PROGRESS = 8 };
+/* What holds every process's network. */
+enum { PROCESSOR, METAL };
 
 #define REQUIRE(condition)                                                                  \
     do {                                                                                    \
@@ -24,6 +27,25 @@ static float inputs[MANY * BATCH * INPUTS], targets[MANY * BATCH * OUTPUTS];
 static uint8_t message[512];
 static const char *folder;
 
+typedef struct {
+    ElisaBlockRule rule;
+    ElisaBlockCurvature curvature;
+    uint64_t moments;
+} Case;
+
+#define TIMES .dt = 0.1, .tau_m = 0.4, .tau_r = 0.3, .forgetting = 0.99, .whiten_cut = 0.1
+#define CURVED .decay = 0.95, .damping_floor = 0.01, .step_bound = 0.005
+static Case cases[] = {
+    {{TIMES, .eta = 0.05, .weight_decay = 0.01}, {0}, 0},
+    {{TIMES, .eta = 0.05, .momentum = 0.5, .calibrated = 1}, {0}, 1},
+    {{TIMES, .eta = 0.02, .momentum = 0.8, .nesterov = 1, .whiten = 0.5, .whiten_band = 0.15}, {0}, 1},
+    {{TIMES, .eta = 0.003, .momentum = 0.8, .second_decay = 0.99, .epsilon = 1e-8, .adam = 1, .calibrated = 1}, {0}, 2},
+    {{TIMES, .eta = 0.5, .calibrated = 1}, {CURVED, .kind = 1, .trust = 1, .probe_every = 2, .invert_every = 1}, 0},
+    {{TIMES, .eta = 0.5}, {CURVED, .kind = 1, .probe_every = 1, .invert_every = 2, .rows = 3, .seed = 7}, 0},
+    {{TIMES, .eta = 0.5, .calibrated = 1}, {CURVED, .kind = 2, .trust = 1, .probe_every = 1, .invert_every = 1}, 0},
+};
+enum { CASES = sizeof cases / sizeof *cases, MOMENTUM = 1 };
+
 /* One process's part of a network, on its device. */
 typedef struct {
     ElisaBlockDevice device;
@@ -31,6 +53,8 @@ typedef struct {
     ElisaBlockSeat seat;
     ElisaBlockProgress progress;
     uint32_t layers[WORDS];
+    uint64_t moments;
+    int metal;
 } Part;
 
 static char *text_of(const char *name) {
@@ -66,29 +90,26 @@ static uintptr_t kernels(void) {
     return compiled;
 }
 
-static void described(uint64_t *counts, float **cells, size_t *size) {
+static void described(uint64_t *counts, uint64_t moments, float **cells, size_t *size) {
     uint64_t widths[] = {INPUTS, HIDDEN, OUTPUTS}, activations[] = {1, 0}, extras[] = {0, 0};
-    REQUIRE(elisa_learn_network_describe(counts, COUNTS, BATCH, widths, 3, activations, 2, extras, 2, 1) == 0);
+    REQUIRE(elisa_learn_network_describe(counts, COUNTS, BATCH, widths, 3, activations, 2, extras, 2, moments) == 0);
     *size = elisa_learn_network_cells(counts, COUNTS);
     *cells = calloc(*size, sizeof **cells);
     REQUIRE(*cells != NULL && elisa_learn_network_begin(counts, COUNTS, *cells, *size, 7) == 0);
 }
 
-/* The samples of RANK, out of a network that every process builds alike. */
-static Part placed(uint32_t rank, uint32_t size, int32_t *sockets, int32_t *ring) {
-    uint32_t samples = BATCH / size;
-    Part part = {.plan = {.steps = STEPS, .length = LENGTH, .batch = BATCH, .first_sample = rank * samples, .samples = samples},
-                 .seat = {.sockets = sockets, .size = size, .ring = ring, .rank = rank, .timeout = 20},
-                 .progress = {.damping = 0.1}};
-    uint64_t counts[COUNTS];
-    float *cells;
-    size_t cell_count;
-    described(counts, &cells, &cell_count);
-    size_t numbers = elisa_blocks_state_size(counts, COUNTS, samples);
-    float *state = calloc(numbers, sizeof *state);
-    REQUIRE(state != NULL && elisa_blocks_share(counts, COUNTS, cells, cell_count, rank * samples, samples, part.layers,
-                                                WORDS, state, numbers) == 0);
-    part.device = (ElisaBlockDevice){
+/* A trainer of STATE on the processor, or on the GPU. */
+static ElisaBlockDevice device_of(int metal, const float *state, size_t numbers) {
+    if (!metal)
+        return (ElisaBlockDevice){
+            .trainer = elisa_learn_processor_create(state, numbers, 1, message, sizeof message),
+            .run_blocks = (uintptr_t)elisa_learn_processor_run_blocks, .read_blocks = (uintptr_t)elisa_learn_processor_read_blocks,
+            .write_blocks = (uintptr_t)elisa_learn_processor_write_blocks, .read_state = (uintptr_t)elisa_learn_processor_read,
+            .write_state = (uintptr_t)elisa_learn_processor_write, .newton = (uintptr_t)elisa_learn_processor_newton,
+            .read_curvature = (uintptr_t)elisa_learn_processor_read_curvature,
+            .write_curvature = (uintptr_t)elisa_learn_processor_write_curvature,
+            .invert_curvature = (uintptr_t)elisa_learn_processor_invert_curvature};
+    return (ElisaBlockDevice){
         .trainer = ((uintptr_t(*)(uintptr_t, const float *, size_t, uint8_t *, size_t))entry("elisa_gpu_create_compiled"))(
             kernels(), state, numbers, message, sizeof message),
         .run_blocks = entry("elisa_gpu_run_blocks"), .read_blocks = entry("elisa_gpu_read_blocks"),
@@ -96,6 +117,24 @@ static Part placed(uint32_t rank, uint32_t size, int32_t *sockets, int32_t *ring
         .write_state = entry("elisa_gpu_write"), .newton = entry("elisa_gpu_newton"),
         .read_curvature = entry("elisa_gpu_read_curvature"), .write_curvature = entry("elisa_gpu_write_curvature"),
         .invert_curvature = entry("elisa_gpu_invert_curvature")};
+}
+
+/* The samples of RANK, out of a network that every process builds alike. The first ranks take one more. */
+static Part placed(int device, uint64_t moments, uint32_t rank, uint32_t size, int32_t *sockets, int32_t *ring) {
+    const uint32_t least = BATCH / size, more = BATCH % size;
+    const uint32_t first = rank * least + (rank < more ? rank : more), samples = least + (rank < more);
+    Part part = {.plan = {.steps = STEPS, .length = LENGTH, .batch = BATCH, .first_sample = first, .samples = samples},
+                 .seat = {.sockets = sockets, .size = size, .ring = ring, .rank = rank, .timeout = 20},
+                 .progress = {.damping = 0.1}, .moments = moments, .metal = device == METAL};
+    uint64_t counts[COUNTS];
+    float *cells;
+    size_t cell_count;
+    described(counts, moments, &cells, &cell_count);
+    size_t numbers = elisa_blocks_state_size(counts, COUNTS, samples);
+    float *state = calloc(numbers, sizeof *state);
+    REQUIRE(state != NULL && elisa_blocks_share(counts, COUNTS, cells, cell_count, first, samples, part.layers, WORDS, state,
+                                                numbers) == 0);
+    part.device = device_of(part.metal, state, numbers);
     REQUIRE(part.device.trainer != 0);
     free(state);
     free(cells);
@@ -103,22 +142,18 @@ static Part placed(uint32_t rank, uint32_t size, int32_t *sockets, int32_t *ring
 }
 
 static void removed(Part *part) {
-    ((void (*)(uintptr_t))entry("elisa_gpu_destroy"))(part->device.trainer);
-}
-
-static ElisaBlockRule rule_of(int curved) {
-    return (ElisaBlockRule){.dt = 0.1, .tau_m = 0.4, .tau_r = 0.3, .eta = curved ? 0.5 : 0.05, .momentum = curved ? 0 : 0.5,
-                            .forgetting = 0.99, .whiten_cut = 0.1, .calibrated = 1};
+    if (part->metal)
+        ((void (*)(uintptr_t))entry("elisa_gpu_destroy"))(part->device.trainer);
+    else
+        elisa_learn_processor_destroy(part->device.trainer);
 }
 
 /* Train on STEPS steps from FIRST on, and leave each block's loss in LOSSES. */
-static int32_t trained(Part *part, int curved, uint32_t first, double *losses, double eta, uint32_t *cancelled) {
-    ElisaBlockRule rule = rule_of(curved);
-    ElisaBlockCurvature curvature = {.decay = 0.95, .damping_floor = 0.01, .step_bound = 0.005, .kind = 1, .trust = 1,
-                                     .probe_every = 2, .invert_every = 1};
+static int32_t trained(Part *part, const Case *given, uint32_t first, double *losses, double eta, uint32_t *cancelled) {
+    ElisaBlockRule rule = given->rule;
+    ElisaBlockCurvature curvature = given->curvature;
     size_t steps = part->plan.steps;
     double mean = NAN;
-    if (!curved) curvature = (ElisaBlockCurvature){0};
     if (eta != 0) rule.eta = eta;
     int32_t status = elisa_blocks_train(&part->device, part->layers, WORDS, &part->plan, &rule, &curvature, &part->progress,
                                         inputs + first * BATCH * INPUTS, steps * BATCH * INPUTS,
@@ -132,42 +167,88 @@ static int32_t trained(Part *part, int curved, uint32_t first, double *losses, d
 static float *collected(Part *part, size_t *size) {
     uint64_t counts[COUNTS];
     float *cells;
-    described(counts, &cells, size);
+    described(counts, part->moments, &cells, size);
     REQUIRE(elisa_blocks_collect(&part->device, part->layers, WORDS, &part->plan, counts, COUNTS, cells, *size,
                                  &part->progress, &part->seat, message, sizeof message) == 0);
     REQUIRE(counts[2] == part->progress.steps);
     return cells;
 }
 
-/* Two processes learn as one does, and go on from a checkpoint as if they had not stopped. */
-static void learned_together(uint32_t rank, int32_t *sockets, int32_t *ring, int curved, const char *path) {
+/* One process on the processor ends in the bits of Elisa Learn's own training of whole blocks. */
+static void learned_alone(const Case *given, int32_t *ring) {
+    int32_t none[1] = {-1};
+    const ElisaBlockRule *rule = &given->rule;
+    const ElisaBlockCurvature *curvature = &given->curvature;
+    ElisaLearnNetworkRule learn_rule = {.dt = rule->dt, .tau_m = rule->tau_m, .tau_r = rule->tau_r, .weight_decay = rule->weight_decay,
+                                        .momentum = rule->momentum, .nesterov = rule->nesterov, .adam = rule->adam,
+                                        .second_decay = rule->second_decay, .epsilon = rule->epsilon};
+    ElisaLearnBlockPlan plan = {.length = LENGTH, .calibrated = rule->calibrated, .forgetting = rule->forgetting,
+                                .whiten = rule->whiten, .whiten_cut = rule->whiten_cut, .whiten_band = rule->whiten_band,
+                                .damping = 0.1, .damping_floor = curvature->damping_floor, .curvature_decay = curvature->decay,
+                                .step_bound = curvature->step_bound, .curvature = curvature->kind, .trust = curvature->trust,
+                                .probe_every = curvature->probe_every, .invert_every = curvature->invert_every,
+                                .curvature_block = curvature->rows, .probe_seed = curvature->seed};
+    uint64_t counts[COUNTS], progress[PROGRESS] = {0};
+    double losses[BLOCKS], rate = rule->eta, loss, seconds[4];
+    float *cells;
+    size_t size, found;
+    described(counts, given->moments, &cells, &size);
+    size_t kept = elisa_learn_blocks_values(counts, COUNTS, 1, &plan);
+    double *values = calloc(kept, sizeof *values);
+    REQUIRE(values != NULL && elisa_learn_blocks_begin(counts, COUNTS, cells, size, progress, PROGRESS, values, kept, &plan) == 0);
+    Part one = placed(PROCESSOR, given->moments, 0, 1, none, ring);
+    for (int call = 0; call < 2; call++) {
+        const size_t first = (size_t)call * STEPS * BATCH;
+        REQUIRE(elisa_learn_blocks_train(counts, COUNTS, cells, size, progress, PROGRESS, values, kept, &learn_rule, &plan, &rate, 1,
+                                         inputs + first * INPUTS, STEPS * BATCH * INPUTS, targets + first * OUTPUTS,
+                                         STEPS * BATCH * OUTPUTS, &loss, 1, seconds, 4, 0, message, sizeof message, NULL) == 0);
+        REQUIRE(trained(&one, given, (uint32_t)call * STEPS, losses, 0, NULL) == 0);
+    }
+    float *collected_cells = collected(&one, &found);
+    REQUIRE(found == size && memcmp(cells, collected_cells, size * sizeof *cells) == 0);
+    free(collected_cells);
+    free(values);
+    free(cells);
+    removed(&one);
+}
+
+/* A few processes learn as one does, and go on from a checkpoint as if they had not stopped. */
+static void learned_together(int device, const Case *given, uint32_t rank, uint32_t size, int32_t *sockets, int32_t *ring,
+                             const char *path) {
+    const int curved = given->curvature.kind != 0;
     int32_t none[1] = {-1};
     double whole[BLOCKS], shared[BLOCKS], after[BLOCKS], again[BLOCKS];
-    Part one = placed(0, 1, none, ring), part = placed(rank, MOST, sockets, ring), other = placed(rank, MOST, sockets, ring);
-    REQUIRE(trained(&one, curved, 0, whole, 0, NULL) == 0 && trained(&part, curved, 0, shared, 0, NULL) == 0);
+    Part one = placed(device, given->moments, 0, 1, none, ring), part = placed(device, given->moments, rank, size, sockets, ring),
+         other = placed(device, given->moments, rank, size, sockets, ring);
+    REQUIRE(trained(&one, given, 0, whole, 0, NULL) == 0 && trained(&part, given, 0, shared, 0, NULL) == 0);
     for (int block = 0; block < BLOCKS; block++) REQUIRE(fabs(whole[block] - shared[block]) <= 1e-4 * whole[block]);
     REQUIRE(shared[BLOCKS - 1] != shared[0] && part.progress.steps == STEPS);
-    REQUIRE(!curved || part.progress.accepted + part.progress.rejected == BLOCKS);
+    REQUIRE(!given->curvature.trust || part.progress.accepted + part.progress.rejected == BLOCKS);
     REQUIRE(elisa_blocks_save(&part.device, part.layers, WORDS, &part.plan, &part.progress, path, &part.seat, message,
                               sizeof message) == 0);
-    REQUIRE(trained(&part, curved, STEPS, after, 0, NULL) == 0);
+    REQUIRE(trained(&part, given, STEPS, after, 0, NULL) == 0);
     uint64_t found[4];
     REQUIRE(elisa_blocks_saved(path, found, 4, &part.seat, message, sizeof message) == 0);
-    REQUIRE(found[0] == LAYERS && found[1] == BATCH && found[2] == 1 && (found[3] > 0) == (curved != 0));
+    REQUIRE(found[0] == LAYERS && found[1] == BATCH && found[2] == given->moments && (found[3] > 0) == curved);
     REQUIRE(elisa_blocks_resume(&other.device, other.layers, WORDS, &other.plan, &other.progress, path, &other.seat, message,
                                 sizeof message) == 0);
-    REQUIRE(trained(&other, curved, STEPS, again, 0, NULL) == 0);
+    REQUIRE(trained(&other, given, STEPS, again, 0, NULL) == 0);
     REQUIRE(memcmp(after, again, sizeof after) == 0 && memcmp(&part.progress, &other.progress, sizeof part.progress) == 0);
-    size_t size, other_size;
-    float *cells = collected(&part, &size), *other_cells = collected(&other, &other_size);
-    REQUIRE(size == other_size && memcmp(cells, other_cells, size * sizeof *cells) == 0);
+    size_t count, other_count;
+    float *cells = collected(&part, &count), *other_cells = collected(&other, &other_count);
+    REQUIRE(count == other_count && memcmp(cells, other_cells, count * sizeof *cells) == 0);
     free(cells);
     free(other_cells);
-    /* One process alone goes on from the file of two. */
-    REQUIRE(elisa_blocks_resume(&one.device, one.layers, WORDS, &one.plan, &one.progress, path, &one.seat, message,
-                                sizeof message) == 0);
-    REQUIRE(trained(&one, curved, STEPS, whole, 0, NULL) == 0);
-    for (int block = 0; block < BLOCKS; block++) REQUIRE(fabs(whole[block] - after[block]) <= 1e-4 * after[block]);
+    /* One process alone goes on from the file of all, on either device. */
+    for (int metal = 0; metal <= device; metal++) {
+        Part alone = placed(metal, given->moments, 0, 1, none, ring);
+        REQUIRE(elisa_blocks_resume(&alone.device, alone.layers, WORDS, &alone.plan, &alone.progress, path, &alone.seat, message,
+                                    sizeof message) == 0);
+        REQUIRE(trained(&alone, given, STEPS, whole, 0, NULL) == 0);
+        for (int block = 0; block < BLOCKS; block++) REQUIRE(fabs(whole[block] - after[block]) <= 1e-4 * after[block]);
+        removed(&alone);
+    }
+    REQUIRE(elisa_group_barrier(rank, sockets, size, 20, message, sizeof message));
     removed(&one);
     removed(&part);
     removed(&other);
@@ -186,30 +267,46 @@ static void *cancelling(void *given) {
     return NULL;
 }
 
-/* A mistake, a request to stop and a loss that explodes end the call on both processes, which stay a group. */
-static void ended_together(uint32_t rank, int32_t *sockets, int32_t *ring) {
+/* A mistake, a request to stop and a loss that explodes end the call on all processes, which stay a group. */
+static void ended_together(int device, uint32_t rank, uint32_t size, int32_t *sockets, int32_t *ring) {
+    const Case *given = &cases[MOMENTUM];
     double losses[BLOCKS], *many = calloc(MANY, sizeof *many);
-    Part part = placed(rank, MOST, sockets, ring);
-    REQUIRE(trained(&part, 0, 0, losses, rank == 0 ? NAN : 0, NULL) == (rank == 0 ? 11 : 13));
+    Part part = placed(device, given->moments, rank, size, sockets, ring);
+    REQUIRE(trained(&part, given, 0, losses, rank == 0 ? NAN : 0, NULL) == (rank == 0 ? 11 : 13));
     REQUIRE(rank == 0 || strstr((char *)message, "another process") != NULL);
-    REQUIRE(trained(&part, 0, 0, losses, rank == 0 ? 0.01 : 0.02, NULL) == 13 && strstr((char *)message, "different") != NULL);
+    REQUIRE(trained(&part, given, 0, losses, rank == 0 ? 0.01 : 0.02, NULL) == 13 && strstr((char *)message, "different") != NULL);
     REQUIRE(part.progress.steps == 0);
     Request request = {.progress = &part.progress};
     pthread_t thread;
     part.plan.steps = MANY;
     if (rank == 1) REQUIRE(pthread_create(&thread, NULL, cancelling, &request) == 0);
-    REQUIRE(many != NULL && trained(&part, 0, 0, many, 0, &request.cancelled) == 5);
+    REQUIRE(many != NULL && trained(&part, given, 0, many, 0, &request.cancelled) == 5);
     if (rank == 1) REQUIRE(pthread_join(thread, NULL) == 0);
-    uint64_t steps = part.progress.steps, everyone[MOST], lengths[MOST] = {8, 8};
+    uint64_t steps = part.progress.steps, everyone[MOST], lengths[MOST] = {8, 8, 8, 8};
     REQUIRE(steps > 0 && steps < MANY && steps % LENGTH == 0);
-    REQUIRE(elisa_group_all_gather(rank, sockets, MOST, 20, (uint8_t *)&steps, 8, (uint8_t *)everyone, sizeof everyone, lengths,
-                                   MOST, message, sizeof message) && everyone[0] == everyone[1]);
+    REQUIRE(elisa_group_all_gather(rank, sockets, size, 20, (uint8_t *)&steps, 8, (uint8_t *)everyone, size * sizeof *everyone,
+                                   lengths, size, message, sizeof message));
+    for (uint32_t other = 0; other < size; other++) REQUIRE(everyone[other] == steps);
     part.plan.steps = STEPS;
-    REQUIRE(trained(&part, 0, (uint32_t)steps, losses, 0, NULL) == 0);
-    REQUIRE(trained(&part, 0, 0, losses, 1e30, NULL) == 12);
-    REQUIRE(elisa_group_barrier(rank, sockets, MOST, 20, message, sizeof message));
+    REQUIRE(trained(&part, given, (uint32_t)steps, losses, 0, NULL) == 0);
+    REQUIRE(trained(&part, given, 0, losses, 1e30, NULL) == 12);
+    REQUIRE(elisa_group_barrier(rank, sockets, size, 20, message, sizeof message));
     removed(&part);
     free(many);
+}
+
+/* What the processor has not is refused with a reason, before anything is learned. */
+static void refused(int32_t *ring) {
+    int32_t none[1] = {-1};
+    double losses[BLOCKS];
+    Case halved = cases[MOMENTUM], half_rates = cases[MOMENTUM];
+    halved.rule.products = 1;
+    half_rates.rule.products = half_rates.rule.half_rates = 1;
+    Part part = placed(PROCESSOR, halved.moments, 0, 1, none, ring);
+    REQUIRE(trained(&part, &halved, 0, losses, 0, NULL) == 64 && strstr((char *)message, "single precision") != NULL);
+    REQUIRE(trained(&part, &half_rates, 0, losses, 0, NULL) == 64 && strstr((char *)message, "single precision") != NULL);
+    REQUIRE(part.progress.steps == 0 && trained(&part, &cases[MOMENTUM], 0, losses, 0, NULL) == 0);
+    removed(&part);
 }
 
 static void *dying(void *unused) {
@@ -218,61 +315,79 @@ static void *dying(void *unused) {
     return unused;
 }
 
-static void member(uint32_t rank, uint16_t port, const char *prefix, int lost) {
+static void member(uint32_t rank, uint16_t port, const char *prefix, int lost, uint32_t size, int device) {
     int32_t sockets[MOST], ring[2];
     uint64_t places[MOST];
     const char *address = "127.0.0.1";
     char path[1200];
     REQUIRE(elisa_group_connect(rank, (const uint8_t *)address, strlen(address), port, (const uint8_t *)prefix, strlen(prefix),
-                                20, sockets, MOST, ring, 2, places, MOST, message, sizeof message));
+                                20, sockets, size, ring, 2, places, size, message, sizeof message));
     snprintf(path, sizeof path, "%s.blocks", prefix);
     if (lost) {
-        /* Rank 1 dies in the middle of a call, and rank 0 hears of it. */
+        /* Rank 1 dies in the middle of a call, and the others hear of it. */
         pthread_t thread;
         double *many = calloc(MANY, sizeof *many);
-        Part part = placed(rank, MOST, sockets, ring);
+        Part part = placed(device, cases[MOMENTUM].moments, rank, size, sockets, ring);
         part.plan.steps = MANY;
-        REQUIRE(elisa_group_barrier(rank, sockets, MOST, 20, message, sizeof message));
+        REQUIRE(elisa_group_barrier(rank, sockets, size, 20, message, sizeof message));
         if (rank == 1) REQUIRE(pthread_create(&thread, NULL, dying, NULL) == 0);
         for (;;) {
-            int32_t status = trained(&part, 0, 0, many, 0, NULL);
+            int32_t status = trained(&part, &cases[MOMENTUM], 0, many, 0, NULL);
             if (status == 0) continue;
             REQUIRE(status == 13 && message[0] != 0);
             _exit(0);
         }
     }
-    learned_together(rank, sockets, ring, 0, path);
-    learned_together(rank, sockets, ring, 1, path);
-    ended_together(rank, sockets, ring);
+    for (size_t place = 0; place < CASES; place++) learned_together(device, &cases[place], rank, size, sockets, ring, path);
+    ended_together(device, rank, size, sockets, ring);
     if (rank == 0) file_removed(path);
-    elisa_group_close(sockets, MOST);
+    elisa_group_close(sockets, size);
     elisa_group_close(ring, 2);
+}
+
+/* Groups of two, three and four processes learn on DEVICE. In a last one the process of rank 1 dies in the middle. */
+static int failed_groups(int device, int first_port) {
+    char rest[64];
+    int failed = 0;
+    for (int size = 2; size <= MOST; size++) {
+        snprintf(rest, sizeof rest, "0 %d %d", size, device);
+        failed += failed_members(size, test_port(first_port + size), rest, -1);
+    }
+    snprintf(rest, sizeof rest, "1 %d %d", MOST - 1, device);
+    return failed + failed_members(MOST - 1, test_port(first_port + MOST + 1), rest, 1);
 }
 
 int main(int count, char **arguments) {
     char path[4096];
-    if (count != 2 && count != 4) return 2;
+    static char variable[4096];
+    int32_t ring[2] = {-1, -1};
+    if (count != 2 && count != 6) return 2;
     folder = count == 2 ? arguments[1] : getenv("ELISA_TEST_BLOCKS");
-    if (folder == NULL) return 2;
-    snprintf(path, sizeof path, "%s/_metal.dylib", folder);
-    if (access(path, R_OK) != 0) {
-        puts("blocks_consumer: skipped, for Elisa Learn's Metal library is not built here");
-        return elisa_distributed_abi_version() != 1;
-    }
+    if (folder == NULL || elisa_distributed_abi_version() != 1) return 2;
     for (size_t index = 0; index < sizeof inputs / sizeof *inputs; index++) inputs[index] = (float)sin(0.7 * (double)index);
     for (size_t index = 0; index < sizeof targets / sizeof *targets; index++) targets[index] = (float)(0.5 * sin(0.3 * (double)index));
-    if (count == 4) {
+    if (count == 6) {
         char prefix[1100];
         shared_prefix(prefix, sizeof prefix, "b", (unsigned)atoi(arguments[2]));
-        member((uint32_t)atoi(arguments[1]), (uint16_t)atoi(arguments[2]), prefix, atoi(arguments[3]));
+        member((uint32_t)atoi(arguments[1]), (uint16_t)atoi(arguments[2]), prefix, atoi(arguments[3]), (uint32_t)atoi(arguments[4]),
+               atoi(arguments[5]));
         return 0;
     }
 #ifndef _WIN32
     this_program = arguments[0];
 #endif
-    if (elisa_distributed_abi_version() != 1) return 1;
-    snprintf(path, sizeof path, "ELISA_TEST_BLOCKS=%s", folder);
-    putenv(path);
-    /* In the second group the process of rank 1 dies in the middle. */
-    return failed_members(MOST, test_port(13), "0", -1) != 0 || failed_members(MOST, test_port(30), "1", 1) != 0;
+    snprintf(variable, sizeof variable, "ELISA_TEST_BLOCKS=%s", folder);
+    putenv(variable);
+    for (size_t place = 0; place < CASES; place++) learned_alone(&cases[place], ring);
+    refused(ring);
+    int failed = failed_groups(PROCESSOR, 13);
+    puts("blocks_consumer: trained on the processor");
+    snprintf(path, sizeof path, "%s/_metal.dylib", folder);
+    if (access(path, R_OK) != 0) {
+        puts("blocks_consumer: Metal is skipped, for Elisa Learn's Metal library is not built here");
+        return failed != 0;
+    }
+    failed += failed_groups(METAL, 30);
+    puts("blocks_consumer: trained on Metal");
+    return failed != 0;
 }

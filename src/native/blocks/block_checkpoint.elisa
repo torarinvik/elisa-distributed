@@ -3,7 +3,8 @@ Checkpoints of a network in training, written by rank 0 for all processes in
 the format of Elisa Learn's `checkpoints/files.elisa`. A checkpoint holds the
 whole batch's state, what the last block left for the next, what the boundary's
 gains are fitted from, and the curvature, so training goes on as if it had never stopped, and on any number
-of processes.
+of processes. A device in double precision adds the curvature's doubles, which
+one in single precision passes over, so either goes on from the other's file.
 """
 include "checkpoints/files.elisa"
 
@@ -148,8 +149,13 @@ module BlockCheckpoints:
                 for index in 0..<(0 if seat.rank == 0 else 2 * BlockDevices::neurons(share.layers)) |calibration|:
                     calibration[index] <- 0.0
                 try BlockDevices::write_blocks(share, calibration[:], BlockDevices::parameters(share.layers))
-            curvature: mutable darray[f32] = numbers_in(bytes, calibration_start(share.layers, batch) + 12 * BlockDevices::neurons(share.layers), word(bytes, 3).usize())
+            curvature: mutable darray[f32] = numbers_in(bytes, calibration_start(share.layers, batch) + 12 * BlockDevices::neurons(share.layers), curvature_taken(share, word(bytes, 3).usize()))
             try BlockDevices::write_curvature(share, curvature[:], 0)
+
+        # How many of the KEPT numbers of a checkpoint's curvature the device takes: all, or those before the doubles that it does not keep.
+        def curvature_taken(share: BlockDevices::Share, kept: usize) -> usize can[Unsafe{PointerCast,IndirectCall}, Abort.Panic]:
+            return kept if kept <= BlockDevices::curvature_values(share.layers) or BlockDevices::keeps_doubles(share)
+            BlockDevices::curvature_values(share.layers)
 
         def magic() -> sview:
             "ELBLOCK1"
@@ -200,7 +206,7 @@ module BlockCheckpoints:
         def fits(layers: view[Layout::LayerLayout], batch: u32, bytes: view[u8]) -> bool can[Memory.Allocate, Abort.Panic]:
             return false if layers_in(bytes) != layers.len or batch_in(bytes) != batch.u64()
             return false if any index, layer in layers.enumerate() where not described(layer, bytes, Fixed + LayerWords * index)
-            return false if word(bytes, 3) != 0 and word(bytes, 3) != BlockDevices::curvature_values(layers).u64()
+            return false if not curvature_fits(layers, word(bytes, 3).usize())
             numbers = activity_count(layers, batch) + 3 * BlockDevices::neurons(layers) + word(bytes, 3).usize()
             bytes.len == least_bytes(layers.len) + 4 * numbers
 
@@ -227,12 +233,18 @@ module BlockCheckpoints:
         def finite(values: view[f32]) -> bool:
             all value in values where value - value == 0.0
 
-        # How many numbers of curvature the device has, which are none before the first fold.
-        def curvature_kept(layers: view[Layout::LayerLayout], progress: ElisaBlockProgress&) -> usize:
-            BlockDevices::curvature_values(layers) if progress.folds > 0 else 0
+        # Whether a checkpoint can hold KEPT numbers of curvature: none, those of single precision, or the doubles after them too.
+        def curvature_fits(layers: view[Layout::LayerLayout], kept: usize) -> bool:
+            singles = BlockDevices::curvature_values(layers)
+            kept == 0 or kept == singles or kept == singles + BlockDevices::curvature_doubles(layers)
 
-        def description(share: BlockDevices::Share, progress: ElisaBlockProgress&, batch: u32) -> darray[u64] can[Memory.Allocate, Abort.Panic]:
-            fixed: mutable darray[u64] = [Version, share.layers.len.u64(), batch.u64(), curvature_kept(share.layers, progress).u64()]
+        # How many numbers of curvature the device has, which are none before the first fold.
+        def curvature_kept(share: BlockDevices::Share, progress: ElisaBlockProgress&) -> usize can[Unsafe{PointerCast,IndirectCall}, Abort.Panic]:
+            return 0 if progress.folds == 0
+            BlockDevices::curvature_values(share.layers) + (BlockDevices::curvature_doubles(share.layers) if BlockDevices::keeps_doubles(share) else 0)
+
+        def description(share: BlockDevices::Share, progress: ElisaBlockProgress&, batch: u32) -> darray[u64] can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+            fixed: mutable darray[u64] = [Version, share.layers.len.u64(), batch.u64(), curvature_kept(share, progress).u64()]
             for layer in share.layers |fixed|:
                 fixed <- fixed.extend(words_of(layer)[:])
             fixed <- fixed.extend(progress_words(progress)[:])
@@ -246,7 +258,7 @@ module BlockCheckpoints:
                     cells <- cells.extend(calibration[:])
                 return false if not finite(cells[:])
                 _ = |cells|
-                    curvature: mutable darray[f32] = [0.0.f32() for _ in 0..<curvature_kept(share.layers, progress)]
+                    curvature: mutable darray[f32] = [0.0.f32() for _ in 0..<curvature_kept(share, progress)]
                     catch BlockDevices::read_curvature(share, curvature[:], 0):
                         _:
                             pass

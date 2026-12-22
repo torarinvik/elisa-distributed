@@ -6,11 +6,12 @@ from operator import index
 import os
 from pathlib import Path
 
-from elisa_learn import MultilayerGLE
+from elisa_learn import MultilayerGLE, available_devices
 from elisa_learn._layers import _sequence_buffer
 from elisa_learn._library_binding import Cancellation
 
 from . import _shared_blocks
+from ._group import GroupError
 from ._shards import shard_bounds
 
 # The parts of a layer's checkpoint that hold one row per sample of the batch, and what each row is as wide as.
@@ -53,6 +54,11 @@ def _joined(checkpoints):
     return dict(checkpoints[0], layers=layers)
 
 
+def _chosen(device):
+    """The device a name picks: for "auto" the first GPU that can train here, or else the processor."""
+    return next((name for name in available_devices() if name != "cpu"), "cpu") if device == "auto" else device
+
+
 def _fingerprint(checkpoint):
     return hashlib.sha256(json.dumps(checkpoint, sort_keys=True).encode()).hexdigest()
 
@@ -74,12 +80,20 @@ class DataParallelNetwork:
     process takes its own samples, or frames of this process's samples
     alone. Every process must make the same calls in the same order, since
     each exchanges something.
+
+    `device` is "cpu", a GPU such as "metal", or "auto" for a GPU where this
+    process has one and else the processor. The `device` property says which it
+    became. A GPU that is asked for by name and missing is an error, never
+    another device, and so is a group that mixes processors and GPUs, whose
+    copies would drift apart by rounding. On the processor, each process trains with up to `threads`
+    threads.
     """
 
-    def __init__(self, network, *, group, device=None):
+    def __init__(self, network, *, group, device=None, threads=1):
         """Train `network`, a MultilayerGLE whose batch is the whole batch, on every process of `group`. Every
         process passes the same network, for example one built from the same seed, and trains its share of it on
         `device`, the network's own by default."""
+        _shared_blocks.check_threads(threads)
         checkpoint = network.state_dict()
         self._group, self._batch = group, checkpoint["layers"][0]["batch"]
         self._samples = samples_of(self._batch, group.size, group.rank)
@@ -88,28 +102,35 @@ class DataParallelNetwork:
         if differing:
             raise ValueError(f"every process must start from the same network, but ranks {differing} passed another "
                              f"than rank 0's")
+        device = network.device if device is None else _chosen(device)
+        on_processor = [chosen == "cpu" for chosen in group.all_gather_objects(device)]
+        if any(on_processor) and not all(on_processor):
+            raise ValueError(f"every process must train on the processor or every one on a GPU, since the two round "
+                             f"differently, but only ranks {[rank for rank, chosen in enumerate(on_processor) if chosen]} "
+                             f"chose the processor")
         self._local = MultilayerGLE.from_state_dict(_rows_of(checkpoint, self._samples),
-                                                    device=network.device if device is None else device)
-        self._shared = _shared_blocks.SharedBlocks(group, self._local, self._batch, self._samples)
+                                                    device=device)
+        self._shared = _shared_blocks.SharedBlocks(group, self._local, self._batch, self._samples, threads)
 
     @classmethod
-    def from_widths(cls, batch, widths, *, group, seed=0, device="cpu", **options):
+    def from_widths(cls, batch, widths, *, group, seed=0, device="cpu", threads=1, **options):
         """A network built as `MultilayerGLE.from_widths(batch, widths, seed=seed, **options)` builds it, for a
-        whole batch of `batch` samples, trained on `device`."""
-        return cls(MultilayerGLE.from_widths(batch, widths, seed=seed, **options), group=group, device=device)
+        whole batch of `batch` samples, trained on `device` with up to `threads` threads."""
+        return cls(MultilayerGLE.from_widths(batch, widths, seed=seed, **options), group=group, device=device,
+                   threads=threads)
 
     @classmethod
-    def from_state_dict(cls, checkpoint, *, group, device="cpu"):
+    def from_state_dict(cls, checkpoint, *, group, device="cpu", threads=1):
         """The network a whole-batch checkpoint holds, as `MultilayerGLE.state_dict` or `state_dict` gives it.
         The batch it was saved with is the whole batch, however many processes share it now."""
-        return cls(MultilayerGLE.from_state_dict(checkpoint), group=group, device=device)
+        return cls(MultilayerGLE.from_state_dict(checkpoint), group=group, device=device, threads=threads)
 
     @classmethod
-    def load(cls, path, *, group, device="cpu"):
+    def load(cls, path, *, group, device="cpu", threads=1):
         """The network a file that `save` or `MultilayerGLE.save` wrote holds. Rank 0 reads it and sends it to the
         others, so only rank 0 needs to see the file."""
         text = Path(path).read_bytes() if group.is_root else None
-        return cls.from_state_dict(json.loads(group.broadcast_bytes(text)), group=group, device=device)
+        return cls.from_state_dict(json.loads(group.broadcast_bytes(text)), group=group, device=device, threads=threads)
 
     def __repr__(self):
         return (f"DataParallelNetwork(batch={self._batch}, samples={self._samples.start}..{self._samples.stop - 1}, "
@@ -155,15 +176,21 @@ class DataParallelNetwork:
         `before_step`, where given on any process, is called with each
         block's `BlockPause`, which holds the whole batch's gradient and
         losses. Python then runs the blocks, as it does where the device
-        does not keep the curvature.
+        does not keep the curvature. Only a GPU's blocks can pause: on the
+        processor the library takes every call, and `before_step` is refused.
         """
         for name in ("first_sample", "whole_batch"):
             if name in settings:
                 raise TypeError(f"{name} is set by the DataParallelNetwork from this process's share of the batch")
         if before_step is not None and not callable(before_step):
             raise TypeError("before_step must be a function that takes a BlockPause")
-        prepared = self._prepared(inputs, targets, settings) if before_step is None else None
-        if _shared_blocks.taken_together(self._group, prepared is not None):
+        prepared, mistake = self._prepared(inputs, targets, settings) if before_step is None else (None, None)
+        way = (_shared_blocks.LIBRARY if prepared is not None
+               else _shared_blocks.UNABLE if self.device == "cpu" else _shared_blocks.PYTHON)
+        ways = _shared_blocks.ways(self._group, way)
+        if _shared_blocks.UNABLE in ways:
+            raise self._unable(way, ways, before_step, mistake)
+        if _shared_blocks.PYTHON not in ways:
             return self._shared.train(*prepared, cancelled=Cancellation() if cancelled is None else cancelled)
         if cancelled is not None:
             raise ValueError("cancelled needs the library to take the blocks on every process")
@@ -180,17 +207,28 @@ class DataParallelNetwork:
                                         before_step=hook, **settings)
 
     def _prepared(self, inputs, targets, settings):
-        """What the library takes for a call: how, both kinds of frames and the number of steps. None where Python
-        has to run the blocks, and where a mistake keeps this process from training, which Python then reports."""
+        """What the library takes for a call, or None, and the mistake that kept this process from it, or None. What
+        the library takes is how, both kinds of frames and the number of steps."""
         if not _shared_blocks.available():
-            return None
+            return None, ImportError("training on the processor needs the library of shared blocks: build it with "
+                                     "`make blocks`")
         try:
             frames, wanted = self._frames(inputs, "inputs"), self._frames(targets, "targets")
+            if frames[1] == 0 or wanted[1:] != frames[1:]:
+                raise ValueError("inputs and targets must hold the same number of frames, and at least one")
             how = self._shared.prepared(settings)
-        except (TypeError, ValueError, OverflowError, RuntimeError):
-            return None
-        steps = frames[1]
-        return None if how is None or steps == 0 or wanted[1:] != frames[1:] else (how, frames[0], wanted[0], steps)
+        except (TypeError, ValueError, OverflowError, RuntimeError, ImportError) as mistake:
+            return None, mistake
+        return (None if how is None else (how, frames[0], wanted[0], frames[1])), None
+
+    def _unable(self, way, ways, before_step, mistake):
+        """Why a process on the processor cannot take a call, for this process to raise."""
+        if way != _shared_blocks.UNABLE:
+            ranks = [rank for rank, found in enumerate(ways) if found == _shared_blocks.UNABLE]
+            return GroupError(f"ranks {ranks} train on the processor and could not take this call")
+        if before_step is not None:
+            return ValueError("before_step pauses the blocks of a GPU; the processor's run in the library")
+        return mistake or TypeError("train_blocks was given settings that it does not know, or lacks some that it needs")
 
     def _frames(self, values, name):
         """`values` packed, how many frames they are and how many samples each has: the whole batch's or this

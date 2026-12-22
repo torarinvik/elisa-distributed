@@ -164,7 +164,7 @@ in the whole population.
 | `len(population)` | The size of the whole population. |
 | `population.local` | Its own networks, as the `GLEPopulation` that trains them. |
 
-`train_blocks` and `train_sequences` need a GPU, as in the core library.
+A population's `train_blocks` and `train_sequences` need a GPU, as in the core library.
 
 ## Train one network on many processes
 
@@ -176,11 +176,21 @@ samples and 4 processes, rank 0 takes samples 0 to 3, rank 1 samples 4 to
 weighted by its share of the batch, and what the calibrated boundary
 learned from their samples, and every process takes the same step.
 
-Once `make blocks CORE=../elisa-learn` has built it, a library written in Elisa
-takes all blocks of a call on each process, with the same bits as when Python
-runs them one by one. Python still does where a process passes `before_step`,
-where any process lacks the library, and where the device does not keep a
-Gauss-Newton step's matrices, as with a `damping_floor` below 0.001.
+The processes train on their processors or on GPUs. `device="cpu"`, which is
+the default, needs no GPU and works on every system; `threads` says how many
+threads each process may use. `device="auto"` takes a GPU where the process has
+one and the processor otherwise, and `network.device` says which. A GPU that is
+named and missing is an error. So is a group in which some processes train on
+the processor and others on a GPU: the two round a step differently, and the
+copies of the network would drift apart.
+
+`make blocks CORE=../elisa-learn` builds the library, written in Elisa, that
+takes all blocks of a call on each process. The processor needs it. On a GPU
+it gives the same bits as when Python runs the blocks one by one. Python still
+does so there where a process passes `before_step`, where any process lacks the
+library, and where the GPU does not keep a Gauss-Newton step's matrices, as with
+a `damping_floor` below 0.001. The processor refuses `before_step` and half
+precision, and takes any `damping_floor`.
 
 After each pass of a block a static handler reduces gradients, calibration
 statistics and loss together in FP64 over the same star or ring as a regular
@@ -193,7 +203,7 @@ optional `before_step` hook runs after the exchange.
 from elisa_le_distributed import DataParallelNetwork, ProcessGroup
 
 with ProcessGroup.from_environment() as group:
-    network = DataParallelNetwork.from_widths(16, (2, 24, 1), group=group, seed=7, device="metal",
+    network = DataParallelNetwork.from_widths(16, (2, 24, 1), group=group, seed=7, device="auto",
                                               activation="tanh")
     loss = network.train_blocks(inputs, targets, block=20, dt=0.1, tau_m=0.3, tau_r=0.3, eta=0.02)
     network.save("network.json")
@@ -214,7 +224,7 @@ two runs on the same number of processes give the same bits.
 
 | Call | What it does |
 | --- | --- |
-| `DataParallelNetwork(network, group=..., device=...)` | Shares `network`, a `MultilayerGLE` for the whole batch, out among the processes. Every process passes the same network. |
+| `DataParallelNetwork(network, group=..., device=..., threads=1)` | Shares `network`, a `MultilayerGLE` for the whole batch, out among the processes. Every process passes the same network. |
 | `from_widths`, `from_state_dict`, `load` | Build the network, as `MultilayerGLE` would. `load` reads the file on rank 0 only. |
 | `train_blocks(inputs, targets, ...)` | Trains with exact credit over blocks; returns the whole batch's loss. A `before_step` function sees each block with the whole batch's gradient and losses. |
 | `evaluate(inputs, targets, ...)` | The whole batch's loss with learning off. |
@@ -225,11 +235,11 @@ two runs on the same number of processes give the same bits.
 
 A saved network resumes on any number of processes, since the file holds
 the whole batch: `DataParallelNetwork.load(path, group=group)` shares it out
-anew. `train_blocks` needs a GPU on every process, as in the core library.
+anew.
 `examples/data_parallel.py` trains a small network this way:
 
 ```sh
-python3 -m elisa_le_distributed.launch --processes 2 examples/data_parallel.py --device metal
+python3 -m elisa_le_distributed.launch --processes 2 examples/data_parallel.py --device auto
 ```
 
 ### Stop and go on
@@ -239,8 +249,11 @@ training has learned on the side: the boundary's gains, the curvature and the
 trust region's damping. After `network.resume(path)`, as many processes as
 before go on with the same bits as if they had never stopped, and another
 number goes on with the same losses apart from rounding. The exception is a
-curvature that needed more than the device's precision, whose first inversion
-afterwards may round otherwise.
+curvature that needed more than a GPU's precision, whose first inversion
+afterwards may round otherwise. A checkpoint from one kind of device resumes on
+the other, with the same losses apart from rounding. Those that the processor
+writes with a curvature hold it in double precision, and versions of this package
+before that refuse them.
 
 `train_blocks(..., cancelled=request)` ends before its next block once any
 thread of any process has called `request.set()`, where `request` is an
@@ -254,8 +267,8 @@ then come from a checkpoint.
 
 A C program calls the same library through `build/elisa_blocks.h`.
 `elisa_blocks_share` cuts a process's part out of a network from Elisa Learn's
-library, `elisa_blocks_train` trains it on the device of one of Elisa Learn's
-GPU libraries, `elisa_blocks_save` and `elisa_blocks_resume` keep checkpoints
+library, `elisa_blocks_train` trains it on the processor, through that same
+library, or on the device of one of Elisa Learn's GPU libraries, `elisa_blocks_save` and `elisa_blocks_resume` keep checkpoints
 that Python can read too, and `elisa_blocks_collect` gives every process the
 whole network back.
 [`blocks.elisa`](src/native/blocks/blocks.elisa) is the contract, and
@@ -603,8 +616,8 @@ belongs in Elisa. `make test` runs every test:
   sum over 4 processes.
 - `tests/test_example.py` runs the examples through the launcher.
 
-The tests that learn in blocks need a GPU backend of the core library, and
-skip themselves on a machine without one.
+The tests that learn in blocks run on the processor, and again on a GPU where
+the core library has a backend for one.
 
 ## Repository layout
 

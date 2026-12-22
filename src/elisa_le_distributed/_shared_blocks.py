@@ -37,6 +37,7 @@ from elisa_learn._gpu_training._blocks import (
     _tape_precision,
 )
 from elisa_learn._gpu_training._curvature import DevicePreconditioner
+from elisa_learn._gpu_training._processor import ProcessorTraining
 from elisa_learn._library_binding import Cancellation, flag
 
 from ._group import _MESSAGE_BYTES, GroupError
@@ -55,6 +56,10 @@ _ENTRIES: Final = ("run_blocks", "read_blocks", "write_blocks", "read", "write",
 # What `train_blocks` takes besides its frames, and what each setting is where a call leaves it out.
 _PARAMETERS: Final = {name: parameter.default for name, parameter in signature(MultilayerGLE.train_blocks).parameters.items()
                       if parameter.kind is Parameter.KEYWORD_ONLY}
+
+
+# How a process can take a call: in the library, block by block in Python, or not at all.
+LIBRARY, PYTHON, UNABLE = b"\1", b"\0", b"\2"
 
 
 class TrainingCancelled(RuntimeError):
@@ -133,13 +138,31 @@ def finished(work: Callable[[], int], cancelled: Cancellation) -> int:
     return results[0]
 
 
+def check_threads(threads: int) -> int:
+    """`threads`, where the processor can train with that many."""
+    if type(threads) is not int or not 1 <= threads < _LARGEST_COUNT:
+        raise ValueError("threads expects a positive number")
+    return threads
+
+
 class SharedBlocks:
     """One process's share of a network that a group trains, as the library sees it."""
 
-    def __init__(self, group: ProcessGroup, model: MultilayerGLE, batch: int, samples: range) -> None:
-        self._group, self._model, self._batch, self._own = group, model, batch, samples
+    def __init__(self, group: ProcessGroup, model: MultilayerGLE, batch: int, samples: range, threads: int) -> None:
+        self._group, self._model, self._batch, self._own, self._threads = group, model, batch, samples, threads
+        # What trains a network whose device is the processor, from its first call on.
+        self._processor: ProcessorTraining | None = None
         # What a checkpoint said of the curvature, until a step along it makes a place for that.
         self._resumed: _Progress | None = None
+
+    @property
+    def _trainer(self) -> Any:
+        """What holds the network on its device: its GPU state, or the processor's trainer for its present layers."""
+        if self._model._gpu is not None:
+            return self._model._gpu
+        if self._processor is None or not self._processor.fits(self._model):
+            self._processor = ProcessorTraining(self._model, self._threads)
+        return self._processor
 
     def prepared(self, options: dict[str, Any]) -> tuple[_Rule, _Curvature, int] | None:
         """How the library takes a call with these options, or None where Python has to."""
@@ -147,14 +170,18 @@ class SharedBlocks:
         if chosen.keys() != _PARAMETERS.keys() or Parameter.empty in chosen.values():
             return None
         model = self._model
-        _check_learns_blocks(model._gpu)
+        trainer = self._trainer
+        _check_learns_blocks(trainer)
         _, dt, tau_m, tau_r, eta = _step_parameters(1, chosen["dt"], chosen["tau_m"], chosen["tau_r"], chosen["eta"])
         _weight_keep(eta, chosen["weight_decay"])
         shared = _settings(chosen["block"], chosen["boundary"], chosen["forgetting"], chosen["whiten"],
                            chosen["whiten_cut"], chosen["whiten_band"], dt, chosen["matrix_precision"],
                            _samples(self._own.start, self._batch, len(self._own)),
                            _tape_precision(chosen["tape_precision"], chosen["matrix_precision"], chosen["block"],
-                                           model._gpu))
+                                           trainer))
+        if model._gpu is None and shared["products"]:
+            raise ValueError('the processor takes its matrix products in single precision; matrix_precision="half" '
+                             "needs a GPU")
         rule = _Rule(dt=dt, tau_m=tau_m, tau_r=tau_r, eta=eta, weight_decay=chosen["weight_decay"],
                      forgetting=shared["forgetting"], whiten=shared["strength"], whiten_cut=shared["cut"],
                      whiten_band=shared["band"], calibrated=shared["boundary"], products=shared["products"],
@@ -181,7 +208,7 @@ class SharedBlocks:
         every = _probe_interval(chosen["probe_every"])
         learner = self._model._block_learner
         started = learner.curvatures is not None
-        if not isinstance(learner.preconditioner(newton), DevicePreconditioner) or every >= _LARGEST_COUNT:
+        if not isinstance(learner.preconditioner(newton, self._trainer), DevicePreconditioner) or every >= _LARGEST_COUNT:
             return None
         if not started and self._resumed is not None:
             self._note_curvature(self._resumed)
@@ -246,26 +273,28 @@ class SharedBlocks:
 
     def _called(self, work: Callable[..., int], cancelled: Cancellation) -> None:
         """Do `work` with the network's device, the progress so far, the group's seat and room for a message."""
-        gpu, message, progress = self._model._gpu, ctypes.create_string_buffer(_MESSAGE_BYTES), self._progress()
-        if gpu is None:
-            raise RuntimeError("block learning runs on a GPU backend that has the block kernels")
-        library = gpu._library
-        device = _Device(gpu._handle, *(_address(library, f"elisa_gpu_{name}") for name in _ENTRIES))
+        trainer, message, progress = self._trainer, ctypes.create_string_buffer(_MESSAGE_BYTES), self._progress()
+        device = _Device(trainer._handle, *(_address(trainer._library, f"elisa_gpu_{name}") for name in _ENTRIES))
+        on_processor = isinstance(trainer, ProcessorTraining)
+        if on_processor:
+            trainer.load(self._model)
 
         def seated(rank: int, sockets: Any, size: int, timeout: int) -> int:
             seat = _Seat(ctypes.addressof(sockets), size, ctypes.addressof(self._group._ring), rank, timeout)
-            with gpu._lock:
-                gpu._check_state()
-                gpu._hold_blocks()
-                return work((byref(device), gpu._layout, len(gpu._layout)), progress, seat, message)
+            with trainer._lock:
+                trainer._check_state()
+                trainer._hold_blocks()
+                return work((byref(device), trainer._layout, len(trainer._layout)), progress, seat, message)
 
         status = 0
         try:
             status = finished(lambda: self._group._lent(seated), cancelled)
         finally:
             self._note(progress)
+            if on_processor:
+                trainer.store(self._model)
         if status:
-            gpu._failed = gpu._failed or status in (_DEVICE, _DIVERGED)
+            trainer._failed = trainer._failed or status in (_DEVICE, _DIVERGED)
             raise _Stopped(status, message)
 
     def _progress(self) -> _Progress:
@@ -330,11 +359,9 @@ def _address(library: Any, name: str) -> int:
     return ctypes.cast(getattr(library, name), c_void_p).value or 0 if hasattr(library, name) else 0
 
 
-def taken_together(group: ProcessGroup, able: bool) -> bool:
-    """Whether every process can train in the library."""
-    if group.size == 1:
-        return able
-    return b"\0" not in group.all_gather_bytes(b"\1" if able else b"\0")
+def ways(group: ProcessGroup, way: bytes) -> list[bytes]:
+    """How each process can train, by rank: `LIBRARY`, `PYTHON` where Python runs the blocks, or `UNABLE`."""
+    return [way] if group.size == 1 else list(group.all_gather_bytes(way))
 
 
 def available() -> bool:

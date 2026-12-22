@@ -1,15 +1,20 @@
 """
-The C interface of one network that several processes train on their GPUs, each
+The C interface of one network that several processes train on their devices, each
 on its own samples of every batch. After every block the processes add up their
 gradients, so all of them take the same step and the network learns as if one
 process had trained it on the whole batch. The library holds the transport of
 `group.elisa` too, whose connections each call borrows.
 
-A network is on the device of each process: `device` names the trainer and the
-functions of an Elisa Learn GPU library, and `layers` says where the trainer's
-state keeps each layer. `elisa_blocks_share` makes both the layers and the
+A network is on the device of each process, which the caller chooses: `device`
+names the trainer and the functions of an Elisa Learn GPU library, or those named
+`elisa_learn_processor_` in Elisa Learn's own library, which need no GPU. All
+processes need the same kind of device, since each takes the shared steps itself
+and another kind rounds them otherwise. Nothing here changes a device, and one
+that lacks what a call asks for refuses it, as the processor refuses half
+precision. `layers` says where the trainer's state keeps each layer. `elisa_blocks_share` makes both the layers and the
 state from a network of Elisa Learn's library, whose arrays hold the whole
-batch. Pass the state to `elisa_gpu_create_compiled` and fill in `device`.
+batch. Pass the state to `elisa_gpu_create_compiled` or `elisa_learn_processor_create`
+and fill in `device`.
 
 `train` takes the frames of the whole batch or of this process's samples alone,
 one step after another. `losses` receives each block's loss before its step,

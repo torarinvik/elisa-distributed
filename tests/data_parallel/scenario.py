@@ -33,12 +33,20 @@ def frames(first, steps):
 
 def trained(model, settings, calls=CALLS, first=0, after_call=None):
     """Train `model` for the steps `calls` lists, from step `first` on, and return each block's loss and each
-    call's. `after_call(number)` runs after each call."""
+    call's. `after_call(number)` runs after each call. The processor's blocks do not pause to tell their losses, so
+    there every block is a call."""
     blocks, returned = [], []
     for number, steps in enumerate(calls):
-        inputs, targets = frames(first, steps)
-        returned.append(model.train_blocks(inputs, targets, before_step=lambda pause: blocks.append(pause.losses[0])
-                                           if pause.kind == "gradient" else None, **SETTINGS[settings]))
+        if model.device == "cpu":
+            length = SETTINGS[settings]["block"]
+            found = [model.train_blocks(*frames(start, length), **SETTINGS[settings])
+                     for start in range(first, first + steps, length)]
+            blocks.extend(found)
+            returned.append(sum(found) / len(found))
+        else:
+            inputs, targets = frames(first, steps)
+            returned.append(model.train_blocks(inputs, targets, before_step=lambda pause: blocks.append(pause.losses[0])
+                                               if pause.kind == "gradient" else None, **SETTINGS[settings]))
         first += steps
         if after_call is not None:
             after_call(number)
