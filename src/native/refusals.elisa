@@ -1,0 +1,75 @@
+"""
+Why rank 0 would not let a process join, or gave the group up, in the numbers
+that it sends to the processes concerned. Each of them then reports the
+reason, and not merely that rank 0 closed the connection.
+"""
+
+module Refusals:
+    public:
+        # A reason and up to two numbers that belong to it, as they travel.
+        struct Reason layout(c):
+            code: u64
+            first: u64
+            second: u64
+
+        # No process was refused.
+        def none() -> Reason:
+            Reason{code: NONE, first: 0, second: 0}
+
+        # Nobody was refused, but the group's address is one that only rank 0's own machine can reach.
+        def here_only() -> Reason:
+            Reason{code: HERE_ONLY, first: 0, second: 0}
+
+        def is_here_only(reason: Reason) -> bool:
+            reason.code == HERE_ONLY
+
+        def given(reason: Reason) -> bool:
+            reason.code != NONE
+
+        # The reason `fault` gives, or none where it is nothing that another process could act on.
+        def reason_of(fault: Faults::Fault) -> Reason:
+            match fault:
+                Faults::Fault.WrongGroupSize(expected, found): Reason{code: GROUP_SIZE, first: expected, second: found}
+                Faults::Fault.RankOutOfRange(expected, found): Reason{code: RANK_RANGE, first: expected, second: found}
+                Faults::Fault.RankTakenTwice(rank): Reason{code: RANK_TAKEN, first: rank, second: 0}
+                Faults::Fault.WrongSecret(_): Reason{code: SECRET, first: 0, second: 0}
+                Faults::Fault.SecretMissing: Reason{code: SECRET_MISSING, first: 0, second: 0}
+                Faults::Fault.SecretUnexpected: Reason{code: SECRET_UNEXPECTED, first: 0, second: 0}
+                Faults::Fault.AcceptTimedOut(expected, found, _, _, _): Reason{code: TOO_FEW, first: expected, second: found}
+                Faults::Fault.Withdrawn: Reason{code: WITHDRAWN, first: 0, second: 0}
+                _: none()
+
+        # The fault that `reason` was made from, for its text. A reason that a later release knows is `Withdrawn`.
+        def fault_of(reason: Reason) -> Faults::Fault:
+            match reason.code:
+                GROUP_SIZE: Faults::Fault.WrongGroupSize(reason.first, reason.second)
+                RANK_RANGE: Faults::Fault.RankOutOfRange(reason.first, reason.second)
+                RANK_TAKEN: Faults::Fault.RankTakenTwice(reason.first)
+                SECRET: Faults::Fault.WrongSecret(Faults::UNKNOWN_PEER)
+                SECRET_MISSING: Faults::Fault.SecretMissing
+                SECRET_UNEXPECTED: Faults::Fault.SecretUnexpected
+                TOO_FEW: Faults::Fault.AcceptTimedOut(reason.first, reason.second, NONE, 0, 0)
+                _: Faults::Fault.Withdrawn
+
+        # Whether the group can still form after `fault` turned a process away. Settings that differ will differ again,
+        # but a stranger, a second claim to a rank or a wrong secret says nothing of the processes that belong here.
+        def passing(fault: Faults::Fault, proven: bool) -> bool:
+            match fault:
+                Faults::Fault.WrongGroupSize(_, _): false
+                Faults::Fault.RankOutOfRange(_, _): false
+                Faults::Fault.WrongVersion(_, _): proven
+                Faults::Fault.NoRandomness(_): false
+                Faults::Fault.Withdrawn: false
+                _: true
+
+    private:
+        const NONE: u64 = 0
+        const GROUP_SIZE: u64 = 1
+        const RANK_RANGE: u64 = 2
+        const RANK_TAKEN: u64 = 3
+        const SECRET: u64 = 4
+        const SECRET_MISSING: u64 = 5
+        const SECRET_UNEXPECTED: u64 = 6
+        const TOO_FEW: u64 = 7
+        const WITHDRAWN: u64 = 8
+        const HERE_ONLY: u64 = 9

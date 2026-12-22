@@ -33,7 +33,7 @@ module Sockets:
             network: Platform::SocketAddress
             local: Platform::LocalAddress
 
-        # Port `port` of the IPv4 address `host`, kept as `Platform` keeps addresses; to listen, `host` is zero, for every address of this machine.
+        # Port `port` of the IPv4 address `host`, kept as `Platform` keeps addresses. To listen, a `host` of zero stands for every address of this machine.
         def network_endpoint(host: u32, port: u16) -> Endpoint:
             Endpoint{medium: Medium.Network, network: Platform::socket_address(host, network_order(port)), local: Platform::local_address()}
 
@@ -46,9 +46,9 @@ module Sockets:
             ((port & 255) << 8) | (port >> 8)
 
         """
-        A listener at `endpoint`: over the network, on its port of every IPv4
-        address of this machine, or on a free port the system picks where the
-        port is zero; else at its path. A path where another process listens
+        A listener at `endpoint`: over the network, at its address and port, or
+        on a free port the system picks where the port is zero; else at its
+        path. A path where another process listens
         is a fault, and a file a listener that stopped left there is removed.
         """
         def listening(endpoint: Endpoint) -> i32 error[Faults::Fault]:
@@ -65,36 +65,62 @@ module Sockets:
             raise Faults::Fault.RingRefused(SystemErrors::last_error()) if found < 0
             found.u16()
 
+        # Asked while a process waits for others to join it, so that whoever wanted the group can give it up.
+        effect Interruption:
+            def requested() -> bool
+
+        # The moment `timeout` seconds from now, on the clock that only moves forward.
+        def moment_after(timeout: Seconds) -> u64:
+            monotonic_microseconds() + timeout.u64() * MICROSECONDS_PER_SECOND
+
         """
-        The next connection that reaches `listener` within `timeout` seconds,
-        set up as every connection is. A timeout is a fault that names `peer`,
-        the rank of the process expected to connect.
+        Waits until `socket` has something to read, a connection to take or a
+        hang-up to report. Where `deadline` passes first the fault names `peer`,
+        the process that was expected.
         """
-        def accepted(listener: i32, medium: Medium, timeout: Sockets::Seconds, peer: u32) -> Arrival error[Faults::Fault]:
-            try awaited(listener, timeout, peer)
+        def awaited(socket: i32, deadline: u64, peer: u32) -> void error[Faults::Fault] can Interruption:
+            try moved_by(socket, Platform::readable(), deadline, peer)
+
+        """
+        The next connection that reaches `listener` before `deadline`, set up as
+        every connection is but giving up on each read and write after
+        `patience`. A timeout is a fault that names `peer`, the rank of the
+        process expected to connect.
+        """
+        def accepted(listener: i32, medium: Medium, deadline: u64, patience: Seconds, peer: u32) -> Arrival error[Faults::Fault] can Interruption:
+            try awaited(listener, deadline, peer)
             arrival: Arrival =
                 address: mutable Platform::SocketAddress = Platform::socket_address(0, 0)
                 socket: i32 = Platform::accepted(listener, &address)
                 Arrival{socket: socket, host: address.host if medium == Medium.Network else 0}
             raise Faults::Fault.AcceptFailed(SystemErrors::last_error()) if arrival.socket < 0
-            try configured(arrival.socket, medium, timeout, peer)
+            try configured(arrival.socket, medium, patience, peer)
             arrival
+
+        # Has each read and write on `socket`, connected to the process of rank `peer`, give up after `patience`.
+        def limited(socket: i32, patience: Seconds, peer: u32) -> void error[Faults::Fault]:
+            raise Faults::Fault.SocketRefused(peer, SystemErrors::last_error()) if not Platform::timeouts_set(socket, patience) and not Liveness::stirred(socket)
 
         """
         A connection to `endpoint`, with the process of rank `peer` there. A
         refused attempt is made again every tenth of a second, since that
-        process may not listen yet, until `timeout` seconds have passed since
-        the first.
+        process may not listen yet, until `deadline`. From then on each read and
+        write gives up after `patience`.
         """
-        def connected(endpoint: Endpoint, peer: u32, timeout: Sockets::Seconds) -> i32 error[Faults::Fault] can[Thread.Sleep]:
+        def connected(endpoint: Endpoint, peer: u32, deadline: u64, patience: Seconds) -> i32 error[Faults::Fault] can[Interruption, Thread.Sleep]:
             attempt: Attempt =
-                deadline: u64 = monotonic_microseconds() + timeout.u64() * MICROSECONDS_PER_SECOND
                 while true |last: Attempt = Attempt{socket: -1, number: 0}| -> last:
-                    last <- try attempted(endpoint, peer, timeout)
+                    raise Faults::Fault.Withdrawn if Interruption.requested()
+                    last <- try attempted(endpoint, peer, deadline, patience)
                     break last if last.socket >= 0 or monotonic_microseconds() >= deadline
                     Platform::paused(RETRY_MICROSECONDS)
             raise Faults::Fault.ConnectTimedOut(peer, attempt.number) if attempt.socket < 0
             attempt.socket
+
+        # The IPv4 address of this machine that `socket`, a connection over the network, goes out from.
+        def own_address(socket: i32) -> u32:
+            address: mutable Platform::SocketAddress = Platform::socket_address(0, 0)
+            address.host if Platform::named(socket, &address) else 0
 
         # Sends the `count` bytes from address `data` to the process of rank `peer` on `socket`, however many sends that takes.
         def sent(socket: i32, peer: u32, data: uintptr, count: usize) -> void error[Faults::Fault]:
@@ -134,6 +160,7 @@ module Sockets:
         # The fault of a send or a receive that failed: a timeout where the system says the wait ran out, a closed connection where the process of rank `peer` closed its end, else `failure`.
         def transfer_fault(failure: Faults::Fault, peer: u32) -> Faults::Fault:
             return Faults::Fault.TimedOut(peer) if SystemErrors::timed_out()
+            return Faults::Fault.Silent(peer) if SystemErrors::silent(SystemErrors::last_error())
             return Faults::Fault.PeerClosed(peer) if SystemErrors::peer_gone()
             failure
 
@@ -166,6 +193,12 @@ module Sockets:
 
         const MICROSECONDS_PER_SECOND: u64 = 1000000
         const RETRY_MICROSECONDS: u64 = 100000
+        # How long one attempt to connect may take before another begins. The system waits longer and longer before it knocks again on its own.
+        const ATTEMPT_MICROSECONDS: u64 = 10000000
+        # How often a wait for others looks up to ask whether it is still wanted.
+        const GLANCE_MILLISECONDS: u64 = 100
+        # A machine that has not answered for this many seconds, or for the timeout where that is shorter, is taken for lost.
+        const LONGEST_SILENCE: u32 = 120
         """
         The room a Unix-domain socket is given for bytes on their way out and
         as many on their way in. macOS starts it at 8 KiB, which makes a large
@@ -182,7 +215,8 @@ module Sockets:
 
         # Why no listener could be bound to `endpoint`: a path another process bound first, or the system refused.
         def listen_fault(endpoint: Endpoint) -> Faults::Fault:
-            Faults::Fault.Occupied if endpoint.medium == Medium.Local and SystemErrors::address_taken() else Faults::Fault.ListenRefused(SystemErrors::last_error())
+            return Faults::Fault.Occupied if endpoint.medium == Medium.Local and SystemErrors::address_taken()
+            Faults::Fault.ForeignAddress(SystemErrors::last_error()) if SystemErrors::address_foreign() else Faults::Fault.ListenRefused(SystemErrors::last_error())
 
         # Whether a process listens at `address`, rather than having stopped and left its file there.
         def answered(address: Platform::LocalAddress) -> bool:
@@ -203,37 +237,61 @@ module Sockets:
 
         """
         Sets `socket` up as every connection of the transport is: sends and
-        receives bounded by `timeout`, and no broken-pipe signal; over the
-        network small messages are sent at once, and a Unix-domain socket gets
-        room for large ones. A connection whose other end has closed already,
+        receives bounded by `patience`, and no broken-pipe signal; over the
+        network small messages are sent at once and a machine that has gone
+        silent is noticed, and a Unix-domain socket gets room for large ones. A connection whose other end has closed already,
         which macOS will not set up, is left as it is: what was sent on it can
         still be read without waiting, and the next send reports the close. A
         socket that cannot be set up otherwise is closed.
         """
-        def configured(socket: i32, medium: Medium, timeout: Sockets::Seconds, peer: u32) -> void error[Faults::Fault]:
+        def configured(socket: i32, medium: Medium, patience: Seconds, peer: u32) -> void error[Faults::Fault]:
             failure: i32 =
                 set_up: bool =
-                    carried: bool = Platform::without_delay(socket) if medium == Medium.Network else Platform::buffers_widened(socket, LOCAL_BUFFER_BYTES)
-                    carried and Platform::timeouts_set(socket, timeout) and Platform::broken_pipes_refused(socket)
+                    carried: bool = Platform::without_delay(socket) and Liveness::confirmed_on_close(socket) and Liveness::watched_over(socket, patience if patience < LONGEST_SILENCE else LONGEST_SILENCE) if medium == Medium.Network else Platform::buffers_widened(socket, LOCAL_BUFFER_BYTES)
+                    carried and Platform::timeouts_set(socket, patience) and Platform::broken_pipes_refused(socket)
                 0 if set_up else SystemErrors::last_error()
             raise after_closing[Faults::Fault](socket, Faults::Fault.SocketRefused(peer, failure)) if failure != 0 and not Platform::hung_up(socket)
 
-        # One attempt to reach `endpoint`, where the process of rank `peer` listens, with a socket set up before it connects; a refused attempt closes its socket.
-        def attempted(endpoint: Endpoint, peer: u32, timeout: Sockets::Seconds) -> Attempt error[Faults::Fault]:
+        """
+        One attempt to reach `endpoint`, where the process of rank `peer`
+        listens, with a socket set up before it connects. An attempt that fails,
+        or that nobody answers for a while, closes its socket.
+        """
+        def attempted(endpoint: Endpoint, peer: u32, deadline: u64, patience: Seconds) -> Attempt error[Faults::Fault] can Interruption:
             created: i32 = try opened(endpoint.medium, peer)
-            try configured(created, endpoint.medium, timeout, peer)
-            reached: bool = Platform::connected(created, endpoint.network) if endpoint.medium == Medium.Network else Platform::connected_locally(created, endpoint.local)
-            Attempt{socket: created, number: 0} if reached else after_closing[Attempt](created, Attempt{socket: -1, number: SystemErrors::last_error()})
+            try configured(created, endpoint.medium, patience, peer)
+            failure: i32 =
+                if endpoint.medium == Medium.Local:
+                    0 if Platform::connected_locally(created, endpoint.local) else SystemErrors::last_error()
+                else:
+                    limit: u64 = monotonic_microseconds() + ATTEMPT_MICROSECONDS
+                    catch answered_in_time(created, endpoint.network, limit if limit < deadline else deadline, peer):
+                        number: number
+                        error fault: raise after_closing[Faults::Fault](created, fault)
+            Attempt{socket: created, number: 0} if failure == 0 else after_closing[Attempt](created, Attempt{socket: -1, number: failure})
 
-        # Waits until a connection reaches `listener`, for at most `timeout` seconds; a timeout is a fault that names `peer`.
-        def awaited(listener: i32, timeout: Sockets::Seconds, peer: u32) -> void error[Faults::Fault]:
-            ready: i32 =
-                milliseconds: i32 = Platform::milliseconds_in(timeout)
-                # A signal that interrupts the wait starts it again.
-                while true |ready: i32 = -1| -> ready:
-                    ready <-
-                        entry: mutable Platform::PollEntry = Platform::watched(listener, Platform::readable())
-                        Platform::polled_one(&entry, milliseconds)
-                    break ready if ready >= 0 or not SystemErrors::interrupted()
-            raise Faults::Fault.AcceptFailed(SystemErrors::last_error()) if ready < 0
-            raise Faults::Fault.TimedOut(peer) if ready == 0
+        # Connects `socket` to `address` before `deadline`, and leaves it waiting in each call as before: zero, or the system's number for the failure.
+        def answered_in_time(socket: i32, address: Platform::SocketAddress, deadline: u64, peer: u32) -> i32 error[Faults::Fault] can Interruption:
+            return SystemErrors::last_error() if not Platform::kept_from_waiting(socket)
+            if not Platform::connected(socket, address):
+                return SystemErrors::last_error() if not SystemErrors::connecting()
+                catch moved_by(socket, Platform::writable(), deadline, peer):
+                    _: pass
+                    Faults::Fault.TimedOut(_): return SystemErrors::silence()
+                    error fault: raise fault
+                failure: i32 = Liveness::connection_failure(socket)
+                return failure if failure != 0
+            0 if Platform::let_wait(socket) else SystemErrors::last_error()
+
+        # Waits until `socket` can move as `events` say, or fails, or `deadline` passes, which is a fault that names `peer`.
+        def moved_by(socket: i32, events: i16, deadline: u64, peer: u32) -> void error[Faults::Fault] can Interruption:
+            while true:
+                raise Faults::Fault.Withdrawn if Interruption.requested()
+                left: u64 =
+                    now: u64 = monotonic_microseconds()
+                    (deadline - now + 999) / 1000 if deadline > now else 0
+                ready: i32 =
+                    entry: mutable Platform::PollEntry = Platform::watched(socket, events)
+                    Platform::polled_one(&entry, (left if left < GLANCE_MILLISECONDS else GLANCE_MILLISECONDS).i32())
+                return if ready > 0
+                raise (Faults::Fault.TimedOut(peer) if ready == 0 else Faults::Fault.AcceptFailed(SystemErrors::last_error())) if left == 0 or (ready < 0 and not SystemErrors::interrupted())

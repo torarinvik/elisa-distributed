@@ -52,6 +52,8 @@ class MediaTest(unittest.TestCase):
         self.assertTrue(_socket_prefix("127.0.1.1", 29500))
         self.assertEqual(_socket_prefix("10.0.0.1", 29500), b"")
         self.assertEqual(_socket_prefix("192.168.1.20", 29500), b"")
+        # A machine's own name may stand for 127.0.1.1 there and for a network address on every other machine.
+        self.assertEqual(_socket_prefix(socket.gethostname(), 29500), b"")
 
     def test_the_sockets_files_are_gone_once_the_group_has_formed(self):
         port = free_port()

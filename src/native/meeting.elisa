@@ -17,27 +17,42 @@ module Meeting:
 
         """
         How a group's processes reach each other: rank 0's IPv4 address and
-        the group's port, kept as `Platform` keeps them, and the prefix of the
+        the group's port, kept as `Platform` keeps them, the prefix of the
         paths of their Unix-domain sockets, `prefix_length` bytes long, or
-        empty where they meet over the network.
+        empty where they meet over the network, and whether each process
+        listens on `everywhere`, every address of its machine, rather than only
+        on the one through which it reaches the group.
         """
         struct Point:
             host: u32
             port: u16
             prefix: Platform::LocalAddress
             prefix_length: usize
+            everywhere: bool
 
-        def point(host: u32, port: u16, prefix: view[u8]) -> Point:
+        def point(host: u32, port: u16, prefix: view[u8], everywhere: bool) -> Point:
             requires prefix.len <= LONGEST_PREFIX
-            Point{host: host, port: port, prefix: with_bytes(Platform::local_address(), 0, prefix), prefix_length: prefix.len}
+            Point{host: host, port: port, prefix: with_bytes(Platform::local_address(), 0, prefix), prefix_length: prefix.len, everywhere: everywhere}
+
+        # Whether `host` is an address that only its own machine can reach, 127.0.0.1 or another that starts with 127.
+        def is_loopback(host: u32) -> bool:
+            host & 255 == 127
+
+        # The address at which rank 0 reaches a process of its own machine: the group's, or 127.0.0.1 where rank 0 listens at all.
+        def here(point: Point) -> u32:
+            point.host if point.host != 0 else 0x0100007f
 
         # What carries the group's connections.
         def medium_of(point: Point) -> Sockets::Medium:
             Sockets::Medium.Local if point.prefix_length > 0 else Sockets::Medium.Network
 
+        # The port of rank 0 that no other group may take, at the address of the group or at every address of its machine.
+        def held(point: Point) -> Sockets::Endpoint:
+            Sockets::network_endpoint(0 if point.everywhere else point.host, point.port)
+
         # Where rank 0 listens for the other processes to join.
         def star_listener(point: Point) -> Sockets::Endpoint:
-            return Sockets::network_endpoint(0, point.port) if point.prefix_length == 0
+            return held(point) if point.prefix_length == 0
             Sockets::local_endpoint(with_text(point.prefix, point.prefix_length, "-star"))
 
         # Where the other processes reach rank 0 to join.
@@ -45,9 +60,9 @@ module Meeting:
             return Sockets::network_endpoint(point.host, point.port) if point.prefix_length == 0
             star_listener(point)
 
-        # Where the process of rank `rank` listens for its left-hand neighbour: over the network, on a port the system picks.
-        def ring_listener(point: Point, rank: u32) -> Sockets::Endpoint:
-            return Sockets::network_endpoint(0, 0) if point.prefix_length == 0
+        # Where the process of rank `rank`, whose machine the group reaches at `own`, listens for its left-hand neighbour: over the network, on a port the system picks.
+        def ring_listener(point: Point, rank: u32, own: u32) -> Sockets::Endpoint:
+            return Sockets::network_endpoint(0 if point.everywhere else own, 0) if point.prefix_length == 0
             Sockets::local_endpoint(ring_path(point, rank))
 
         # Where the left-hand neighbour reaches the process of rank `rank`: over the network, at the address and port rank 0 told it.

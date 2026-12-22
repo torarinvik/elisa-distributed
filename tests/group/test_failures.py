@@ -19,6 +19,34 @@ class JoiningTest(unittest.TestCase):
         port = free_port()
         outcomes = in_threads(2, lambda rank: ProcessGroup(rank, 2 if rank == 0 else 3, port=port, timeout=2))
         self.assertRegex(str(outcomes[0]), r"a process joined as one of 3 processes, but this group has 2")
+        self.assertRegex(str(outcomes[1]), r"rank 0 refused: a process joined as one of 3 processes")
+
+    def test_all_who_came_hear_that_others_did_not(self):
+        port = free_port()
+        outcomes = in_threads(2, lambda rank: ProcessGroup(rank, 3, port=port, timeout=1, unix_sockets=False))
+        self.assertRegex(str(outcomes[1]), r"rank 0 refused: only 1 of the 2 other processes connected")
+
+    def test_a_secret_must_be_the_same_everywhere(self):
+        secret = "a secret for these tests"
+        for other, pattern in ((None, "one process was given no secret"),
+                               ("a different secret altogether", "rank 0 refused: .* does not know the group's secret")):
+            for unix_sockets in (False, True):
+                with self.subTest(other=other, unix_sockets=unix_sockets):
+                    port = free_port()
+                    outcomes = in_threads(2, lambda rank: ProcessGroup(rank, 2, port=port, timeout=1, unix_sockets=unix_sockets,
+                                                                       secret=other if rank else secret))
+                    self.assertRegex(str(outcomes[1]), pattern)
+                    self.assertRegex(str(outcomes[0]), "turned another away: ")
+        with self.assertRaisesRegex(GroupError, "at least 16 bytes"):
+            ProcessGroup(0, 2, port=free_port(), timeout=1, secret="short")
+
+    def test_a_name_that_no_machine_has_is_reported(self):
+        with self.assertRaisesRegex(GroupError, "the name of rank 0's machine could not be looked up"):
+            ProcessGroup(1, 2, "nowhere.invalid", free_port(), timeout=1)
+
+    def test_rank_zero_does_not_listen_at_an_address_of_another_machine(self):
+        with self.assertRaisesRegex(GroupError, "this machine does not have"):
+            ProcessGroup(0, 2, "192.0.2.1", free_port(), timeout=1)
 
     def test_two_processes_cannot_claim_one_rank(self):
         """Over TCP rank 0 finds out when both greet it; on one machine the second finds the first listening at its

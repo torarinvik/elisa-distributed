@@ -1,0 +1,83 @@
+"""
+Machines' names. The system looks a name up, in its own files or by asking a
+name server, and gives the IPv4 address that a connection needs.
+"""
+
+module Hosts:
+    public:
+        # The longest name the system's lookup takes.
+        const LONGEST_NAME: usize = 255
+
+        # Whether a name was found, and its IPv4 address as `Platform` keeps addresses.
+        struct Found:
+            known: bool
+            host: u32
+
+        # The IPv4 address `name` stands for now. The system may take several seconds to answer.
+        def found(name: view[u8]) -> Found can[Unsafe.PointerCast]:
+            requires name.len <= LONGEST_NAME
+            first: uintptr = looked_up(name)
+            return Found{known: false, host: 0} if first == 0
+            host: u32 =
+                address: Platform::SocketAddress& =
+                    entry: Entry& = first.cast[Entry&] can Unsafe.PointerCast
+                    address_in(entry).cast[Platform::SocketAddress&] can Unsafe.PointerCast
+                address.host
+            released(first, Found{known: true, host: host})
+
+    private:
+        const INTERNET: i32 = 2
+        const STREAM: i32 = 1
+
+        """
+        One answer of a lookup, as C lays out `addrinfo`. Linux keeps the
+        address before the host's full name, and the other systems after it.
+        """
+        struct Entry layout(c):
+            flags: i32
+            family: i32
+            kind: i32
+            protocol: i32
+            length: u64
+            first: uintptr
+            second: uintptr
+            next: uintptr
+
+        # The first of the system's answers for `name`, which must be freed, or zero where it has none.
+        def looked_up(name: view[u8]) -> uintptr:
+            requires name.len <= LONGEST_NAME
+            first: mutable uintptr = 0
+            status: i32 =
+                text: u8[LONGEST_NAME + 1] =
+                    for index in 0..<name.len |text: u8[LONGEST_NAME + 1] = []| -> text:
+                        text[index] <- name[index]
+                wanted: Entry = Entry{flags: 0, family: INTERNET, kind: STREAM, protocol: 0, length: 0, first: 0, second: 0, next: 0}
+                look_up(&text, 0, &wanted, &first)
+            first if status == 0 else 0
+
+        # Frees the system's answers and hands on `found`, which was read from them.
+        def released(first: uintptr, found: Found) -> Found:
+            free_entries(first)
+            found
+
+        static if ELISA_TARGET_OS_LINUX:
+            def address_in(entry: Entry&) -> uintptr:
+                entry.first
+
+        static else:
+            def address_in(entry: Entry&) -> uintptr:
+                entry.second
+
+        static if ELISA_TARGET_OS_WINDOWS:
+            @callconv(winapi)
+            @link_name(getaddrinfo)
+            extern look_up(name: u8[256]&, service: uintptr, wanted: Entry&, first: mutable uintptr&) -> i32
+            @callconv(winapi)
+            @link_name(freeaddrinfo)
+            extern free_entries(first: uintptr) -> void
+
+        static else:
+            @link_name(getaddrinfo)
+            extern look_up(name: u8[256]&, service: uintptr, wanted: Entry&, first: mutable uintptr&) -> i32
+            @link_name(freeaddrinfo)
+            extern free_entries(first: uintptr) -> void

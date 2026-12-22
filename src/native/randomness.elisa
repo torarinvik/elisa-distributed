@@ -1,0 +1,29 @@
+"""Random bytes from the operating system that nobody can foresee."""
+
+module Randomness:
+    public:
+        const BYTES: usize = 16
+
+        static if ELISA_TARGET_OS_WINDOWS:
+            # Fills `bytes`, four at a time: whether the system gave them.
+            def filled(bytes: mutable u8[BYTES]&) -> bool:
+                for place in 0..<(BYTES / 4) |bytes, given: bool = true| -> given:
+                    word: mutable u32 = 0
+                    given <- given and random_word(&word) == 0
+                    for index in 0..<4.usize():
+                        bytes[4 * place + index] <- ((word >> (8 * index).u32()) & 255).u8()
+
+        static else:
+            # Fills `bytes`: whether the system gave them.
+            def filled(bytes: mutable u8[BYTES]&) -> bool:
+                fill_randomly(bytes, BYTES) == 0
+
+    private:
+        static if ELISA_TARGET_OS_WINDOWS:
+            # The C library's random numbers that are fit for secrets.
+            @link_name(rand_s)
+            extern random_word(word: mutable u32&) -> i32
+
+        static else:
+            @link_name(getentropy)
+            extern fill_randomly(bytes: mutable u8[BYTES]&, count: usize) -> i32

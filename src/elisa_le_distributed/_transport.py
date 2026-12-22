@@ -52,7 +52,8 @@ def _declared(native):
     moves, and the room for a failure's message, a view too."""
     native.elisa_group_protocol_version.argtypes = []
     native.elisa_group_protocol_version.restype = c_uint32
-    native.elisa_group_connect.argtypes = [c_uint32, *VIEW, c_uint16, *VIEW, c_uint32, *VIEW, *VIEW, *VIEW, *VIEW]
+    native.elisa_group_join.argtypes = [c_uint32, *VIEW, c_uint16, *VIEW, *VIEW, c_uint32, c_uint32, c_void_p, *VIEW,
+                                        *VIEW, *VIEW, *VIEW]
     native.elisa_group_exchange_block.argtypes = [
         c_uint32, *VIEW, *VIEW, c_uint32, c_uint32, c_size_t, c_size_t, *VIEW, *VIEW, *VIEW, *VIEW, *VIEW, *VIEW
     ]
@@ -68,8 +69,8 @@ def _declared(native):
     native.elisa_group_tree.argtypes = [c_uint32, *VIEW, *VIEW, c_uint32, c_uint32, *VIEW, *VIEW, *VIEW]
     for name in ("elisa_group_ring_sum_f32", "elisa_group_ring_sum_f64", "elisa_group_pair"):
         getattr(native, name).argtypes = [c_uint32, *VIEW, *VIEW, c_uint32, *VIEW, *VIEW, *VIEW]
-    for name in ("elisa_group_connect", "elisa_group_barrier", "elisa_group_broadcast", "elisa_group_gather",
-                 "elisa_group_all_gather", "elisa_group_star_sum_f32", "elisa_group_star_sum_f64",
+    for name in ("elisa_group_join", "elisa_group_barrier", "elisa_group_broadcast", "elisa_group_gather", "elisa_group_all_gather",
+                 "elisa_group_star_sum_f32", "elisa_group_star_sum_f64",
                  "elisa_group_ring_sum_f32", "elisa_group_ring_sum_f64", "elisa_group_pair", "elisa_group_tree"):
         getattr(native, name).restype = c_int
     return native

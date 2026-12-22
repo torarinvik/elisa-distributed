@@ -1,0 +1,136 @@
+"""
+Whether the other end of a connection is still there. An idle connection says
+nothing when its machine loses power or its network is cut, so the system is
+told to ask now and then. The numbers of the options differ between systems.
+"""
+
+module Liveness:
+    public:
+        # Whether `poll` has anything to say about `socket` now: bytes to read, a hang-up or a failure.
+        def stirred(socket: i32) -> bool:
+            entry: mutable Platform::PollEntry = Platform::watched(socket, Platform::readable())
+            Platform::polled_one(&entry, 0) > 0
+
+        # Why a connection begun on a socket that never waits failed, or zero where it stands.
+        def connection_failure(socket: i32) -> i32:
+            failure: mutable i32 = 0
+            length: mutable u32 = 4
+            failure if read_option(handle_of(socket), socket_level(), pending_error(), &failure, &length) == 0 else SystemErrors::last_error()
+
+        """
+        Has the system ask the machine at the other end of an idle `socket`
+        whether it is still there, and fail the connection once it has not
+        answered for about `seconds`: whether the system agreed. A process that
+        is only busy does not matter, since its system answers for it.
+        """
+        def watched_over(socket: i32, seconds: u32) -> bool:
+            requires seconds > 0
+            idle: i32 = (seconds / 2 if seconds > 1 else 1).i32()
+            pause: i32 = (seconds / (2 * PROBES.u32()) if seconds >= 2 * PROBES.u32() else 1).i32()
+            Platform::number_set(socket, socket_level(), keep_alive(), 1) and Platform::number_set(socket, TCP_LEVEL, probe_after(), idle) and Platform::number_set(socket, TCP_LEVEL, probe_every(), pause) and Platform::number_set(socket, TCP_LEVEL, probe_count(), PROBES)
+
+        """
+        Has closing `socket` wait a moment for the other machine to confirm what
+        was sent last: whether the system agreed. A container's network goes when
+        its process ends, and would take with it what is still on its way.
+        """
+        def confirmed_on_close(socket: i32) -> bool:
+            Platform::closing_waits(socket, linger_option(), CONFIRMATION_SECONDS)
+
+    private:
+        # How long a connection waits when it closes. One to a machine that is gone waits in vain, so this is short.
+        const CONFIRMATION_SECONDS: i32 = 2
+        const TCP_LEVEL: i32 = 6
+        # How many questions a silent machine leaves unanswered before its connection fails.
+        const PROBES: i32 = 4
+
+        static if ELISA_TARGET_OS_LINUX:
+            def socket_level() -> i32:
+                1
+
+            # SO_ERROR, SO_KEEPALIVE, TCP_KEEPIDLE, TCP_KEEPINTVL and TCP_KEEPCNT.
+            def pending_error() -> i32:
+                4
+
+            def linger_option() -> i32:
+                13
+
+            def keep_alive() -> i32:
+                9
+
+            def probe_after() -> i32:
+                4
+
+            def probe_every() -> i32:
+                5
+
+            def probe_count() -> i32:
+                6
+
+        static else:
+            def socket_level() -> i32:
+                65535
+
+            # SO_ERROR and SO_KEEPALIVE.
+            def pending_error() -> i32:
+                4103
+
+            def keep_alive() -> i32:
+                8
+
+        static if ELISA_TARGET_OS_MACOS:
+            # SO_LINGER_SEC, since SO_LINGER counts in ticks here.
+            def linger_option() -> i32:
+                4224
+
+            # TCP_KEEPALIVE, TCP_KEEPINTVL and TCP_KEEPCNT.
+            def probe_after() -> i32:
+                16
+
+            def probe_every() -> i32:
+                257
+
+            def probe_count() -> i32:
+                258
+
+        static if ELISA_TARGET_OS_FREEBSD:
+            def linger_option() -> i32:
+                128
+
+            # TCP_KEEPIDLE, TCP_KEEPINTVL and TCP_KEEPCNT.
+            def probe_after() -> i32:
+                256
+
+            def probe_every() -> i32:
+                512
+
+            def probe_count() -> i32:
+                1024
+
+        static if ELISA_TARGET_OS_WINDOWS:
+            def linger_option() -> i32:
+                128
+
+            # TCP_KEEPIDLE, TCP_KEEPINTVL and TCP_KEEPCNT, since Windows 10.
+            def probe_after() -> i32:
+                3
+
+            def probe_every() -> i32:
+                17
+
+            def probe_count() -> i32:
+                16
+
+            def handle_of(socket: i32) -> u64:
+                socket.i64().u64()
+
+            @callconv(winapi)
+            @link_name(getsockopt)
+            extern read_option(socket: u64, level: i32, option: i32, value: mutable i32&, length: mutable u32&) -> i32
+
+        static else:
+            def handle_of(socket: i32) -> i32:
+                socket
+
+            @link_name(getsockopt)
+            extern read_option(socket: i32, level: i32, option: i32, value: mutable i32&, length: mutable u32&) -> i32

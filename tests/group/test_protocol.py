@@ -2,10 +2,14 @@
 
 These tests stand in for one side of a connection with a plain TCP socket
 that speaks the documented format: little-endian numbers, a 16-byte header
-of magic, operation and length, and greetings whose bytes start with the
-sender's protocol version. The groups they meet use TCP too, as groups
-spread over several machines do.
+of magic, operation and length, greetings whose bytes start with the
+sender's protocol version, and proofs that Python's own HMAC works out. The
+groups they meet use TCP too, as groups spread over several machines do.
 """
+from __future__ import annotations
+
+import hashlib
+import hmac
 import socket
 import struct
 import time
@@ -19,8 +23,26 @@ from harness import free_port, in_threads
 MAGIC = 0x54444C45
 HEADER = struct.Struct("<IIQ")
 VERSION = struct.Struct("<I")
-HELLO = struct.Struct("<III")
-HELLO_OPERATION, WELCOME_OPERATION = 1, 2
+# Whether the group has a secret, and a nonce.
+WELCOME = struct.Struct("<I16s")
+# The rank, the group's size, the ring's port, whether the process has a secret, and a nonce.
+HELLO = struct.Struct("<IIII16s")
+HELLO_OPERATION, WELCOME_OPERATION, PROOF_OPERATION, REFUSAL_OPERATION = 1, 2, 13, 14
+JOINING, WELCOMING = 1, 2
+SECRET = "a secret for these tests"
+NONCE = bytes(range(16))
+
+
+def proof(secret: str, purpose: int, welcome: bytes, hello: tuple[int, int, int, int, bytes]) -> bytes:
+    """What shows that a process knows `secret`, as rank 0's greeting and the newcomer's ask for it."""
+    *numbers, nonce = hello
+    return hmac.new(secret.encode(), welcome + nonce + struct.pack("<5I", purpose, *numbers), hashlib.sha256).digest()
+
+
+def message(connection: socket.socket) -> tuple[int, bytes]:
+    """The operation and the bytes of the next message on `connection`."""
+    _, operation, length = HEADER.unpack(exactly(connection, HEADER.size))
+    return operation, exactly(connection, length)
 
 
 def exactly(connection, count):
@@ -53,10 +75,10 @@ def reached(port, seconds=5):
             time.sleep(.05)
 
 
-def over_tcp(rank, size, port):
+def over_tcp(rank, size, port, secret=None, timeout=5):
     """The process of rank `rank` of a group of `size` that meets over TCP, as the plain sockets standing in for
     the other side do."""
-    return ProcessGroup(rank, size, port=port, timeout=5, unix_sockets=False)
+    return ProcessGroup(rank, size, port=port, timeout=timeout, unix_sockets=False, secret=secret)
 
 
 def greeting(operation, version, payload=b""):
@@ -64,8 +86,8 @@ def greeting(operation, version, payload=b""):
 
 
 class ProtocolTest(unittest.TestCase):
-    def test_the_transport_speaks_version_two(self):
-        self.assertEqual(protocol_version(), 2)
+    def test_the_transport_speaks_version_three(self):
+        self.assertEqual(protocol_version(), 3)
 
     def test_a_library_of_another_version_is_refused(self):
         path = _transport.library_path("_transport")
@@ -78,16 +100,16 @@ class ProtocolTest(unittest.TestCase):
 
         def newcomer():
             with reached(port) as connection:
-                welcome = exactly(connection, HEADER.size + VERSION.size)
-                connection.sendall(greeting(HELLO_OPERATION, 99, HELLO.pack(1, 2, 0)))
+                welcome = exactly(connection, HEADER.size + VERSION.size + WELCOME.size)
+                connection.sendall(greeting(HELLO_OPERATION, 99, HELLO.pack(1, 2, 0, 0, NONCE)))
                 return welcome, exactly(connection, 1)
 
         outcomes = in_threads(2, lambda rank: over_tcp(0, 2, port) if rank == 0 else newcomer())
         self.assertIsInstance(outcomes[0], GroupError)
         self.assertRegex(str(outcomes[0]), r"a process speaks version 99 of the transport's protocol while this "
-                                           r"process speaks version 2")
+                                           r"process speaks version 3")
         welcome, after = outcomes[1]
-        self.assertEqual(HEADER.unpack_from(welcome), (MAGIC, WELCOME_OPERATION, VERSION.size))
+        self.assertEqual(HEADER.unpack_from(welcome), (MAGIC, WELCOME_OPERATION, VERSION.size + WELCOME.size))
         self.assertEqual(VERSION.unpack_from(welcome, HEADER.size), (protocol_version(),))
         self.assertEqual(after, b"", "rank 0 closes the connection of a process it turned away")
 
@@ -100,7 +122,7 @@ class ProtocolTest(unittest.TestCase):
                 connection, _ = listener.accept()
                 with connection:
                     hello = exactly(connection, HEADER.size + VERSION.size + HELLO.size)
-                    connection.sendall(greeting(WELCOME_OPERATION, 3))
+                    connection.sendall(greeting(WELCOME_OPERATION, 2))
                     exactly(connection, 1)
                     return hello
 
@@ -108,24 +130,73 @@ class ProtocolTest(unittest.TestCase):
         hello = outcomes[0]
         self.assertEqual(HEADER.unpack_from(hello), (MAGIC, HELLO_OPERATION, VERSION.size + HELLO.size))
         self.assertEqual(VERSION.unpack_from(hello, HEADER.size), (protocol_version(),))
-        rank, size, ring_port = HELLO.unpack_from(hello, HEADER.size + VERSION.size)
-        self.assertEqual((rank, size), (1, 2))
+        rank, size, ring_port, secured, _ = HELLO.unpack_from(hello, HEADER.size + VERSION.size)
+        self.assertEqual((rank, size, secured), (1, 2, 0))
         self.assertTrue(0 < ring_port < 65536, "the newcomer listens for its ring neighbour on a port of its own")
         self.assertIsInstance(outcomes[1], GroupError)
-        self.assertRegex(str(outcomes[1]), r"a process speaks version 3 of the transport's protocol while this "
-                                           r"process speaks version 2")
+        self.assertRegex(str(outcomes[1]), r"a process speaks version 2 of the transport's protocol while this "
+                                           r"process speaks version 3")
 
-    def test_rank_zero_turns_away_bytes_that_are_not_this_transports(self):
+    def test_rank_zero_and_a_newcomer_prove_that_they_know_the_secret(self):
+        """A process that answers with a proof under another secret, or repeats an old one, is refused."""
+        for known in (SECRET, "a different secret altogether"):
+            with self.subTest(known=known):
+                port = free_port()
+
+                def newcomer():
+                    with reached(port) as connection:
+                        _, welcome = message(connection)
+                        secured, nonce = WELCOME.unpack_from(welcome, VERSION.size)
+                        hello = (1, 2, 1, 1, NONCE)
+                        connection.sendall(greeting(HELLO_OPERATION, protocol_version(), HELLO.pack(*hello)))
+                        shown = proof(known, JOINING, nonce, hello)
+                        connection.sendall(HEADER.pack(MAGIC, PROOF_OPERATION, len(shown)) + shown)
+                        operation, answer = message(connection)
+                        return secured, operation, answer, proof(SECRET, WELCOMING, nonce, hello)
+
+                outcomes = in_threads(2, lambda rank: over_tcp(0, 2, port, SECRET, timeout=1) if rank == 0 else newcomer())
+                secured, operation, answer, expected = outcomes[1]
+                self.assertEqual(secured, 1)
+                if known == SECRET:
+                    self.assertEqual((operation, answer), (PROOF_OPERATION, expected))
+                else:
+                    self.assertEqual(operation, REFUSAL_OPERATION)
+                    self.assertRegex(str(outcomes[0]), "only 0 of the 1 other processes .* turned another away: "
+                                                       "a process that connected does not know the group's secret")
+
+    def test_a_newcomer_turns_away_a_rank_zero_that_does_not_know_the_secret(self):
         port = free_port()
 
-        def stranger():
-            with reached(port) as connection:
-                connection.sendall(b"GET / HTTP/1.1\r\nHost: example\r\n\r\n")
-                return exactly(connection, 64)
+        def fake_rank_zero():
+            with socket.create_server(("127.0.0.1", port)) as listener:
+                listener.settimeout(5)
+                connection, _ = listener.accept()
+                with connection:
+                    connection.sendall(greeting(WELCOME_OPERATION, protocol_version(), WELCOME.pack(1, NONCE)))
+                    message(connection)
+                    message(connection)
+                    connection.sendall(HEADER.pack(MAGIC, PROOF_OPERATION, 32) + bytes(32))
+                    exactly(connection, 1)
 
-        outcomes = in_threads(2, lambda rank: over_tcp(0, 2, port) if rank == 0 else stranger())
-        self.assertRegex(str(outcomes[0]), r"a process that connected sent bytes that are not a message of this "
-                                           r"transport")
+        outcomes = in_threads(2, lambda rank: fake_rank_zero() if rank == 0 else over_tcp(1, 2, port, SECRET))
+        self.assertRegex(str(outcomes[1]), "rank 0 does not know the group's secret")
+
+    def test_strangers_do_not_keep_the_group_from_forming(self):
+        """One speaks another protocol, one says nothing and one closes at once, as a check of the port does."""
+        port = free_port()
+
+        def strangers_first():
+            with reached(port) as speaking, reached(port) as silent, reached(port):
+                speaking.sendall(b"GET / HTTP/1.1\r\nHost: example\r\n\r\n")
+                silent.settimeout(5)
+                with over_tcp(1, 2, port) as group:
+                    return group.all_reduce_sum([1.0])
+
+        def host():
+            with over_tcp(0, 2, port) as group:
+                return group.all_reduce_sum([2.0])
+
+        self.assertEqual(in_threads(2, lambda rank: strangers_first() if rank else host()), [(3.0,), (3.0,)])
 
 
 if __name__ == "__main__":

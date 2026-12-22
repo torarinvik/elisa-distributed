@@ -10,8 +10,12 @@ what went wrong.
 include "std:elisacore_runtime_prelude.elisa"
 include "std:elisacore_runtime_concurrency.elisa"
 include "std:elisacore_runtime_clock.elisa"
+include "std:elisacore_runtime_atomics.elisa"
 include "./platform.elisa"
 include "./system_errors.elisa"
+include "./liveness.elisa"
+include "./randomness.elisa"
+include "./hosts.elisa"
 include "./faults.elisa"
 include "./memory.elisa"
 include "./sockets.elisa"
@@ -19,6 +23,8 @@ include "./meeting.elisa"
 include "./exchange.elisa"
 include "./address.elisa"
 include "./wire.elisa"
+include "./refusals.elisa"
+include "./authentication.elisa"
 include "./messages.elisa"
 include "./ring.elisa"
 include "./rendezvous.elisa"
@@ -31,28 +37,48 @@ module Group:
     public:
         """
         Connects this process, of rank `rank`, to a group whose size is the
-        length of `sockets`, where rank 0 listens on `port` at `address`, an
-        IPv4 address such as 10.0.0.1. Where every process runs on this
-        machine, `local` starts the paths of the Unix-domain sockets the
-        processes meet through instead, such as /tmp/elisa-501-29500; where
-        it is empty they meet over TCP. `ring` holds the two ring
-        connections, and `places` one number per process, where rank 0 notes
-        the ring's ports. Every wait ends within `timeout` seconds: for the
-        other processes to connect, and later for each message. On failure
-        the caller closes whatever `sockets` and `ring` hold.
+        length of `sockets`, where rank 0 listens on `port` at `address`, the
+        name of its machine or an IPv4 address such as 10.0.0.1. Where every
+        process runs on this machine, `local` starts the paths of the
+        Unix-domain sockets the processes meet through instead, such as
+        /tmp/elisa-501-29500; where it is empty they meet over TCP. `ring` holds
+        the two ring connections, and `places` one number per process, where
+        rank 0 notes the ring's ports.
+
+        `secret`, of 16 bytes or more, is the same on every process, and only
+        processes that know it can join. Where it is empty, anyone who can
+        reach the group's port can. Each process then listens only at the
+        address through which it reaches the group, rank 0 at `address`. With a
+        secret, or where `everywhere` is not nought, each listens at every
+        address of its machine.
+
+        Each stage ends within `timeout` seconds: finding rank 0, waiting for
+        all others, connecting to the neighbours, and later each message. A
+        caller that no longer wants the group stores a nonzero value where
+        `cancelled` points, from any thread, unless that is null. On failure the
+        caller closes whatever `sockets` and `ring` hold.
         """
-        def connect(rank: u32, address: view[u8], port: u16, local: view[u8], timeout: u32, sockets: mutable view[i32], ring: mutable view[i32], places: mutable view[u64], message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Thread.Sleep]:
+        def join(rank: u32, address: view[u8], port: u16, local: view[u8], secret: view[u8], everywhere: u32, timeout: u32, cancelled: u32&?, sockets: mutable view[i32], ring: mutable view[i32], places: mutable view[u64], message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Thread.Sleep, Abort.Panic]:
             return Messages::refusal(message, "a group has at least one process, and this process's rank must be below its size") if sockets.len == 0 or rank.usize() >= sockets.len
             return Messages::refusal(message, "the ring needs room for two connections, and rank 0 room for one ring port per process") if ring.len != Rendezvous::RING_LINKS or places.len != sockets.len
             return Messages::refusal(message, "the port of rank 0 must not be zero") if port == 0
             return Messages::refusal(message, "the timeout must be at least one second") if timeout == 0
-            parsed: Address::Parsed = Address::parsed(address)
-            return Messages::refusal(message, "the address of rank 0 must be an IPv4 address such as 10.0.0.1") if not parsed.valid
+            return Messages::refusal(message, "the address of rank 0 must be the name of its machine or an IPv4 address such as 10.0.0.1") if address.len == 0 or address.len > Hosts::LONGEST_NAME
+            return Messages::refusal(message, "a group's secret must have at least 16 bytes") if secret.len > 0 and secret.len < Authentication::SHORTEST_SECRET
             return Messages::refusal(message, "the paths of the group's Unix-domain sockets must start with at most 87 bytes") if local.len > Meeting::LONGEST_PREFIX
             return Messages::refusal(message, "the system's sockets would not start") if not Platform::sockets_started()
-            catch Rendezvous::joined(rank, Meeting::point(parsed.host, port, local), timeout, sockets, ring, places):
-                value: SUCCEEDED
-                error fault: Messages::failure(message, fault)
+            for position in 0..<sockets.len |sockets|:
+                sockets[position] <- -1
+            for position in 0..<ring.len |ring|:
+                ring[position] <- -1
+            can Sockets::Interruption with Wanted(cancelled):
+                catch met(rank, address, port, local, secret, everywhere != 0 or secret.len > 0, timeout, sockets, ring, places):
+                    value: SUCCEEDED
+                    error fault: Messages::failure(message, fault)
+
+        # As `join`, for a group without a secret whose processes listen only where the group needs them to.
+        def connect(rank: u32, address: view[u8], port: u16, local: view[u8], timeout: u32, sockets: mutable view[i32], ring: mutable view[i32], places: mutable view[u64], message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Thread.Sleep, Abort.Panic]:
+            join(rank, address, port, local, address[0:0], 0, timeout, null, sockets, ring, places, message)
 
         # Closes every socket `sockets` holds and marks it closed.
         def close(sockets: mutable view[i32]) -> void:
@@ -205,6 +231,61 @@ module Group:
             try Exchange::exchanged(outgoing, arriving, milliseconds)
 
         const SUCCEEDED: i32 = 1
+
+        # Whoever wants the group may store a nonzero value where `cancelled` points once it no longer does.
+        handler static Wanted(cancelled: u32&?) for Sockets::Interruption:
+            def requested() -> bool:
+                place: u32& = get cancelled else return false
+                (load[u32](place.cast[AtomicSlot[u32]&], MemoryOrder.Acquire) != 0) can Atomics.Load, Unsafe.PointerCast
+
+        # Finds rank 0's machine and joins the group there.
+        def met(rank: u32, address: view[u8], port: u16, local: view[u8], secret: view[u8], everywhere: bool, timeout: u32, sockets: mutable view[i32], ring: mutable view[i32], places: mutable view[u64]) -> void error[Faults::Fault] can[Sockets::Interruption, Unsafe.PointerCast, Thread.Sleep, Abort.Panic]:
+            requires timeout > 0
+            return if sockets.len == 1
+            deadline: u64 = Sockets::moment_after(timeout)
+            point: Meeting::Point = try (own_point(address, port, local, everywhere, deadline) if rank == 0 else reached_point(address, Meeting::point(0, port, local, everywhere), deadline, timeout, sockets))
+            try Rendezvous::joined(rank, Rendezvous::Invitation{point: point, secret: secret, deadline: deadline, timeout: timeout}, sockets, ring, places)
+
+        # Where rank 0 listens. It needs no address to listen at all of its machine's.
+        def own_point(address: view[u8], port: u16, local: view[u8], everywhere: bool, deadline: u64) -> Meeting::Point error[Faults::Fault] can[Sockets::Interruption, Unsafe.PointerCast, Thread.Sleep]:
+            requires local.len <= Meeting::LONGEST_PREFIX
+            Meeting::point(0 if everywhere else try host_of(address, deadline), port, local, everywhere)
+
+        # Connects to rank 0, leaves the connection in `sockets`, and returns `point` with the address where rank 0 was found. A
+        # machine that starts again may come back with another address, so its name is looked up anew every few seconds.
+        def reached_point(address: view[u8], point: Meeting::Point, deadline: u64, timeout: Sockets::Seconds, sockets: mutable view[i32]) -> Meeting::Point error[Faults::Fault] can[Sockets::Interruption, Unsafe.PointerCast, Thread.Sleep]:
+            while true |sockets|:
+                named: Meeting::Point = Meeting::Point{..point, host: try host_of(address, deadline)}
+                sockets[0] <- try reached_for_now(Meeting::star(named), deadline, timeout)
+                return named if sockets[0] >= 0
+
+        # Tries for a few seconds to connect to rank 0 at `star`: the connection, or -1 where there is time to try again before `deadline`.
+        def reached_for_now(star: Sockets::Endpoint, deadline: u64, timeout: Sockets::Seconds) -> i32 error[Faults::Fault] can[Sockets::Interruption, Thread.Sleep]:
+            requires timeout > 0
+            sooner: u64 = Sockets::moment_after(LOOKUP_SECONDS)
+            return try Sockets::connected(star, 0, deadline, timeout) if sooner >= deadline
+            catch Sockets::connected(star, 0, sooner, timeout):
+                socket: socket
+                Faults::Fault.ConnectTimedOut(_, _): -1
+                error fault: raise fault
+
+        # The IPv4 address that `address` writes or names. A name may become known only once its machine has started, so it is looked up again until `deadline`.
+        def host_of(address: view[u8], deadline: u64) -> u32 error[Faults::Fault] can[Sockets::Interruption, Unsafe.PointerCast, Thread.Sleep]:
+            _ =
+                written: Address::Parsed = Address::parsed(address)
+                return written.host if written.valid
+            while true:
+                raise Faults::Fault.Withdrawn if Sockets::Interruption.requested()
+                _ =
+                    found: Hosts::Found = Hosts::found(address)
+                    return found.host if found.known
+                raise Faults::Fault.UnknownHost if monotonic_microseconds() >= deadline
+                Platform::paused(LOOKUP_MICROSECONDS)
+
+        # How long to try the address that a name stood for before the name is looked up again.
+        const LOOKUP_SECONDS: u32 = 5
+        # The pause between two lookups of a name nobody knows yet.
+        const LOOKUP_MICROSECONDS: u64 = 500000
         const NOT_CONNECTED: sview = "the group is not connected, or has been closed"
         const LENGTHS_MISFIT: sview = "lengths must hold one length per process, this process's own the length of its bytes, and the gathered bytes must have room for all of them"
 
@@ -242,6 +323,7 @@ module Group:
 export fn elisa_distributed_abi_version() -> u32 = Group::abi_version
 export fn elisa_group_protocol_version() -> u32 = Group::protocol_version
 export fn elisa_group_connect(rank: u32, address: view[u8], port: u16, local: view[u8], timeout: u32, sockets: mutable view[i32], ring: mutable view[i32], places: mutable view[u64], message: mutable view[u8]) -> i32 = Group::connect
+export fn elisa_group_join(rank: u32, address: view[u8], port: u16, local: view[u8], secret: view[u8], everywhere: u32, timeout: u32, cancelled: u32&?, sockets: mutable view[i32], ring: mutable view[i32], places: mutable view[u64], message: mutable view[u8]) -> i32 = Group::join
 export fn elisa_group_close(sockets: mutable view[i32]) -> void = Group::close
 export fn elisa_group_barrier(rank: u32, sockets: view[i32], timeout: u32, message: mutable view[u8]) -> i32 = Group::barrier
 export fn elisa_group_broadcast(rank: u32, sockets: view[i32], root: u32, values: mutable view[u8], message: mutable view[u8]) -> i32 = Group::broadcast

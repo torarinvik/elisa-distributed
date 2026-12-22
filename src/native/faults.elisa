@@ -25,8 +25,17 @@ module Faults:
             Occupied
             # A process could not take a connection that arrived.
             AcceptFailed(number: i32)
-            # Fewer processes connected to rank 0 than the group has before the timeout: how many were expected, and how many came.
-            AcceptTimedOut(expected: u64, found: u64)
+            # Fewer processes connected to rank 0 than the group has before the timeout: how many were expected, how
+            # many came, and why rank 0 turned the last other one away, in the numbers of `Refusals::Reason`.
+            AcceptTimedOut(expected: u64, found: u64, code: u64, first: u64, second: u64)
+            # Rank 0 cannot listen at the address it was given, which this machine does not have.
+            ForeignAddress(number: i32)
+            # Rank 0 turned this process away or gave the group up, for a reason in the numbers of `Refusals::Reason`.
+            TurnedAway(code: u64, first: u64, second: u64)
+            # The caller no longer wants the group.
+            Withdrawn
+            # No machine has the name that rank 0's address gives.
+            UnknownHost
             # A process could not be reached before the timeout.
             ConnectTimedOut(peer: u32, number: i32)
             # Bytes could not be sent to a process, or received from it.
@@ -34,6 +43,8 @@ module Faults:
             ReceiveFailed(peer: u32, number: i32)
             # A process sent nothing, or took nothing, before the timeout.
             TimedOut(peer: u32)
+            # The machine a process runs on, or the network to it, stopped answering.
+            Silent(peer: u32)
             # A process closed its connection, usually because it stopped.
             PeerClosed(peer: u32)
             # What arrived is not a message of this transport.
@@ -48,5 +59,10 @@ module Faults:
             RankTakenTwice(rank: u64)
             # A process that connected speaks another version of the transport's protocol.
             WrongVersion(expected: u64, found: u64)
-            # The process that connected from the left on the ring is not this process's left-hand neighbour.
-            WrongNeighbour(expected: u64, found: u64)
+            # A process could not show that it knows the group's secret.
+            WrongSecret(peer: u32)
+            # Only one of two processes was given a secret: the other one, or this one.
+            SecretMissing
+            SecretUnexpected
+            # The system gave no random bytes to tell connections apart by.
+            NoRandomness(number: i32)
