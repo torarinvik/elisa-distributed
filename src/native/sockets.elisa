@@ -57,11 +57,11 @@ module Sockets:
             raise after_closing[Faults::Fault](created, listen_fault(endpoint)) if not bound_to(created, endpoint)
             created
 
-        # Whether a process could listen on `port` of every IPv4 address of this machine now.
+        # Whether a process could listen on `port` of 127.0.0.1 now.
         def unused(port: u16) -> bool:
             return false if not Platform::sockets_started()
             probe: i32 = Platform::socket_opened()
-            after_closing[bool](probe, probe >= 0 and Platform::address_reused(probe) and Platform::bound(probe, network_endpoint(0, port).network) and Platform::free_to_listen(probe))
+            after_closing[bool](probe, probe >= 0 and Platform::address_reused(probe) and Platform::bound(probe, network_endpoint(LOOPBACK, port).network) and Platform::free_to_listen(probe))
 
         # The port `listener` listens on, which the system picked where it was asked for port zero.
         def port_of(listener: i32) -> u16 error[Faults::Fault]:
@@ -197,6 +197,8 @@ module Sockets:
             socket: i32
             number: i32
 
+        # 127.0.0.1, as `Platform` keeps addresses.
+        const LOOPBACK: u32 = 0x0100007f
         const MICROSECONDS_PER_SECOND: u64 = 1000000
         const RETRY_MICROSECONDS: u64 = 100000
         # How long one attempt to connect may take before another begins. The system waits longer and longer before it knocks again on its own.
