@@ -1,0 +1,45 @@
+"""
+One ridge fit from the learners of a group. Elisa Learn owns the learner and
+the merge. This file owns what the processes send each other.
+"""
+
+module RidgeFit:
+    private:
+        # A sent state is a learner's cells and then its observations, which an f64 holds exactly.
+        handler static Learners(learner: RidgeLearner) for Contribution:
+            def state(output: mutable view[f64]) -> void:
+                for index, value in learner.cells.enumerate() |output|:
+                    output[index] <- value
+                output[learner.cells.len] <- learner.counts[2].f64()
+
+            def merge(arrived: mutable view[f64]) -> bool:
+                can Memory.Allocate, Abort.Panic:
+                    size = learner.cells.len
+                    counts: mutable u64[5] = [learner.counts[0], learner.counts[1], arrived[size].u64(), 0, 0]
+                    catch RidgeLearners::merge(learner, RidgeLearner{counts: counts[:], cells: arrived[0:size]}):
+                        _: true
+                        error _: false
+
+        def solved(learner: RidgeLearner) -> bool can[Memory.Allocate, Abort.Panic]:
+            catch RidgeLearners::solve(learner):
+                _: true
+                error _: false
+
+        def described(learner: RidgeLearner, identity: view[u8]) -> darray[u8] can[Memory.Allocate, Abort.Panic]:
+            manifest: mutable darray[u8] = [byte for byte in identity]
+            for count in learner.counts[0:2] |manifest|:
+                for place in 0..<8 |manifest|:
+                    manifest <- manifest.push(((count >> (8 * place).u64()) & 255).u8())
+            manifest
+
+    public:
+        # Every process passes the learner it taught its own rows, each from an equal share
+        # of one prior. IDENTITY names the prior and whatever else must be the same
+        # everywhere. Only rank 0's learner ends as the solved whole.
+        def fit(seat: StateReduction::Seat, learner: RidgeLearner, identity: view[u8]) -> void error[ReductionError] can[Withdrawal, Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            _ =
+                manifest = described(learner, identity)
+                try StateReduction::agreed(seat, manifest[:])
+            can Contribution with Learners(learner):
+                try StateReduction::reduced(seat, learner.cells.len + 1)
+            try StateReduction::voted(seat, seat.rank != 0 or solved(learner))

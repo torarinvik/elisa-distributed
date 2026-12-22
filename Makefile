@@ -7,7 +7,7 @@ CORE ?= ../elisa-learn
 # Links the transports `make cross` builds for other systems: zig carries every system's C library.
 ZIG ?= zig
 
-NATIVE_SOURCES := $(filter-out src/native/ridge.elisa,$(wildcard src/native/*.elisa))
+NATIVE_SOURCES := $(filter-out src/native/ridge.elisa src/native/ridge_train.elisa,$(wildcard src/native/*.elisa))
 # Python loads the transport with ctypes: a .dylib on macOS, a .dll on Windows and a .so elsewhere.
 ifeq ($(OS),Windows_NT)
   EXTENSION := .dll
@@ -60,6 +60,35 @@ build/cross/big-endian.log: $(NATIVE_SOURCES)
 .PHONY: clean
 clean:
 	rm -rf build src/elisa_le_distributed/_transport.dylib src/elisa_le_distributed/_transport.so src/elisa_le_distributed/_transport.dll $(RIDGE_MODULE)
+
+# The C header of the transport, and a trainer that needs neither Python nor any other program.
+FITTING_SOURCES := src/native/ridge_train.elisa $(wildcard src/native/fitting/*.elisa) $(NATIVE_SOURCES) $(wildcard $(CORE)/src/estimation/ridge_*.elisa) $(CORE)/src/estimation/square_root_ridge.elisa $(CORE)/src/estimation/linear.elisa
+# Lists the libraries a program needs.
+LINKED := $(if $(filter Darwin,$(shell uname -s 2>/dev/null)),otool -L,ldd)
+
+.PHONY: native test-native
+native: build/ridge_train build/elisa_group.h
+
+build/ridge_train: $(FITTING_SOURCES)
+	mkdir -p build
+	"$(ELISAC)" -Wnever-leak=strict -fstrict-fp -O2 -I "$(CORE)/src" -emit exe -o "$@" "$<"
+
+build/elisa_group.h: $(NATIVE_SOURCES)
+	mkdir -p build
+	"$(ELISAC)" -emit header -o "$@" src/native/group.elisa
+
+build/group_consumer: tests/native/group_consumer.c build/transport.o build/elisa_group.h
+	$(CC) -Wall -Wextra -Werror -O2 -Ibuild -o "$@" "$<" build/transport.o
+
+# `make test-native PYTHON=` runs what needs no Python: a C group, and a trainer whose results agree with themselves.
+test-native: native build/group_consumer
+	./build/group_consumer
+	for file in build/ridge_train build/group_consumer; do \
+		$(LINKED) "$$file" > build/linked || exit 1; \
+		if grep -i 'libpython\|Python\.framework' build/linked; then echo "$$file needs Python" >&2; exit 1; fi; \
+	done
+	if [ -n "$(PYTHON)" ]; then $(MAKE) ridge && $(MAKE) -C "$(CORE)" library && \
+		PYTHONPATH="src:tests:$(CORE)/src" "$(PYTHON)" -m unittest native.test_ridge_train -v; fi
 
 # Optional Learn-backed reduction for independently accumulated ridge states.
 RIDGE_MODULE := src/elisa_le_distributed/_ridge$(if $(filter Windows_NT,$(OS)),.pyd,.so)

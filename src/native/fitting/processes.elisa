@@ -1,0 +1,75 @@
+"""Worker processes on this machine: start one per rank, and wait until all have ended."""
+
+@link_name("fork")
+extern process_fork() -> i32
+@link_name("getppid")
+extern process_parent() -> i32
+@link_name("getpid")
+extern process_own() -> i32
+@link_name("_exit")
+extern process_leave(status: i32) -> void
+@link_name("waitpid")
+extern process_wait(process: i32, status: mutable i32&, options: i32) -> i32 can[Blocking.IO]
+@link_name("kill")
+extern process_signal(process: i32, signal: i32) -> i32
+
+error ProcessError:
+    # The system would not start another process.
+    Start
+    # A process was killed, or lost touch with the others. Another try may succeed.
+    Lost
+    # A process refused its work, as it would again.
+    Refused
+
+module Processes:
+    private:
+        const Terminate: i32 = 15
+
+        # A process that ended by itself with a status of its own, other than `TryAgain`.
+        def refused(status: i32) -> bool:
+            (status & 127) == 0 and ((status >> 8) & 255) != TryAgain
+
+        def stopped(workers: view[i32]) -> void can[Blocking.IO]:
+            for worker in workers:
+                if worker > 0:
+                    _ = process_signal(worker, Terminate)
+            for worker in workers:
+                if worker > 0:
+                    status: mutable i32 = 0
+                    _ = process_wait(worker, &status, 0)
+
+        # Wait for all. When one fails, stop the others.
+        def finished(workers: mutable view[i32]) -> void error[ProcessError] can[Blocking.IO]:
+            for _ in 0..<workers.len |workers|:
+                status: mutable i32 = 0
+                ended = process_wait(-1, &status, 0)
+                for rank, worker in workers.enumerate() |workers|:
+                    workers[rank] <- 0 if worker == ended
+                if ended < 0 or status != 0:
+                    stopped(workers)
+                    raise (ProcessError.Refused if ended > 0 and refused(status) else ProcessError.Lost)
+
+        # The new worker's number, or less than nought. The worker itself never returns.
+        def begun(rank: u32, parent: i32) -> i32 can[Work]:
+            started = process_fork()
+            process_leave(Work.run(rank, parent)) if started == 0
+            started
+
+    public:
+        # The exit status of a worker whose part may succeed another time.
+        const TryAgain: i32 = 2
+
+        # What a worker process does with its rank. The answer is its exit status.
+        effect Work:
+            def run(rank: u32, parent: i32) -> i32
+
+        # Run one worker per rank until every one of them has succeeded.
+        def together(size: u32) -> void error[ProcessError] can[Work, Blocking.IO, Memory.Allocate, Abort.Panic]:
+            workers: mutable darray[i32] = [0 for _ in 0..<size.usize()]
+            for rank in 0..<size |workers|:
+                started = begun(rank, process_own())
+                if started < 0:
+                    stopped(workers[:])
+                    raise ProcessError.Start
+                workers[rank.usize()] <- started
+            try finished(workers[:])

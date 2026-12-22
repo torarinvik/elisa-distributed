@@ -1,0 +1,60 @@
+"""
+A file of training rows: the magic `ELROWS01`, then the width, the outputs and
+the number of rows as 64-bit integers, then each row's features and responses
+as 64-bit floats, all least significant byte first.
+"""
+
+error RowsError:
+    Storage
+    Format
+
+struct RowsHeader:
+    width: usize
+    outputs: usize
+    rows: usize
+
+module Rows:
+    private:
+        const HeaderBytes: usize = 32
+
+        def word(bytes: view[u8], start: usize) -> u64 can[Abort.Panic]:
+            (value | (byte.u64() << (8 * offset).u64()) for offset, byte in bytes[start:start + 8].enumerate() with value: u64 = 0)
+
+        # The numbers behind the magic.
+        def words(stream: void&) -> u64[3] error[RowsError] can[Blocking.IO, Abort.Panic, Unsafe.PointerCast]:
+            bytes: mutable u8[HeaderBytes] = []
+            raise RowsError.Format if fread((&bytes[0]).cast[mutable void&], 1, HeaderBytes, stream) != HeaderBytes
+            _ =
+                magic: sview = "ELROWS01"
+                raise RowsError.Format if any index, byte in bytes[0:8].enumerate() where byte != magic[index]
+            [word(bytes[:], 8), word(bytes[:], 16), word(bytes[:], 24)]
+
+        def shape(sizes: u64[3], payload: u64) -> RowsHeader error[RowsError]:
+            raise RowsError.Format if sizes[0] == 0 or sizes[1] == 0 or sizes[0] > 0xffffffff or sizes[1] > 0xffffffff
+            _ =
+                stride = 8 * (sizes[0] + sizes[1])
+                raise RowsError.Format if payload % stride != 0 or payload / stride != sizes[2]
+            RowsHeader{width: sizes[0].usize(), outputs: sizes[1].usize(), rows: sizes[2].usize()}
+
+    public:
+        # Read the header and check that the file holds exactly the rows it promises.
+        def header(stream: void&) -> RowsHeader error[RowsError] can[Blocking.IO, Abort.Panic, Unsafe.PointerCast]:
+            raise RowsError.Storage if fseek(stream, 0, FILEIO_SEEK_END) != 0
+            payload: u64 =
+                size = ftell(stream)
+                raise RowsError.Storage if size < 0 or fseek(stream, 0, FILEIO_SEEK_SET) != 0
+                raise RowsError.Format if size < HeaderBytes.isize()
+                size.u64() - HeaderBytes.u64()
+            try shape(try words(stream), payload)
+
+        # Fill the two arrays with the rows from FIRST on, as many as the arrays hold.
+        def read(stream: void&, shape: RowsHeader, first: usize, features: mutable view[f64], responses: mutable view[f64]) -> void error[RowsError] can[Blocking.IO, Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            columns = shape.width + shape.outputs
+            raise RowsError.Storage if fseek(stream, (HeaderBytes + 8 * columns * first).isize(), FILEIO_SEEK_SET) != 0
+            row: mutable darray[f64] = [0.0 for _ in 0..<columns]
+            for index in 0..<(features.len / shape.width) |row, features, responses|:
+                raise RowsError.Storage if fread((&row[0]).cast[mutable void&], 8, columns, stream) != columns
+                for column in 0..<shape.width |features|:
+                    features[index * shape.width + column] <- row[column]
+                for output in 0..<shape.outputs |responses|:
+                    responses[index * shape.outputs + output] <- row[shape.width + output]

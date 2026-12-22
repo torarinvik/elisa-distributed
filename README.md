@@ -207,6 +207,47 @@ anew. `train_blocks` needs a GPU on every process, as in the core library.
 python3 -m elisa_le_distributed.launch --processes 2 examples/data_parallel.py --device metal
 ```
 
+## Train a ridge model without Python
+
+`build/ridge_train` trains a ridge model on several processes of one Mac or
+Linux machine. It is written in Elisa, starts and watches its own processes,
+and needs only the system's C library.
+
+```sh
+make native CORE=../elisa-learn
+build/ridge_train rows.bin model.ridge --penalty 0.5 --processes 4
+```
+
+Each process learns an equal run of the rows. The processes then merge what
+they learned along a fixed tree, and rank 0 writes `model.ridge`, a checkpoint
+that [Elisa Learn's library](https://github.com/torarinvik/elisa-learn/blob/main/docs/library.md)
+loads from Elisa, C or Python.
+
+| Option | Meaning |
+| --- | --- |
+| `--penalty P` | The ridge penalty, above zero. Required. |
+| `--processes N` | How many processes to start. 1 by default. |
+| `--save-every ROWS` | How many rows a process learns before it saves its part again. 65536 by default. |
+| `--retries R` | How often to start again after losing a process. 2 by default. |
+| `--resume` | Start from the parts an interrupted command left beside the checkpoint. The rows must be the same. |
+| `--timeout SECONDS` | How long the processes wait for each other. 3600 by default. |
+
+When a process is killed, the others stop and all start again from the parts
+they had saved. The checkpoint has the same bytes as one from an undisturbed
+run with the same number of processes. Another number of processes gives the
+same model apart from rounding. If the command itself is killed, its processes
+notice and stop.
+
+The rows file starts with the letters `ELROWS01`. Then come the number of
+features, of responses and of rows, as 64-bit integers, and then each row's
+features and responses as 64-bit floats, all least significant byte first.
+
+`make test-native` checks the trainer against Python's fit, kills some of its
+processes and runs a C program on the transport's generated header,
+`build/elisa_group.h`. With `PYTHON=` it runs only what needs no Python.
+The trainer runs on one machine. Fits across machines still use
+`ridge.fit` from Python, described next.
+
 ## Fit a square-root ridge model
 
 Build the transport with `make` and the optional FP64 reduction with

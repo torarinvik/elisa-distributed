@@ -71,7 +71,7 @@ module Platform:
 
         # Removes the file that a Unix-domain socket bound at `address` leaves behind, where there is one.
         def removed(address: LocalAddress) -> void:
-            _ = remove_file(&address.path)
+            _ = remove_name(&address.path)
 
         # Gives `socket` room for `bytes` on their way out and as many on their way in, as far as the system allows.
         def buffers_widened(socket: i32, bytes: i32) -> bool:
@@ -333,7 +333,7 @@ module Platform:
             extern connect_local(socket: u64, address: LocalAddress&, length: AddressLength) -> i32
             # The C library's removal of a file by its path.
             @link_name(_unlink)
-            extern remove_file(path: u8[104]&) -> i32
+            extern remove_name(path: u8[104]&) -> i32
             @callconv(winapi)
             @link_name(getsockname)
             extern socket_name(socket: u64, address: mutable SocketAddress&, length: mutable AddressLength&) -> i32
@@ -408,7 +408,7 @@ module Platform:
             @link_name(connect)
             extern connect_local(socket: i32, address: LocalAddress&, length: u32) -> i32
             @link_name(unlink)
-            extern remove_file(path: u8[104]&) -> i32
+            extern remove_name(path: u8[104]&) -> i32
             @link_name(getsockname)
             extern socket_name(socket: i32, address: mutable SocketAddress&, length: mutable u32&) -> i32
             @link_name(close)

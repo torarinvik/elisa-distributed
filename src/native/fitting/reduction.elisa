@@ -1,0 +1,83 @@
+"""
+One state from every process's own, merged along a fixed binary tree of
+ranks. How two states merge is the caller's business: this file moves the
+bytes, keeps the order the same on every run, and lets the processes agree
+before and after each step. Rank 0 ends with the whole.
+
+No process returns a result that another has refused. Every process must make
+the same calls in the same order.
+"""
+
+error ReductionError:
+    # A process left, or did not answer in time.
+    Transport
+    # The processes were given different work, or one of them could not do its part.
+    Refused
+    # A process withdrew.
+    Cancelled
+
+effect Contribution:
+    # Fill the lent buffer with this process's own state as it is now.
+    def state(output: mutable view[f64]) -> void
+    # Add a state that has arrived to this process's own. False makes every process refuse.
+    def merge(arrived: mutable view[f64]) -> bool
+
+# Asked between the steps, so that any process can withdraw them all.
+effect Withdrawal:
+    def requested() -> bool
+
+module StateReduction:
+    public:
+        # A process's place in a group that `Group::connect` made, which keeps lending its connections.
+        struct Seat:
+            rank: u32
+            timeout: u32
+            sockets: view[i32]
+            ring: view[i32]
+
+        # Ask every process how its part went, and stop them all if one failed or withdrew.
+        def voted(seat: Seat, done: bool) -> void error[ReductionError] can[Withdrawal, Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            verdicts =
+                own: u8[1] = [Failed if not done else (Withdrawn if Withdrawal.requested() else Fine)]
+                try collected(seat, own[:])
+            raise ReductionError.Refused if any verdict in verdicts where verdict == Failed
+            raise ReductionError.Cancelled if any verdict in verdicts where verdict == Withdrawn
+
+        # Refuse unless every process describes the same work.
+        def agreed(seat: Seat, manifest: view[u8]) -> void error[ReductionError] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            digest = Sha256::digest(manifest)
+            digests = try collected(seat, digest[:])
+            raise ReductionError.Refused if any index, byte in digests.enumerate() where byte != digest[index % digest[:].len]
+
+        # Merge states of COUNT numbers towards rank 0.
+        def reduced(seat: Seat, count: usize) -> void error[ReductionError] can[Contribution, Withdrawal, Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            local: mutable darray[f64] = [0.0 for _ in 0..<count]
+            arrived: mutable darray[f64] = [0.0 for _ in 0..<count]
+            while stride < seat.sockets.len |stride: mutable usize = 1, local, arrived|:
+                Contribution.state(local[:])
+                try moved(seat, stride.u32(), local[:], arrived[:])
+                try voted(seat, not receives(seat, stride) or Contribution.merge(arrived[:]))
+                break if stride >= seat.sockets.len - stride
+                stride <- 2 * stride
+
+    private:
+        const Fine: u8 = 0
+        const Failed: u8 = 1
+        const Withdrawn: u8 = 2
+
+        # Whether a state arrives here when each process passes its own STRIDE ranks down.
+        def receives(seat: Seat, stride: usize) -> bool:
+            seat.rank.usize() % (2 * stride) == 0 and stride < seat.sockets.len - seat.rank.usize()
+
+        # The same number of bytes from every process, in rank order.
+        def collected(seat: Seat, own: view[u8]) -> darray[u8] error[ReductionError] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            gathered: mutable darray[u8] = [0.u8() for _ in 0..<(own.len * seat.sockets.len)]
+            _ = |gathered|
+                lengths: darray[u64] = [own.len.u64() for _ in seat.sockets]
+                message: mutable u8[256] = []
+                raise ReductionError.Transport if Group::all_gather(seat.rank, seat.sockets, seat.timeout, own, gathered[:], lengths[:], message[:]) == 0
+            gathered
+
+        def moved(seat: Seat, stride: u32, local: view[f64], incoming: mutable view[f64]) -> void error[ReductionError] can[Unsafe.PointerCast]:
+            message: mutable u8[256] = []
+            raise ReductionError.Transport if Group::tree(seat.rank, seat.sockets, seat.ring, seat.timeout, stride, local, incoming, message[:]) == 0

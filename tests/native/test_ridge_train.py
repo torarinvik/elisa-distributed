@@ -1,0 +1,163 @@
+"""The native trainer: agreement with Python's fit, lost workers, interruption and refusal. Run `make test-native`."""
+
+import os
+import signal
+import struct
+import subprocess
+import tempfile
+import threading
+import unittest
+from array import array
+from pathlib import Path
+
+from elisa_learn.estimation import RidgeLearner
+from elisa_learn.estimation._ridge_learner import _library
+from harness import REPOSITORY, TIMEOUT, launched
+
+from elisa_le_distributed import ProcessGroup
+from elisa_le_distributed.ridge import RidgePlan, _ridge, fit
+
+PROGRAM = REPOSITORY / "build" / "ridge_train"
+
+
+def built() -> bool:
+    try:
+        _library()
+    except ImportError:
+        return False
+    return PROGRAM.is_file()
+
+
+def write_rows(path: Path, width: int, outputs: int, rows: int) -> None:
+    columns = width + outputs
+    cycle = [array("d", (((i * i * 7 + 3 * i + r * 31) % 1009) / 512.0 - 1.0 for i in range(columns))).tobytes()
+             for r in range(503)]
+    with path.open("wb") as file:
+        file.write(b"ELROWS01" + struct.pack("<3Q", width, outputs, rows))
+        for row in range(rows):
+            file.write(cycle[row % len(cycle)])
+
+
+def read_rows(path: Path) -> tuple[int, int, int, array, array]:
+    data = path.read_bytes()
+    width, outputs, rows = struct.unpack_from("<3Q", data, 8)
+    values = array("d", data[32:])
+    features, responses = array("d"), array("d")
+    for start in range(0, len(values), width + outputs):
+        features.extend(values[start:start + width])
+        responses.extend(values[start + width:start + width + outputs])
+    return width, outputs, rows, features, responses
+
+
+def python_worker(path: str, output: str) -> None:
+    """The same fit through the Python interface."""
+    width, outputs, rows, features, responses = read_rows(Path(path))
+    with ProcessGroup.from_environment(timeout=TIMEOUT) as group:
+        share, extra = divmod(rows, group.size)
+        first = group.rank * share + min(group.rank, extra)
+        last = first + share + (group.rank < extra)
+
+        def teach(upper: array, targets: array) -> None:
+            if last > first:
+                _ridge.update(upper, targets, width, features[first * width:last * width],
+                              responses[first * outputs:last * outputs])
+
+        upper = array("d", (0.5 ** 0.5 if i == j else 0.0 for i in range(width) for j in range(i, width)))
+        result = fit(group, RidgePlan(width, outputs, "e", "a", "v", "b"), group.rank, upper,
+                     array("d", bytes(8 * width * outputs)), teach, tree=True)
+        if result is not None:
+            Path(output).write_bytes(result.weights.tobytes())
+
+
+@unittest.skipUnless(built(), "run make test-native")
+class RidgeTrainTest(unittest.TestCase):
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.rows = self.folder / "rows"
+
+    def train(self, name: str, *options: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([PROGRAM, self.rows, self.folder / name, "--penalty", "0.5", *map(str, options)],
+                              capture_output=True, text=True, timeout=TIMEOUT * 6)
+
+    def left(self) -> list[str]:
+        return sorted(path.name for path in self.folder.iterdir() if ".part-" in path.name)
+
+    def test_agrees_with_one_learner_and_with_python(self) -> None:
+        # More processes than rows leaves some without any.
+        for count in (3, 2501):
+            write_rows(self.rows, 24, 3, count)
+            _, _, _, features, responses = read_rows(self.rows)
+            whole = RidgeLearner(24, 3, 0.5)
+            whole.observe(features, responses)
+            whole.solve()
+            for processes in (1, 2, 3, 5):
+                with self.subTest(rows=count, processes=processes):
+                    done = self.train("native", "--processes", processes)
+                    self.assertEqual((done.returncode, done.stderr), (0, ""))
+                    learner = RidgeLearner.load(self.folder / "native")
+                    self.assertEqual(learner.observations, count)
+                    for left, right in zip(learner.coefficients(), whole.coefficients()):
+                        self.assertAlmostEqual(left, right, delta=1e-9)
+                    python = self.folder / "python"
+                    result = launched(processes, "-c", "import sys; from native.test_ridge_train import python_worker; "
+                                      "python_worker(*sys.argv[1:])", self.rows, python)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(python.read_bytes(), learner.coefficients().tobytes())
+                    self.assertEqual(self.left(), [])
+
+    def test_killed_workers_do_not_change_a_byte(self) -> None:
+        write_rows(self.rows, 512, 4, 20_000)
+        self.assertEqual(self.train("whole", "--processes", 3).returncode, 0)
+
+        def kill(rank: int) -> None:
+            listed = subprocess.run(["pgrep", "-P", str(command.pid)], capture_output=True, text=True).stdout.split()
+            if rank < len(listed):
+                os.kill(int(listed[rank]), signal.SIGKILL)
+
+        command = subprocess.Popen([PROGRAM, self.rows, self.folder / "lossy", "--penalty", "0.5", "--processes", "3",
+                                    "--save-every", "1024", "--retries", "9"], stderr=subprocess.PIPE, text=True)
+        timers = [threading.Timer(delay, kill, (rank,)) for delay, rank in ((0.05, 0), (0.12, 2), (0.19, 1))]
+        for timer in timers:
+            timer.start()
+        _, errors = command.communicate(timeout=TIMEOUT * 6)
+        for timer in timers:
+            timer.join()
+        self.assertEqual(command.returncode, 0, errors)
+        self.assertIn("a process was lost", errors)
+        self.assertEqual((self.folder / "lossy").read_bytes(), (self.folder / "whole").read_bytes())
+        self.assertEqual(self.left(), [])
+
+    def test_interrupted_command_resumes_and_leaves_no_process(self) -> None:
+        write_rows(self.rows, 512, 4, 20_000)
+        self.assertEqual(self.train("whole", "--processes", 2).returncode, 0)
+        command = subprocess.Popen([PROGRAM, self.rows, self.folder / "again", "--penalty", "0.5", "--processes", "2",
+                                    "--save-every", "1024"], stderr=subprocess.PIPE, text=True)
+        timer = threading.Timer(0.15, command.kill)
+        timer.start()
+        # The pipe closes once the workers, which hold its other end, have gone too.
+        command.communicate(timeout=TIMEOUT * 6)
+        timer.join()
+        self.assertEqual(command.returncode, -signal.SIGKILL)
+        self.assertFalse((self.folder / "again").exists())
+        self.assertNotEqual(self.left(), [])
+        self.assertEqual(self.train("again", "--processes", 2, "--resume").returncode, 0)
+        self.assertEqual((self.folder / "again").read_bytes(), (self.folder / "whole").read_bytes())
+
+    def test_unusable_input_is_refused_once(self) -> None:
+        write_rows(self.rows, 4, 1, 50)
+        whole = self.rows.read_bytes()
+        infinite = whole[:-8] + struct.pack("<d", float("inf"))
+        for contents in (b"", whole[:-1], whole + bytes(8), b"ELROWS02" + whole[8:], infinite):
+            self.rows.write_bytes(contents)
+            done = self.train("refused", "--processes", 2)
+            self.assertEqual(done.returncode, 1)
+            self.assertNotIn("a process was lost", done.stderr)
+            self.assertFalse((self.folder / "refused").exists())
+        for options in (("--processes", 0), ("--retries",), ("--unknown", 1), ("--processes", "2x")):
+            self.assertIn("usage:", self.train("refused", *options).stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

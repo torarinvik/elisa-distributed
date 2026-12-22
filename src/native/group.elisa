@@ -162,12 +162,12 @@ module Group:
         def ring_sum_f64(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, values: mutable view[f64], scratch: mutable view[f64], message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
             ring_sum[f64](rank, sockets, ring, timeout, values, scratch, message)
 
-        # One collective per training pause. Both routes use the same FP64 wire format.
-        def exchange_block(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, use_ring: bool, share: usize, batch: usize, gradient: mutable view[f32], calibration: mutable view[f32], loss: mutable view[f64], sums: mutable view[f64], scratch: mutable view[f64], message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
+        # One collective per training pause, round the ring unless `use_ring` is nought. Both routes use the same FP64 wire format.
+        def exchange_block(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, use_ring: u32, share: usize, batch: usize, gradient: mutable view[f32], calibration: mutable view[f32], loss: mutable view[f64], sums: mutable view[f64], scratch: mutable view[f64], message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
             return Messages::refusal(message, "invalid training shard") if share == 0 or share > batch
             return Messages::refusal(message, "invalid training block") if calibration.len % 3 != 0 or loss.len != 1
             return Messages::refusal(message, "invalid training workspace") if sums.len <= gradient.len or sums.len - gradient.len - 1 != 2 * (calibration.len / 3)
-            can Training::Reduction with BlockSum(rank, sockets, ring, timeout, use_ring, scratch, message):
+            can Training::Reduction with BlockSum(rank, sockets, ring, timeout, use_ring != 0, scratch, message):
                 return Training::exchange(share, batch, rank == 0, gradient, calibration, loss, sums)
 
         # The version of the protocol this transport speaks, which every process of a group must share.
@@ -246,6 +246,6 @@ export fn elisa_group_star_sum_f32(rank: u32, sockets: view[i32], values: mutabl
 export fn elisa_group_star_sum_f64(rank: u32, sockets: view[i32], values: mutable view[f64], arrivals: mutable view[f64], message: mutable view[u8]) -> i32 = Group::star_sum_f64
 export fn elisa_group_ring_sum_f32(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, values: mutable view[f32], scratch: mutable view[f32], message: mutable view[u8]) -> i32 = Group::ring_sum_f32
 export fn elisa_group_ring_sum_f64(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, values: mutable view[f64], scratch: mutable view[f64], message: mutable view[u8]) -> i32 = Group::ring_sum_f64
-export fn elisa_group_exchange_block(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, use_ring: bool, share: usize, batch: usize, gradient: mutable view[f32], calibration: mutable view[f32], loss: mutable view[f64], sums: mutable view[f64], scratch: mutable view[f64], message: mutable view[u8]) -> i32 = Group::exchange_block
+export fn elisa_group_exchange_block(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, use_ring: u32, share: usize, batch: usize, gradient: mutable view[f32], calibration: mutable view[f32], loss: mutable view[f64], sums: mutable view[f64], scratch: mutable view[f64], message: mutable view[u8]) -> i32 = Group::exchange_block
 export fn elisa_group_tree(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, stride: u32, local: view[f64], incoming: mutable view[f64], message: mutable view[u8]) -> i32 = Group::tree
 export fn elisa_group_pair(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, local: view[f64], incoming: mutable view[f64], message: mutable view[u8]) -> i32 = Group::pair
