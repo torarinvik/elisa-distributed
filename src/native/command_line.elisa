@@ -1,0 +1,33 @@
+"""What the commands share: reading their arguments and writing to the error stream."""
+
+@link_name("write")
+extern write_raw(descriptor: i32, bytes: u8&, count: usize) -> isize can[Blocking.IO]
+
+error ArgumentError:
+    # Not a whole number, or outside the range asked for.
+    Count
+
+module CommandLine:
+    public:
+        def said(text: sview) -> void can[Blocking.IO]:
+            _ = write_raw(2, text.data, text.len)
+
+        def named(argument: cstr, name: sview) -> bool can[Abort.Panic]:
+            text: sview = argument[:]
+            text == name
+
+        # TEXT followed by VALUE in decimal.
+        def digits(text: darray[u8], value: u64) -> darray[u8] can[Memory.Allocate, Abort.Panic]:
+            written: mutable darray[u8] = digits(text, value / 10) if value >= 10 else text
+            written <- written.push((48 + value % 10).u8())
+            written
+
+        def said_number(value: u64) -> void can[Memory.Allocate, Abort.Panic, Blocking.IO]:
+            text = digits([], value)
+            _ = write_raw(2, &text[0], text.count)
+
+        def count(text: sview, least: u64, most: u64) -> u64 error[ArgumentError] can[Abort.Panic]:
+            raise ArgumentError.Count if text.len == 0 or text.len > 9 or any byte in text where byte < 48 or byte > 57
+            value: u64 = (10 * total + (byte - 48).u64() for byte in text with total: u64 = 0)
+            raise ArgumentError.Count if value < least or value > most
+            value

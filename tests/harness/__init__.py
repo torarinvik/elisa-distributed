@@ -5,7 +5,7 @@ import subprocess
 import sys
 from threading import Thread
 
-from elisa_le_distributed import launch
+from elisa_le_distributed import _windows_launch
 
 TESTS = Path(__file__).resolve().parents[1]
 REPOSITORY = TESTS.parent
@@ -14,8 +14,8 @@ TIMEOUT = 20
 
 
 def free_port():
-    """A port no process on this machine listens on now, chosen as the launcher chooses one."""
-    return launch._free_port()
+    """A port no process on this machine listens on now, below those the system hands out to outgoing connections."""
+    return _windows_launch._free_port()
 
 
 def in_threads(size, work):

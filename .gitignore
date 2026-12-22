@@ -10,6 +10,7 @@
 *.dylib
 *.dll
 *.pdb
+/src/elisa_le_distributed/_launch
 *.dSYM/
 
 # Python bytecode and tool caches

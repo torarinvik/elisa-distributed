@@ -25,9 +25,7 @@ include "./fitting/reduction.elisa"
 include "./fitting/ridge_fit.elisa"
 include "./fitting/rows.elisa"
 include "./fitting/processes.elisa"
-
-@link_name("write")
-extern write_raw(descriptor: i32, bytes: u8&, count: usize) -> isize can[Blocking.IO]
+include "./command_line.elisa"
 
 error TrainError:
     Usage
@@ -79,11 +77,8 @@ module RidgeTrain:
                         _: 0
                         error reason: reported(reason)
 
-        def said(text: sview) -> void can[Blocking.IO]:
-            _ = write_raw(2, text.data, text.len)
-
         def reported(reason: TrainError) -> i32 can[Blocking.IO]:
-            said(explained(reason))
+            CommandLine::said(explained(reason))
             Processes::TryAgain if reason == TrainError.Group else 1
 
         def explained(reason: TrainError) -> sview:
@@ -104,11 +99,6 @@ module RidgeTrain:
                 shape: shape
                 error _: raise TrainError.Rows
 
-        def digits(name: darray[u8], value: u64) -> darray[u8] can[Memory.Allocate, Abort.Panic]:
-            written: mutable darray[u8] = digits(name, value / 10) if value >= 10 else name
-            written <- written.push((48 + value % 10).u8())
-            written
-
         # Where the rows of RANK begin when SIZE processes share them. The first ones take what is left over.
         def bound(rows: usize, size: u32, rank: u32) -> usize:
             left = rows % size.usize()
@@ -118,12 +108,12 @@ module RidgeTrain:
         def part(options: TrainOptions&, shape: RowsHeader, rank: u32) -> TrainPart can[Memory.Allocate, Abort.Panic]:
             name: mutable darray[u8] = [byte for byte in options.checkpoint[0:options.checkpoint.len]]
             name.extend(".part-")
-            name <- digits(name, rank.u64())
+            name <- CommandLine::digits(name, rank.u64())
             _ = |name|
                 values: u64[5] = [options.processes.u64(), shape.width.u64(), shape.outputs.u64(), shape.rows.u64(), f64_to_bits(options.penalty)]
                 for value in values[:] |name|:
                     name <- name.push(45)
-                    name <- digits(name, value)
+                    name <- CommandLine::digits(name, value)
             name <- name.push(0)
             TrainPart{rank: rank, first: bound(shape.rows, options.processes, rank), last: bound(shape.rows, options.processes, rank + 1), name: name}
 
@@ -194,7 +184,7 @@ module RidgeTrain:
         def joined(options: TrainOptions&, rank: u32, port: u16, sockets: mutable view[i32], ring: mutable view[i32]) -> void error[TrainError] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast, Thread.Sleep]:
             prefix: mutable darray[u8] = []
             prefix.extend("/tmp/elisa-ridge-")
-            prefix <- digits(prefix, port.u64())
+            prefix <- CommandLine::digits(prefix, port.u64())
             places: mutable darray[u64] = [0 for _ in 0..<sockets.len]
             message: mutable u8[256] = []
             address: darray[u8] = [byte for byte in "127.0.0.1"]
@@ -274,16 +264,9 @@ module RidgeTrain:
                         false
 
         def count_of(text: cstr, least: u64, most: u64) -> u64 error[TrainError] can[Abort.Panic]:
-            value: u64 =
-                digits: sview = text[:]
-                raise TrainError.Usage if digits.len == 0 or digits.len > 9 or any byte in digits where byte < 48 or byte > 57
-                (10 * value + (byte - 48).u64() for byte in digits with value: u64 = 0)
-            raise TrainError.Usage if value < least or value > most
-            value
-
-        def named(argument: cstr, name: sview) -> bool can[Abort.Panic]:
-            text: sview = argument[:]
-            text == name
+            catch CommandLine::count(text[:], least, most):
+                value: value
+                error _: raise TrainError.Usage
 
         def number_of(text: cstr) -> f64 error[TrainError] can[Memory.Allocate, Abort.Panic]:
             parsed = f64_parse(text[:])
@@ -291,18 +274,18 @@ module RidgeTrain:
             parsed.value
 
         def changed(options: TrainOptions, name: cstr, value: cstr) -> TrainOptions error[TrainError] can[Memory.Allocate, Abort.Panic]:
-            return TrainOptions{..options, penalty: try number_of(value)} if named(name, "--penalty")
-            return TrainOptions{..options, processes: (try count_of(value, 1, 1024)).u32()} if named(name, "--processes")
-            return TrainOptions{..options, retries: (try count_of(value, 0, 1000)).u32()} if named(name, "--retries")
-            return TrainOptions{..options, save_every: (try count_of(value, 1, 999999999)).usize()} if named(name, "--save-every")
-            return TrainOptions{..options, timeout: (try count_of(value, 1, 86400)).u32()} if named(name, "--timeout")
+            return TrainOptions{..options, penalty: try number_of(value)} if CommandLine::named(name, "--penalty")
+            return TrainOptions{..options, processes: (try count_of(value, 1, 1024)).u32()} if CommandLine::named(name, "--processes")
+            return TrainOptions{..options, retries: (try count_of(value, 0, 1000)).u32()} if CommandLine::named(name, "--retries")
+            return TrainOptions{..options, save_every: (try count_of(value, 1, 999999999)).usize()} if CommandLine::named(name, "--save-every")
+            return TrainOptions{..options, timeout: (try count_of(value, 1, 86400)).u32()} if CommandLine::named(name, "--timeout")
             raise TrainError.Usage
 
         def options_of(arguments: view[cstr]) -> TrainOptions error[TrainError] can[Memory.Allocate, Abort.Panic]:
             raise TrainError.Usage if arguments.len < 3
             base = TrainOptions{rows: arguments[1], checkpoint: arguments[2], penalty: 0.0, processes: 1, retries: 2, save_every: 65536, timeout: 3600, resume: false}
             while index < arguments.len |index: mutable usize = 3, options: mutable TrainOptions = base| -> options:
-                if named(arguments[index], "--resume"):
+                if CommandLine::named(arguments[index], "--resume"):
                     options <- TrainOptions{..options, resume: true}
                     index <- index + 1
                 else:
@@ -317,7 +300,7 @@ module RidgeTrain:
                 forgotten(&options, try shape_of(options.rows)) if not options.resume
                 for attempt in 0..<(options.retries + 1):
                     return if try attempted(&options, attempt)
-                    said("ridge_train: a process was lost\n")
+                    CommandLine::said("ridge_train: a process was lost\n")
             raise TrainError.Processes
 
         def status_of(arguments: view[cstr]) -> i32 can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe{PointerCast,PointerArithmetic}, Thread.Sleep]:

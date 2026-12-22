@@ -77,7 +77,7 @@ You need:
   pause between each block's gradient and its step, and noise numbered by
   a sample's place in the whole batch), which its main branch has.
 
-Build the transport and run the tests from the repository root:
+Build the transport and the launcher, and run the tests, from the repository root:
 
 ```sh
 make
@@ -344,7 +344,18 @@ ports lie below the ones the system hands to outgoing connections, so no
 other program's connection takes the port before rank 0 listens on it.
 When a process fails, the launcher stops the others and exits with the
 failed process's status, and a launcher that is interrupted or terminated
-stops them first.
+stops them first. A process that a signal ended has the status 128 plus the
+signal's number, as in a shell.
+
+The launcher is written in Elisa, so no Python process waits beside the
+group. `make` puts it at `src/elisa_le_distributed/_launch`, where it also
+starts programs in any other language:
+
+```sh
+src/elisa_le_distributed/_launch --processes 4 ./my_program --epochs 10
+```
+
+On Windows a launcher in Python still does this work.
 
 Processes of one machine talk through Unix-domain sockets rather than TCP,
 which carry their bytes several times faster; the address `127.0.0.1`,
@@ -524,7 +535,7 @@ skip themselves on a machine without one.
 | Path | What it holds |
 | --- | --- |
 | `src/elisa_le_distributed/` | The Python library: process group, distributed population, launcher. |
-| `src/native/` | The transport, in Elisa. `group.elisa` is its entry file. |
+| `src/native/` | The transport, the launcher and the ridge trainer, in Elisa. `group.elisa`, `launch.elisa` and `ridge_train.elisa` are their entry files. |
 | `examples/` | Scripts to run through the launcher. |
 | `benchmarks/` | Timings of the transport, run through the launcher. |
 | `tests/` | The tests: `group/` for the transport, `population/` for populations, `data_parallel/` for one network on many processes. |

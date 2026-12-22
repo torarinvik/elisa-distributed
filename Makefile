@@ -7,7 +7,7 @@ CORE ?= ../elisa-learn
 # Links the transports `make cross` builds for other systems: zig carries every system's C library.
 ZIG ?= zig
 
-NATIVE_SOURCES := $(filter-out src/native/ridge.elisa src/native/ridge_train.elisa,$(wildcard src/native/*.elisa))
+NATIVE_SOURCES := $(filter-out src/native/ridge.elisa src/native/ridge_train.elisa src/native/launch.elisa,$(wildcard src/native/*.elisa))
 # Python loads the transport with ctypes: a .dylib on macOS, a .dll on Windows and a .so elsewhere.
 ifeq ($(OS),Windows_NT)
   EXTENSION := .dll
@@ -19,6 +19,15 @@ else
 endif
 TRANSPORT := src/elisa_le_distributed/_transport$(EXTENSION)
 
+# The program that starts a group of processes on this machine. Windows still uses the one in Python.
+LAUNCHER := $(if $(filter Windows_NT,$(OS)),,src/elisa_le_distributed/_launch)
+
+.PHONY: all
+all: $(TRANSPORT) $(LAUNCHER)
+
+src/elisa_le_distributed/_launch: src/native/launch.elisa src/native/fitting/processes.elisa $(NATIVE_SOURCES)
+	"$(ELISAC)" -Wnever-leak=strict -O2 -emit exe -o "$@" "$<"
+
 $(TRANSPORT): build/transport.o
 	$(CC) -shared -o "$@" "$<" $(SYSTEM_LIBRARIES)
 
@@ -28,8 +37,8 @@ build/transport.o: $(NATIVE_SOURCES)
 	ELISA_STAGE1_PIC=1 "$(ELISAC)" -Wnever-leak=strict -O2 -emit obj -o "$@" src/native/group.elisa
 
 .PHONY: test
-test: $(TRANSPORT) ridge
-	PYTHONPATH="src:$(CORE)/src$${PYTHONPATH:+:$$PYTHONPATH}" $(PYTHON) -m unittest discover -s tests -v
+test: all ridge
+	PYTHONPATH="src:$(CORE)/src$${PYTHONPATH:+:$$PYTHONPATH}" "$(PYTHON)" -m unittest discover -s tests -v
 
 # Each system the transport is built for by `make cross`: the compiler's name for it, then zig's.
 CROSS := x86_64-unknown-linux-gnu=x86_64-linux-gnu aarch64-unknown-linux-gnu=aarch64-linux-gnu \
@@ -59,7 +68,7 @@ build/cross/big-endian.log: $(NATIVE_SOURCES)
 
 .PHONY: clean
 clean:
-	rm -rf build src/elisa_le_distributed/_transport.dylib src/elisa_le_distributed/_transport.so src/elisa_le_distributed/_transport.dll $(RIDGE_MODULE)
+	rm -rf build src/elisa_le_distributed/_transport.dylib src/elisa_le_distributed/_transport.so src/elisa_le_distributed/_transport.dll src/elisa_le_distributed/_launch $(RIDGE_MODULE)
 
 # The C header of the transport, and a trainer that needs neither Python nor any other program.
 FITTING_SOURCES := src/native/ridge_train.elisa $(wildcard src/native/fitting/*.elisa) $(NATIVE_SOURCES) $(wildcard $(CORE)/src/estimation/ridge_*.elisa) $(CORE)/src/estimation/square_root_ridge.elisa $(CORE)/src/estimation/linear.elisa
@@ -67,7 +76,7 @@ FITTING_SOURCES := src/native/ridge_train.elisa $(wildcard src/native/fitting/*.
 LINKED := $(if $(filter Darwin,$(shell uname -s 2>/dev/null)),otool -L,ldd)
 
 .PHONY: native test-native
-native: build/ridge_train build/elisa_group.h
+native: build/ridge_train build/elisa_group.h $(LAUNCHER)
 
 build/ridge_train: $(FITTING_SOURCES)
 	mkdir -p build
@@ -83,7 +92,7 @@ build/group_consumer: tests/native/group_consumer.c build/transport.o build/elis
 # `make test-native PYTHON=` runs what needs no Python: a C group, and a trainer whose results agree with themselves.
 test-native: native build/group_consumer
 	./build/group_consumer
-	for file in build/ridge_train build/group_consumer; do \
+	for file in build/ridge_train build/group_consumer $(LAUNCHER); do \
 		$(LINKED) "$$file" > build/linked || exit 1; \
 		if grep -i 'libpython\|Python\.framework' build/linked; then echo "$$file needs Python" >&2; exit 1; fi; \
 	done
