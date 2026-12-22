@@ -16,7 +16,7 @@ module Drafts:
             (start if byte != 47 else index + 1 for index, byte in path.enumerate() with start: usize = 0)
 
         def folder_of(path: view[u8]) -> darray[u8] can[Abort.Panic, Memory.Allocate]:
-            folder: darray[u8] = [byte for byte in path[0:name_start(path)]]
+            folder: darray[u8] = path[0:name_start(path)].clone()
             [46, 0] if folder.count == 0 else folder.push(0)
 
         def drafted(found: view[u8], name: view[u8]) -> bool can[Abort.Panic]:
@@ -39,7 +39,7 @@ module Drafts:
                     for name in found:
                         _ =
                             draft =
-                                folder_part: darray[u8] = [byte for byte in path[0:name_start(path)]]
+                                folder_part: darray[u8] = path[0:name_start(path)].clone()
                                 folder_part.extend(name[:]).push(0)
                             unlink(&draft[0])
                 error _:

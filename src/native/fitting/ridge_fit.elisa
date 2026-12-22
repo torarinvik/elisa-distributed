@@ -26,7 +26,7 @@ module RidgeFit:
                 error _: false
 
         def described(learner: RidgeLearner, identity: view[u8]) -> darray[u8] can[Memory.Allocate, Abort.Panic]:
-            manifest: mutable darray[u8] = [byte for byte in identity]
+            manifest: mutable darray[u8] = identity.clone()
             for count in learner.counts[0:2] |manifest|:
                 for place in 0..<8 |manifest|:
                     manifest <- manifest.push(((count >> (8 * place).u64()) & 255).u8())
