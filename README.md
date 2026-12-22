@@ -105,8 +105,15 @@ or point `ELISAC` at a fresh build.
 
 `make cross` builds the transport for every other system in
 [Platforms](#platforms), into `build/cross/`, linking each with
-[zig](https://ziglang.org), which carries every system's C library. It
-also checks that a build for a big-endian processor stops with an error.
+[zig](https://ziglang.org), which carries every system's C library. For
+Windows and Linux it also builds the other libraries, the programs and the C
+tests, and it checks that a build for a big-endian processor stops with an
+error.
+
+`make windows-folder` gathers the programs, libraries and tests for Windows in
+`build/windows-tests/`. Copy that folder to a Windows machine, which needs
+nothing installed, and run `run-tests.cmd` in it. It writes each command, its
+output and its exit status to `results.txt`.
 
 Then make both libraries importable and run the example on three
 processes:
@@ -256,8 +263,8 @@ whole network back.
 
 ## Train a ridge model without Python
 
-`build/ridge_train` trains a ridge model on several processes of one Mac or
-Linux machine. It is written in Elisa, starts and watches its own processes,
+`build/ridge_train` trains a ridge model on several processes of one
+machine. It is written in Elisa, starts and watches its own processes,
 and needs only the system's C library.
 
 ```sh
@@ -297,8 +304,10 @@ The same training is one call of the library that `make ridge` builds:
 | Python | `ridge.train("rows.bin", "model.ridge", penalty=0.5, processes=4)` |
 
 Either can be cancelled from another thread, and Ctrl-C cancels the one in
-Python. The parts then stay for a call that resumes. The library starts its
-processes with `fork`, so it is not for Windows.
+Python. The parts then stay for a call that resumes. The library's processes
+run the program `ridge_train`, or `ridge_train.exe` on Windows, which must lie
+in the library's folder, where `make ridge` puts it, or be named by the
+environment variable `ELISA_RIDGE_TRAIN`.
 
 The library also has `elisa_ridge_fit`, which merges and solves the learners
 that the processes of a group taught their own rows, on one machine or several.
@@ -417,7 +426,9 @@ starts programs in any other language:
 src/elisa_le_distributed/_launch --processes 4 ./my_program --epochs 10
 ```
 
-On Windows a launcher in Python still does this work.
+On Windows it is `_launch.exe`. A process there cannot be asked to stop, so the
+launcher ends the others at once when one fails, and Windows ends them all when
+the launcher itself is ended.
 
 Processes of one machine talk through Unix-domain sockets rather than TCP,
 which carry their bytes several times faster; the address `127.0.0.1`,
@@ -549,9 +560,10 @@ encrypt anything, so run groups only on networks you trust.
 | --- | --- | --- |
 | macOS | ARM64 | Tested: the whole test suite passes, over Unix-domain sockets and TCP, on the CPU and on Metal. |
 | macOS | x86-64 | Built by `make cross`; not run. |
-| Linux | x86-64, ARM64 | Built by `make cross`; not run. |
+| Linux | x86-64, ARM64 | Built by `make cross`, with the programs and C tests; not run. |
 | FreeBSD | x86-64, ARM64 | Built by `make cross`; not run. |
-| Windows | x86-64, ARM64 | Built by `make cross`; not run. |
+| Windows | ARM64 | The C tests pass on Windows 11: the transport, the launcher, populations and ridge training. Training one network over blocks is built, but no GPU library was there to run it. The Python package is not tested. |
+| Windows | x86-64 | The same, under the emulation of Windows 11 on ARM64; not run on an x86-64 processor. |
 | Any big-endian processor | | Refused when building, since the wire's numbers are little-endian. |
 
 | Device | State |
@@ -561,8 +573,8 @@ encrypt anything, so run groups only on networks you trust.
 | CUDA | The core library's `make cross` builds its kernels and its host library for Linux on x86-64 and ARM64; not run. |
 | ROCm | The core library's `make cross` builds its kernels and its host library for Linux on x86-64 and ARM64; not run. |
 
-Only an ARM64 Mac with an Apple GPU was at hand, so every other system and
-device has only been built. The transport's code for each system differs
+Only an ARM64 Mac with an Apple GPU and Windows 11 in a virtual machine on it
+were at hand, so every other system and device has only been built. The transport's code for each system differs
 in a few numbers and in Windows' socket calls, all in
 `src/native/platform.elisa` and `src/native/system_errors.elisa`, so a
 failure on an untested system will most likely show there. The transport
@@ -602,7 +614,7 @@ skip themselves on a machine without one.
 | `src/native/` | The transport, the launcher and the ridge trainer, in Elisa. `group.elisa`, `launch.elisa` and `ridge_train.elisa` are their entry files. `fitting/` holds the fits of populations and ridge models, and `blocks/` the training of one network. |
 | `examples/` | Scripts to run through the launcher. |
 | `benchmarks/` | Timings of the transport, run through the launcher. |
-| `tests/` | The tests: `group/` for the transport, `population/` for populations, `data_parallel/` for one network on many processes. |
+| `tests/` | The tests: `group/` for the transport, `population/` for populations, `data_parallel/` for one network on many processes, `native/` for the C interfaces and the programs, `windows/` for a run on Windows. |
 | `docs/` | How the transport works, and what comes next. |
 
 [docs/roadmap.md](docs/roadmap.md) describes what has been done and the

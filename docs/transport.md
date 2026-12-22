@@ -99,7 +99,8 @@ the most bytes a second.
 The processes must run as the same user, since on macOS each user has a
 folder for temporary files of their own. `ProcessGroup(...,
 unix_sockets=False)` keeps a group on TCP, for processes of different
-users. Windows groups always use TCP.
+users. On Windows the transport's Unix-domain sockets work too, and the
+ridge trainer uses them, but `ProcessGroup` always uses TCP there.
 
 ## Messages
 
@@ -334,6 +335,7 @@ further ones as shared libraries.
 | `exchange.elisa` | Sending to one process while receiving from another. |
 | `sockets.elisa` | Listening, connecting, timeouts and complete sends and receives, over TCP or Unix-domain sockets. |
 | `meeting.elisa` | Where each process listens and is reached, over the network or at a Unix-domain socket's path. |
+| `ports.elisa` | A free port, and where the sockets of a group on one machine lie. |
 | `platform.elisa` | Every system call, written once for macOS, Linux and FreeBSD and once for Windows, and the byte-order check. |
 | `system_errors.elisa` | The number of the last failed call, and what each system's numbers mean. |
 | `address.elisa` | Reading a dotted IPv4 address. |
