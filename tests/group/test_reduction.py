@@ -1,0 +1,92 @@
+"""Real process groups, independent rows and rank-consistent rejection."""
+
+import unittest
+from array import array
+from dataclasses import replace
+
+from harness import TIMEOUT, launched
+
+from elisa_le_distributed import ProcessGroup
+from elisa_le_distributed.ridge import ReductionError, RidgePlan, _ridge, fit
+from group.test_collectives import collectively
+
+PLAN = RidgePlan(2, 1, "encoder-a", "output-a", "v1", "batch-a")
+
+
+def prior():
+    return array("d", [2, 1, 3]), array("d", [1, -1])
+
+
+def worker():
+    with ProcessGroup.from_environment(timeout=TIMEOUT) as group:
+        # Uneven shards, including an empty rank. The prior is nontrivial.
+        def add(upper, targets):
+            if group.rank:
+                _ridge.update(upper, targets, 2, array("d", [1, group.rank]) * group.rank,
+                              array("d", [2]) * group.rank)
+
+        candidate = fit(group, PLAN, group.rank, *prior(), add)
+        if not group.is_root:
+            assert candidate is None
+            return
+        upper, targets = prior()
+        for rank in range(1, group.size):
+            _ridge.update(upper, targets, 2, array("d", [1, rank]) * rank, array("d", [2]) * rank)
+        weights = array("d", [0, 0])
+        _ridge.solve(1, 2, upper, targets, weights)
+        for actual, expected in ((candidate.upper, upper), (candidate.targets, targets),
+                                 (candidate.weights, weights)):
+            for left, right in zip(actual, expected, strict=True):
+                unittest.TestCase().assertAlmostEqual(left, right, places=12)
+
+
+class ReductionTest(unittest.TestCase):
+    def test_process_tree(self):
+        for count in (1, 3, 4, 5):
+            with self.subTest(count=count):
+                result = launched(count, "-c", "from group.test_reduction import worker; worker()")
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_mismatches_fail_on_every_rank_before_work(self):
+        def run(group):
+            for field, value in (("encoder", "b"), ("alphabet", "b"), ("version", "b"),
+                                 ("batch", "b"), ("outputs", 2), ("width", 3),
+                                 ("prior", None), ("precision", None), ("duplicate", None)):
+                upper, targets = prior()
+                plan, shard = PLAN, group.rank
+                if group.rank:
+                    if field == "prior":
+                        targets[0] += 1
+                    elif field == "precision":
+                        upper = array("f", upper)
+                    elif field == "duplicate":
+                        shard = 0
+                    else:
+                        plan = replace(plan, **{field: value})
+                with self.assertRaisesRegex(ReductionError, "incompatible"):
+                    fit(group, plan, shard, upper, targets, self.fail)
+
+        collectively(2, run)
+
+    def test_failed_fit_does_not_change_prior_or_poison_retry(self):
+        def run(group):
+            upper, targets = prior()
+
+            def fail(local, responses):
+                if group.rank == 1:
+                    raise RuntimeError("cancelled")
+
+            def invalid(local, responses):
+                if group.rank == 2:
+                    responses[0] = float("nan")
+
+            for callback, reason in ((fail, "accumulation"), (invalid, "reduction")):
+                with self.assertRaisesRegex(ReductionError, reason):
+                    fit(group, PLAN, group.rank, upper, targets, callback)
+                self.assertEqual((upper, targets), prior())
+            result = fit(group, PLAN, group.rank, upper, targets, lambda *_: None)
+            if group.is_root:
+                for before, after in zip(upper, result.upper, strict=True):
+                    self.assertAlmostEqual(before, after)
+
+        collectively(3, run)

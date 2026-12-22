@@ -3,7 +3,7 @@
 Train [Elisa Learn](https://github.com/torarinvik/elisa-learn) networks
 across processes on one machine or on a cluster. The core library uses
 `elisa-learn` for the distribution and checkout directory and `elisa_learn`
-for Python imports. Elisa Distributed supports two training modes.
+for Python imports. Elisa Distributed supports three training modes.
 
 - **A distributed population.** The core library trains a *population* of
   independent networks together on one device. `DistributedPopulation`
@@ -15,6 +15,10 @@ for Python imports. Elisa Distributed supports two training modes.
   block of steps the processes add up their gradients, so every copy of the
   network takes the same step and the network learns as if one process
   had trained it on the whole batch.
+
+- **Independent ridge fits.** Each rank adds its own observations to a
+  share of one prior. Rank zero collects the factors, merges them in a
+  fixed binary tree and solves for the coefficients once.
 
 The processes may run on different machines, processors, operating systems
 and devices, and join one group with no special setup: a Mac training on
@@ -202,6 +206,34 @@ anew. `train_blocks` needs a GPU on every process, as in the core library.
 ```sh
 python3 -m elisa_le_distributed.launch --processes 2 examples/data_parallel.py --device metal
 ```
+
+## Fit a square-root ridge model
+
+Build the transport with `make` and the optional FP64 reduction with
+`make ridge CORE=../elisa-learn PYTHON=python3`. Use the same Learn
+revision and Python interpreter on each rank.
+
+Call `elisa_le_distributed.ridge.fit(group, plan, shard, upper, targets, accumulate)`
+in the same order on every rank. Construct a `RidgePlan` with the feature
+width, output count and stable identifiers for the encoder, ordered output
+alphabet, model version and batch. Each rank supplies its rank as the shard
+number and the **same** packed upper triangle and transformed targets as
+`array("d")` buffers. The group checks their digest and the plan before work.
+
+The callback receives private copies scaled by the inverse square root of
+the group size. Add the local rows in place using Learn's native update.
+For an empty shard, leave both arrays untouched. The caller owns row
+assignment and must ensure disjoint data and accurate identifiers.
+Rank zero receives a `RidgeFit` with updated factors and weights. Other
+ranks receive `None`. A reported accumulation or merge failure raises
+`ReductionError` on every rank. Retry with the original prior. After a
+transport failure, create a fresh group first.
+
+`Training::reduce` orders pairs through the static `Combine` effect.
+The ridge handler uses Learn's QR merge. Rank zero needs memory proportional
+to group size times factor size. Accumulation runs in parallel, while
+merges currently execute on one CPU. The collective does not save or
+activate a candidate.
 
 ## Start the processes
 

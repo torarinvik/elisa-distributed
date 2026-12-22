@@ -29,3 +29,19 @@ module Training:
                     calibration[2 * neurons + index] <- (product.f64() / square.f64()).f32() if square > 0.0
             loss[0] <- sums[sums.len - 1] / batch.f64()
             status
+
+        # Each merge consumes the right state and replaces the left state.
+        # Rank order fixes rounding even if workers finish out of order.
+        effect Combine:
+            def merge(left: usize, right: usize) -> bool
+
+        def reduce(count: usize) -> bool can[Combine]:
+            return false if count == 0
+            while stride < count |stride: mutable usize = 1|:
+                while left < count - stride |left: mutable usize = 0|:
+                    return false if not Combine.merge(left, left + stride)
+                    break if stride >= count - left - stride
+                    left += stride * 2
+                break if stride >= count - stride
+                stride *= 2
+            true

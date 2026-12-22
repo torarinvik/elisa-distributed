@@ -7,7 +7,7 @@ CORE ?= ../elisa-learn
 # Links the transports `make cross` builds for other systems: zig carries every system's C library.
 ZIG ?= zig
 
-NATIVE_SOURCES := $(wildcard src/native/*.elisa)
+NATIVE_SOURCES := $(filter-out src/native/ridge.elisa,$(wildcard src/native/*.elisa))
 # Python loads the transport with ctypes: a .dylib on macOS, a .dll on Windows and a .so elsewhere.
 ifeq ($(OS),Windows_NT)
   EXTENSION := .dll
@@ -28,7 +28,7 @@ build/transport.o: $(NATIVE_SOURCES)
 	ELISA_STAGE1_PIC=1 "$(ELISAC)" -Wnever-leak=strict -O2 -emit obj -o "$@" src/native/group.elisa
 
 .PHONY: test
-test: $(TRANSPORT)
+test: $(TRANSPORT) ridge
 	PYTHONPATH="src:$(CORE)/src$${PYTHONPATH:+:$$PYTHONPATH}" $(PYTHON) -m unittest discover -s tests -v
 
 # Each system the transport is built for by `make cross`: the compiler's name for it, then zig's.
@@ -59,4 +59,17 @@ build/cross/big-endian.log: $(NATIVE_SOURCES)
 
 .PHONY: clean
 clean:
-	rm -rf build src/elisa_le_distributed/_transport.dylib src/elisa_le_distributed/_transport.so src/elisa_le_distributed/_transport.dll
+	rm -rf build src/elisa_le_distributed/_transport.dylib src/elisa_le_distributed/_transport.so src/elisa_le_distributed/_transport.dll $(RIDGE_MODULE)
+
+# Optional Learn-backed reduction for independently accumulated ridge states.
+RIDGE_MODULE := src/elisa_le_distributed/_ridge$(if $(filter Windows_NT,$(OS)),.pyd,.so)
+.PHONY: ridge
+ridge: $(RIDGE_MODULE)
+
+empty :=
+space := $(empty) $(empty)
+learn_estimation := $(subst $(space),\$(space),$(CORE))/src/estimation
+$(RIDGE_MODULE): src/native/ridge.elisa src/native/training.elisa $(learn_estimation)/square_root_ridge.elisa $(learn_estimation)/linear.elisa
+	mkdir -p build
+	PYTHON_BIN="$(PYTHON)" "$(ELISAC)" -I "$(CORE)/src" -Wnever-leak=strict -fstrict-fp -O2 -emit pymodule-so -o "build/$(@F)" "$<"
+	cp "build/$(@F)" "$@"

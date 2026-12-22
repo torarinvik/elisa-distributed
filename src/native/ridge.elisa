@@ -1,0 +1,35 @@
+"""Reduce rank-ordered square-root states using Elisa Learn."""
+include "std:effects.elisa"
+include "./training.elisa"
+include "estimation/square_root_ridge.elisa"
+
+module RidgeTree:
+    private:
+        handler static Factors(width: usize, triangles: mutable view[f64], targets: mutable view[f64], right: mutable view[f64], responses: mutable view[f64]) for Training::Combine:
+            def merge(left: usize, other: usize) -> bool:
+                for index, value in triangles[other * right.len:(other + 1) * right.len].enumerate() |right|:
+                    right[index] <- value
+                for index, value in targets[other * responses.len:(other + 1) * responses.len].enumerate() |responses|:
+                    responses[index] <- value
+                can Memory.Allocate, Abort.Panic:
+                    catch SquareRootRidge::merge(triangles[left * right.len:(left + 1) * right.len], targets[left * responses.len:(left + 1) * responses.len], width, right, responses):
+                        value: true
+                        error _: false
+
+    public:
+        # Work on private copies. Solve only once, after the last merge.
+        def solve(count: usize, width: usize, triangles: mutable view[f64], targets: mutable view[f64], weights: mutable view[f64]) -> void error[RidgeError] can[Memory.Allocate, Abort.Panic]:
+            raise RidgeError.Shape if:
+                count == 0 or triangles.len % count != 0 or targets.len % count != 0
+                width == 0 or triangles.len < count or weights.len == 0 or weights.len != targets.len / count
+            _ = |triangles, targets|
+                right: mutable darray[f64] = [0.0 for _ in 0..<triangles.len / count]
+                responses: mutable darray[f64] = [0.0 for _ in 0..<weights.len]
+                can Training::Combine with Factors(width, triangles, targets, right[:], responses[:]):
+                    raise RidgeError.Shape if not Training::reduce(count)
+            try SquareRootRidge::coefficients(triangles[0:triangles.len / count], targets[0:weights.len], width, weights)
+
+export pymodule _ridge:
+    fn solve = RidgeTree::solve
+    fn share_prior = SquareRootRidge::share_prior
+    fn update = SquareRootRidge::update
