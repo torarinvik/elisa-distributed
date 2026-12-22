@@ -606,7 +606,8 @@ work:
 `DataParallelNetwork` keeps a copy of the weights on every process and takes
 every step on each. Devices that round alike keep identical copies on macOS and
 Linux. Between devices that do not, the copies stray: by 5e-8 after 16 blocks
-in a test. A checkpoint holds rank 0's copy, so resuming from it makes them
+in a test. A group that mixes the processor with GPUs is therefore refused. A
+checkpoint holds rank 0's copy, so resuming from it makes them
 equal again.
 
 ## Use the process group directly
@@ -663,7 +664,7 @@ and talk, and what the transport does not do.
 | Linux | ARM64 | The native libraries are tested in containers and virtual machines, with `make test-machines`; the Python library is not run. |
 | Linux | x86-64 | The native libraries are tested in an emulated virtual machine, in groups with ARM64 Linux and macOS; the Python library is not run. |
 | FreeBSD | x86-64, ARM64 | Built by `make cross`; not run. |
-| Windows | ARM64 | The C tests pass on Windows 11: the transport, the launcher, populations and ridge training. Training one network over blocks is built, but no GPU library was there to run it. The Python package is not tested. |
+| Windows | ARM64 | The C tests pass on Windows 11: the transport with and without a secret, the launcher, populations, ridge training and training one network on the processor. Groups met over the loopback address alone. The Python package is not tested. |
 | Windows | x86-64 | The same, under the emulation of Windows 11 on ARM64; not run on an x86-64 processor. |
 | Any big-endian processor | | Refused when building, since the wire's numbers are little-endian. |
 
