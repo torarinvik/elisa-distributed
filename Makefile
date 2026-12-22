@@ -40,6 +40,15 @@ build/transport.o: $(NATIVE_SOURCES)
 test: all ridge population
 	PYTHONPATH="src:$(CORE)/src$${PYTHONPATH:+:$$PYTHONPATH}" "$(PYTHON)" -m unittest discover -s tests -v
 
+# What needs no compiler: ruff on the code, and that no Python file loops more than its entry in
+# tests/python_loops.txt.
+RUFF ?= ruff
+
+.PHONY: check
+check:
+	$(RUFF) check --select E4,E7,E9,F .
+	"$(PYTHON)" tests/test_python_loops.py
+
 # Each system the transport is built for by `make cross`: the compiler's name for it, then zig's.
 CROSS := x86_64-unknown-linux-gnu=x86_64-linux-gnu aarch64-unknown-linux-gnu=aarch64-linux-gnu \
 	x86_64-apple-darwin=x86_64-macos arm64-apple-darwin=aarch64-macos \
@@ -75,7 +84,7 @@ FITTING_SOURCES := src/native/ridge_train.elisa $(wildcard src/native/fitting/*.
 # Lists the libraries a program needs.
 LINKED := $(if $(filter Darwin,$(shell uname -s 2>/dev/null)),otool -L,ldd)
 
-.PHONY: native test-native
+.PHONY: native test-native test-without-python
 native: build/ridge_train build/elisa_group.h $(LAUNCHER)
 
 build/ridge_train: $(FITTING_SOURCES)
@@ -105,6 +114,13 @@ test-native: native population build/group_consumer build/population_consumer
 	done
 	if [ -n "$(PYTHON)" ]; then $(MAKE) ridge && $(MAKE) -C "$(CORE)" library && \
 		PYTHONPATH="src:tests:$(CORE)/src" "$(PYTHON)" -m unittest native.test_ridge_train -v; fi
+
+# Builds the transport, the launcher and the trainers anew and tests them while Python can neither start nor load.
+# Elisa Learn keeps the script that withholds Python, and checks first that it stops programs that use it. The
+# compiler's launcher would use Python to check that it is up to date, and is told not to.
+test-without-python:
+	"$(CORE)/scripts/without_python.sh" --self-test
+	ELISA_ALLOW_STALE_STAGE1=1 "$(CORE)/scripts/without_python.sh" $(MAKE) --always-make all test-native PYTHON=
 
 # Optional Learn-backed reduction for independently accumulated ridge states.
 RIDGE_MODULE := src/elisa_le_distributed/_ridge$(if $(filter Windows_NT,$(OS)),.pyd,.so)

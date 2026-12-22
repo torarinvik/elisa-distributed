@@ -1,0 +1,86 @@
+# Elisa Learn is checked out at its main branch: its sources are compiled in, and it keeps the action that builds the
+# compiler and the script that withholds Python.
+name: checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  static:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.13'
+      - run: python -m pip install ruff==0.17.8
+      - run: make check PYTHON=python
+
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-26.04, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    defaults:
+      run:
+        working-directory: elisa-distributed
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          path: elisa-distributed
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: torarinvik/elisa-learn
+          path: elisa-learn
+          persist-credentials: false
+      - uses: ./elisa-learn/.github/actions/elisa-compiler
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Native programs, with Python out of reach
+        run: make test-without-python PYTHON=python
+      - name: Python bindings
+        run: |
+          make all test-native PYTHON=python 2>&1 | tee "$RUNNER_TEMP/bindings.log"
+          if grep "skipped '" "$RUNNER_TEMP/bindings.log"; then
+            echo "::error::a binding test was skipped"
+            exit 1
+          fi
+
+  cross:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 150
+    defaults:
+      run:
+        working-directory: elisa-distributed
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          path: elisa-distributed
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: torarinvik/elisa-learn
+          path: elisa-learn
+          persist-credentials: false
+      - uses: ./elisa-learn/.github/actions/elisa-compiler
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29  # v2.2.1
+        with:
+          version: 0.17.1
+      - run: make cross

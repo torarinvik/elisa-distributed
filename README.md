@@ -258,6 +258,8 @@ features and responses as 64-bit floats, all least significant byte first.
 `make test-native` checks the trainer against Python's fit, kills some of its
 processes and runs a C program on the transport's generated header,
 `build/elisa_group.h`. With `PYTHON=` it runs only what needs no Python.
+`make test-without-python` builds and runs that part where Python can neither
+start nor load.
 The trainer runs on one machine. Fits across machines still use
 `ridge.fit` from Python, described next.
 
@@ -522,7 +524,9 @@ process joins a group as a CPU or Metal process does.
 
 ## Test
 
-`make test` runs every test:
+`make check` needs no compiler: it runs `ruff` and fails when Python gains
+loops beyond those listed in `tests/python_loops.txt`, since recurring work
+belongs in Elisa. `make test` runs every test:
 
 - `tests/group/` checks the transport: every collective, the ring's sums
   for every small group size and many buffer lengths, its order of
