@@ -1,7 +1,5 @@
-/* One machine of a group that trains one network over blocks. The machines of this test have no GPU, so this program
-   lends the library a device of its own, which computes on the processor: a network of plain layers without a memory,
-   trained by gradient descent. What it learns is of no interest, but every sum, step and checkpoint goes the way that
-   a GPU's would.
+/* One machine of a group that trains one network over blocks on its processor, through the trainer of Elisa Learn's
+   library, which needs no GPU.
 
    blocks train PATH          train, save to PATH, go on, and go on again from PATH
    blocks resume PATH         go on from a PATH that another number of machines may have written */
@@ -10,104 +8,9 @@
 #include "machine.h"
 
 enum { BATCH = 24, INPUTS = 3, HIDDEN = 96, OUTPUTS = 2, STEPS = 40, LENGTH = 5, BLOCKS = STEPS / LENGTH, LAYERS = 3,
-       COUNTS = 15, LAYER_WORDS = 32, WORDS = LAYER_WORDS * LAYERS, ROOM = 1 << 16, GRADIENT = 16, STEP = 32 };
+       COUNTS = 15, LAYER_WORDS = 32, WORDS = LAYER_WORDS * LAYERS, ROOM = 1 << 16 };
 
 static float inputs[2 * STEPS * BATCH * INPUTS], targets[2 * STEPS * BATCH * OUTPUTS];
-
-/* The device: a network's state, and what its last block left. */
-typedef struct {
-    float *state, blocks[ROOM];
-    size_t numbers;
-} Device;
-
-static float bent(float value) { return value / (1 + fabsf(value)); }
-
-/* Adds the gradient of one sample's squared error to GRADIENT, and returns the error. */
-static double sample(const float *state, const uint32_t *layers, const float *given, const float *wanted, double *gradient) {
-    static float rates[LAYERS + 1][HIDDEN], credits[LAYERS + 1][HIDDEN];
-    double error = 0;
-    memcpy(rates[0], given, INPUTS * sizeof(float));
-    for (int index = 0; index < LAYERS; index++) {
-        const uint32_t *layer = layers + index * LAYER_WORDS;
-        for (uint32_t row = 0; row < layer[1]; row++) {
-            float total = state[layer[3] + row];
-            for (uint32_t column = 0; column < layer[0]; column++) total += state[layer[2] + row * layer[0] + column] * rates[index][column];
-            rates[index + 1][row] = index + 1 < LAYERS ? bent(total) : total;
-        }
-    }
-    for (int output = 0; output < OUTPUTS; output++) {
-        credits[LAYERS][output] = rates[LAYERS][output] - wanted[output];
-        error += 0.5 * credits[LAYERS][output] * credits[LAYERS][output];
-    }
-    size_t start = 0;
-    for (int index = 0; index < LAYERS; index++) start += layers[index * LAYER_WORDS + 1] * (layers[index * LAYER_WORDS] + 1);
-    for (int index = LAYERS - 1; index >= 0; index--) {
-        const uint32_t *layer = layers + index * LAYER_WORDS;
-        start -= layer[1] * (layer[0] + 1);
-        memset(credits[index], 0, sizeof credits[index]);
-        for (uint32_t row = 0; row < layer[1]; row++) {
-            float credit = credits[index + 1][row], slope = 1 - fabsf(rates[index + 1][row]);
-            if (index + 1 < LAYERS) credit *= slope * slope;
-            for (uint32_t column = 0; column < layer[0]; column++) {
-                gradient[start + row * layer[0] + column] += credit * rates[index][column];
-                credits[index][column] += credit * state[layer[2] + row * layer[0] + column];
-            }
-            gradient[start + (size_t)layer[1] * layer[0] + row] += credit;
-        }
-    }
-    return error;
-}
-
-static int32_t run_blocks(uintptr_t trainer, const uint32_t *layers, uint32_t layer_count, uint32_t networks, const float *given,
-                          const float *wanted, uint32_t samples, uint32_t steps, float dt, float tau_m, float tau_r, float eta,
-                          float weight_keep, const uint32_t *plan, float *loss, uintptr_t unused, uint32_t *taken,
-                          uint8_t *text, size_t text_room) {
-    Device *device = (Device *)trainer;
-    static double gradient[ROOM];
-    size_t next = 0;
-    double error = 0;
-    (void)networks, (void)dt, (void)tau_m, (void)tau_r, (void)weight_keep, (void)unused, (void)text, (void)text_room;
-    if (plan[1] & GRADIENT) {
-        memset(gradient, 0, sizeof gradient);
-        for (uint32_t row = 0; row < steps * samples; row++)
-            error += sample(device->state, layers, given + row * INPUTS, wanted + row * OUTPUTS, gradient);
-        for (size_t index = 0; index < ROOM; index++) device->blocks[index] = (float)(gradient[index] / samples);
-        *loss = (float)(error / (steps * samples));
-    }
-    for (uint32_t index = 0; plan[1] & STEP && index < layer_count; index++) {
-        const uint32_t *layer = layers + index * LAYER_WORDS;
-        for (uint32_t weight = 0; weight < layer[1] * (layer[0] + 1); weight++)
-            device->state[layer[2] + weight] -= eta * device->blocks[next++];
-    }
-    *taken = steps;
-    return 1;
-}
-
-static int32_t read_blocks(uintptr_t trainer, float *values, size_t count, uint32_t first, uint8_t *text, size_t room) {
-    (void)text, (void)room;
-    if (first + count > ROOM) return 0;
-    memcpy(values, ((Device *)trainer)->blocks + first, count * sizeof *values);
-    return 1;
-}
-
-static int32_t write_blocks(uintptr_t trainer, const float *values, size_t count, uint32_t first, uint8_t *text, size_t room) {
-    (void)text, (void)room;
-    if (first + count > ROOM) return 0;
-    memcpy(((Device *)trainer)->blocks + first, values, count * sizeof *values);
-    return 1;
-}
-
-static int32_t read_state(uintptr_t trainer, float *values, size_t count, uint8_t *text, size_t room) {
-    (void)text, (void)room;
-    memcpy(values, ((Device *)trainer)->state, count * sizeof *values);
-    return count == ((Device *)trainer)->numbers;
-}
-
-static int32_t write_state(uintptr_t trainer, const float *values, size_t count, uint32_t first, uint8_t *text, size_t room) {
-    (void)text, (void)room;
-    memcpy(((Device *)trainer)->state + first, values, count * sizeof *values);
-    return first + count == ((Device *)trainer)->numbers;
-}
 
 typedef struct {
     ElisaBlockDevice device;
@@ -115,6 +18,7 @@ typedef struct {
     ElisaBlockSeat seat;
     ElisaBlockProgress progress;
     uint32_t layers[WORDS];
+    size_t numbers;
 } Part;
 
 static void described(uint64_t *counts, float **cells, size_t *size) {
@@ -135,15 +39,20 @@ static Part placed(uint32_t rank, uint32_t size, int32_t *sockets) {
     float *cells;
     size_t cell_count;
     described(counts, &cells, &cell_count);
-    Device *device = calloc(1, sizeof *device);
-    REQUIRE(device != NULL);
-    device->numbers = elisa_blocks_state_size(counts, COUNTS, samples);
-    device->state = calloc(device->numbers, sizeof(float));
-    REQUIRE(device->state != NULL && elisa_blocks_share(counts, COUNTS, cells, cell_count, rank * samples, samples, part.layers,
-                                                        WORDS, device->state, device->numbers) == 0);
-    part.device = (ElisaBlockDevice){.trainer = (uintptr_t)device, .run_blocks = (uintptr_t)run_blocks,
-                                     .read_blocks = (uintptr_t)read_blocks, .write_blocks = (uintptr_t)write_blocks,
-                                     .read_state = (uintptr_t)read_state, .write_state = (uintptr_t)write_state};
+    part.numbers = elisa_blocks_state_size(counts, COUNTS, samples);
+    float *state = calloc(part.numbers, sizeof *state);
+    REQUIRE(state != NULL && elisa_blocks_share(counts, COUNTS, cells, cell_count, rank * samples, samples, part.layers, WORDS,
+                                                state, part.numbers) == 0);
+    part.device = (ElisaBlockDevice){
+        .trainer = elisa_learn_processor_create(state, part.numbers, 1, machine.message, MESSAGE_BYTES),
+        .run_blocks = (uintptr_t)elisa_learn_processor_run_blocks, .read_blocks = (uintptr_t)elisa_learn_processor_read_blocks,
+        .write_blocks = (uintptr_t)elisa_learn_processor_write_blocks, .read_state = (uintptr_t)elisa_learn_processor_read,
+        .write_state = (uintptr_t)elisa_learn_processor_write, .newton = (uintptr_t)elisa_learn_processor_newton,
+        .read_curvature = (uintptr_t)elisa_learn_processor_read_curvature,
+        .write_curvature = (uintptr_t)elisa_learn_processor_write_curvature,
+        .invert_curvature = (uintptr_t)elisa_learn_processor_invert_curvature};
+    REQUIRE(part.device.trainer != 0);
+    free(state);
     free(cells);
     return part;
 }
@@ -158,13 +67,15 @@ static void trained(Part *part, uint32_t first, double *losses) {
                                MESSAGE_BYTES) == 0);
 }
 
-/* How far the weights on this machine's device are from those on rank 0's. */
+/* How far the weights on this machine are from those on rank 0's. */
 static double strayed(Part *part) {
     static float own[ROOM], first[ROOM];
-    const float *state = ((Device *)part->device.trainer)->state;
+    float *state = calloc(part->numbers, sizeof *state);
     size_t count = 0;
+    REQUIRE(state != NULL && elisa_learn_processor_read(part->device.trainer, state, part->numbers, machine.message, MESSAGE_BYTES));
     for (const uint32_t *layer = part->layers; layer < part->layers + WORDS; layer += LAYER_WORDS)
         for (uint32_t weight = 0; weight < layer[1] * (layer[0] + 1); weight++) own[count++] = state[layer[2] + weight];
+    free(state);
     memcpy(first, own, sizeof first);
     REQUIRE(elisa_group_broadcast(machine.rank, machine.sockets, machine.size, 0, (uint8_t *)first, count * sizeof *first,
                                   machine.message, MESSAGE_BYTES));
