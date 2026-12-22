@@ -289,11 +289,25 @@ The rows file starts with the letters `ELROWS01`. Then come the number of
 features, of responses and of rows, as 64-bit integers, and then each row's
 features and responses as 64-bit floats, all least significant byte first.
 
+The same training is one call of the library that `make ridge` builds:
+
+| From | Call |
+| --- | --- |
+| C, with `build/elisa_ridge.h` | `elisa_ridge_train(&job, &lost, &cancelled)` |
+| Python | `ridge.train("rows.bin", "model.ridge", penalty=0.5, processes=4)` |
+
+Either can be cancelled from another thread, and Ctrl-C cancels the one in
+Python. The parts then stay for a call that resumes. The library starts its
+processes with `fork`, so it is not for Windows.
+
+The library also has `elisa_ridge_fit`, which merges and solves the learners
+that the processes of a group taught their own rows, on one machine or several.
+[`ridge_interface.elisa`](src/native/fitting/ridge_interface.elisa) is the
+contract, and [`ridge_consumer.c`](tests/native/ridge_consumer.c) uses all of it.
+
 `make test-native` checks the trainer against Python's fit, kills some of its
-processes and runs a C program on the transport's generated header,
-`build/elisa_group.h`. With `PYTHON=` it runs only what needs no Python.
-The trainer runs on one machine. Fits across machines still use
-`ridge.fit` from Python, described next.
+processes and runs C programs on the generated headers of every library. With
+`PYTHON=` it runs only what needs no Python.
 
 ## Fit a square-root ridge model
 
@@ -339,7 +353,7 @@ Even ranks merge those pairs concurrently. An unpaired final rank keeps
 its own state. Rank zero then collects one state per pair or singleton
 and finishes the same tree, preserving the order of arithmetic. The
 extra synchronization may outweigh the benefit for small groups.
-Rebuild both the transport and the ridge module before enabling this mode.
+Rebuild both with `make ridge` after an update: every rank must run the same version.
 
 With CPU measurement enabled on all ranks, `pair_cpu_ns` on the root
 contains each rank's native pair merge time, with zeros for ranks that
@@ -582,7 +596,7 @@ skip themselves on a machine without one.
 | Path | What it holds |
 | --- | --- |
 | `src/elisa_le_distributed/` | The Python library: process group, distributed population, launcher. |
-| `src/native/` | The transport, the launcher and the ridge trainer, in Elisa. `group.elisa`, `launch.elisa` and `ridge_train.elisa` are their entry files. |
+| `src/native/` | The transport, the launcher and the ridge trainer, in Elisa. `group.elisa`, `launch.elisa` and `ridge_train.elisa` are their entry files. `fitting/` holds the fits of populations and ridge models, and `blocks/` the training of one network. |
 | `examples/` | Scripts to run through the launcher. |
 | `benchmarks/` | Timings of the transport, run through the launcher. |
 | `tests/` | The tests: `group/` for the transport, `population/` for populations, `data_parallel/` for one network on many processes. |

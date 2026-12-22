@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-import sys
 import warnings
-from ctypes import CDLL, c_int32, c_uint32, create_string_buffer
+from ctypes import c_int32, c_uint32, create_string_buffer
 from functools import lru_cache
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
 from ._group import _MESSAGE_BYTES, GroupError
-from ._transport import VIEW
+from ._transport import VIEW, checked, library_path
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -30,13 +28,12 @@ def _function() -> Any:
     """The library's one function, or None where `make population` has not built it."""
     from elisa_learn.networks._dense_network import SIGNATURES
 
-    extension = {"darwin": ".dylib", "win32": ".dll"}.get(sys.platform, ".so")
-    path = Path(__file__).with_name("_population_fit" + extension)
+    path = library_path("_population_fit")
     if not path.is_file():
         warnings.warn(f"{path.name} is missing, so Python runs the passes of a population's fit: build it with "
                       "`make population`", RuntimeWarning, stacklevel=2)
         return None
-    function = CDLL(str(path)).elisa_population_fit
+    function = checked(path, "make population").elisa_population_fit
     function.argtypes = [*SIGNATURES["fit"], c_uint32, *VIEW, c_uint32, *VIEW]
     function.restype = c_int32
     return function

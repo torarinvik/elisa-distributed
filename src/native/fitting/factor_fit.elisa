@@ -1,0 +1,246 @@
+"""
+One ridge fit from square-root states that the processes of a group taught
+their own rows. `begun` shares the prior out, the caller adds its rows, and
+`finished` merges every state in the order of the ranks and solves the whole on
+rank 0. Where any process watches for a withdrawal, all of them vote between
+the stages, and none gets a result that another has refused.
+"""
+include "./ridge_tree.elisa"
+
+error FactorError:
+    # The processes were given different work, or one of them cannot take part.
+    Incompatible
+    # A process could not add its rows.
+    Accumulation
+    # A merge failed on some process, of the neighbours' states or along the tree.
+    Pair
+    Tree
+    # Rank 0 could not solve the whole.
+    Factor
+    Cancelled
+    # A process could not tell whether it withdraws.
+    Probe
+    # A process left, or did not answer in time.
+    Transport
+
+# Asked once at every vote.
+effect Resolve:
+    def answer() -> FactorFit::Answer
+
+module FactorFit:
+    public:
+        enum Answer:
+            Stay
+            Withdraw
+            Unknown
+
+        # Where the states meet: all on rank 0, or first with their neighbours, or level by level along a tree.
+        enum Route:
+            Gathered
+            Paired
+            Along
+
+        # A process's place in a group that `Group::connect` made, and where the transport says what went wrong.
+        struct Seat:
+            rank: u32
+            timeout: u32
+            sockets: view[i32]
+            ring: view[i32]
+            message: mutable view[u8]
+
+        # A packed factor and its transformed targets.
+        struct State:
+            upper: mutable view[f64]
+            targets: mutable view[f64]
+            width: usize
+
+        # What each merge cost the processor in nanoseconds: LEVELS numbers for each process, `Idle` where it merged
+        # nothing, and then rank 0's own reduction.
+        const Idle: u64 = 18446744073709551615
+
+        # How many levels a tree over so many processes has.
+        def levels(size: usize) -> usize:
+            while (1.usize() << count.u64()) < size |count: usize = 0| -> count:
+                count <- count + 1
+
+        # Agree on the work, whose IDENTITY is empty on a process that cannot take part, and leave this process its share
+        # of the prior. The answer says whether any process may withdraw.
+        def begun(seat: Seat, state: State, identity: view[u8], watching: bool) -> bool error[FactorError] can[Resolve, Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            watched = try agreed(seat, state, identity, watching)
+            try resolved(seat, watched)
+            catch SquareRootRidge::share_prior(state.upper, state.targets, state.width, seat.sockets.len):
+                _: watched
+                # Every process has the same prior, so that all refuse it. `finished` would tell them otherwise.
+                error _: raise FactorError.Accumulation
+
+        # Merge and solve. DONE says whether this process added its rows. Only rank 0's STATE and WEIGHTS are the whole's.
+        def finished(seat: Seat, state: State, weights: mutable view[f64], done: bool, route: Route, watched: bool, clock: i32, times: mutable view[u64]) -> void error[FactorError] can[Resolve, Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            raise FactorError.Accumulation if not try unanimous(seat, done)
+            try resolved(seat, watched)
+            match route:
+                Route.Along: try along_tree(seat, state, watched, clock, times)
+                Route.Paired: try with_neighbours(seat, state, watched, clock, times)
+                Route.Gathered: pass
+            raise FactorError.Factor if not try unanimous(seat, try reduced(seat, state, weights, route, clock, times))
+            try resolved(seat, watched)
+
+    private:
+        # The same number of bytes from every process, in rank order.
+        def collected(seat: Seat, own: view[u8]) -> darray[u8] error[FactorError] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            gathered: mutable darray[u8] = [0.u8() for _ in 0..<(own.len * seat.sockets.len)]
+            _ = |gathered|
+                lengths: darray[u64] = [own.len.u64() for _ in seat.sockets]
+                raise FactorError.Transport if Group::all_gather(seat.rank, seat.sockets, seat.timeout, own, gathered[:], lengths[:], seat.message) == 0
+            gathered
+
+        def unanimous(seat: Seat, fine: bool) -> bool error[FactorError] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            verdicts =
+                own: u8[1] = [1 if fine else 0]
+                try collected(seat, own[:])
+            all verdict in verdicts where verdict == 1
+
+        # Let every process say whether it withdraws, where any of them may.
+        def resolved(seat: Seat, watched: bool) -> void error[FactorError] can[Resolve, Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            return if not watched
+            answers =
+                own: u8[1] = [Resolve.answer().u8()]
+                try collected(seat, own[:])
+            raise FactorError.Probe if any answer in answers where answer == Answer.Unknown.u8()
+            raise FactorError.Cancelled if any answer in answers where answer == Answer.Withdraw.u8()
+
+        # Whether anyone watches, once all are found to have the same identity and prior.
+        def agreed(seat: Seat, state: State, identity: view[u8], watching: bool) -> bool error[FactorError] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            entries =
+                own: mutable darray[u8] = [1 if identity.len > 0 else 0, 1 if watching else 0]
+                _ = |own|
+                    digest = described(state, identity)
+                    own.extend(digest[:])
+                try collected(seat, own[:])
+            size = entries.count / seat.sockets.len
+            raise FactorError.Incompatible if any index, entry in entries.enumerate() where (index % size == 0 and entry == 0) or (index % size > 1 and entry != entries[index % size])
+            any index, entry in entries.enumerate() where index % size == 1 and entry == 1
+
+        def described(state: State, identity: view[u8]) -> darray[u8] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            parts: mutable darray[u8] =
+                digest = Sha256::digest(identity)
+                digest[:].clone()
+            _ = |parts|
+                words: u64[4] = [mixed(state.upper, FirstSeed), mixed(state.upper, SecondSeed), mixed(state.targets, FirstSeed), mixed(state.targets, SecondSeed)]
+                parts.extend(words_of(words[:]))
+            parts
+
+        const FirstSeed: u64 = 14695981039346656037
+        const SecondSeed: u64 = 1609587929392839161
+        const Multiplier: u64 = 11400714819323198485
+
+        # A mix of the numbers' bits that tells priors apart by accident, and is no defence against someone who makes two
+        # alike on purpose. Every step can be undone, so one number that differs always shows.
+        def mixed(values: view[f64], seed: u64) -> u64:
+            for value in values |state: u64 = seed| -> state:
+                next = (state ^ f64_to_bits(value)) * Multiplier
+                state <- next ^ (next >> 29)
+
+        # The bytes that lie where the numbers do.
+        def bytes_of(values: view[f64]) -> mutable view[u8] can[Unsafe.PointerCast]:
+            view_from_parts[u8](Memory::start_of[f64](values).cast[void&], 8 * values.len)
+
+        # The same for the times.
+        def words_of(values: view[u64]) -> mutable view[u8] can[Unsafe.PointerCast]:
+            view_from_parts[u8](Memory::start_of[u64](values).cast[void&], 8 * values.len)
+
+        def copied[Element](source: view[Element], destination: mutable view[Element]) -> void can[Abort.Panic]:
+            for index, value in source.enumerate() |destination|:
+                destination[index] <- value
+
+        # Merge the state that arrived in RIGHT and OTHER, and say what it cost, or nothing where they do not fit.
+        def merged(state: State, right: view[f64], other: mutable view[f64], clock: i32, time: mutable view[u64]) -> bool can[Memory.Allocate, Abort.Panic]:
+            catch RidgeTree::measured_merge(state.upper, state.targets, state.width, right, other, clock):
+                spent:
+                    time[0] <- spent
+                    true
+                error _:
+                    false
+
+        # Leave every process's times in TIMES.
+        def told(seat: Seat, own: view[u64], times: mutable view[u64]) -> void error[FactorError] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            return if own.len == 0
+            gathered = try collected(seat, words_of(own))
+            copied[u8](gathered[:], words_of(times[0:own.len * seat.sockets.len]))
+
+        # Whether a state arrives here from STRIDE ranks up.
+        def receives(seat: Seat, stride: usize) -> bool:
+            seat.rank.usize() % (2 * stride) == 0 and stride < seat.sockets.len - seat.rank.usize()
+
+        # One level of the tree. A process that could not merge still passes its state on, so that the others are not kept waiting.
+        def level_merged(seat: Seat, state: State, stride: usize, fine: bool, clock: i32, time: mutable view[u64], right: mutable view[f64], other: mutable view[f64]) -> bool error[FactorError] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            try passed_down(seat, stride.u32(), state.upper, right)
+            try passed_down(seat, stride.u32(), state.targets, other)
+            fine and (not receives(seat, stride) or merged(state, right, other, clock, time))
+
+        def along_tree(seat: Seat, state: State, watched: bool, clock: i32, times: mutable view[u64]) -> void error[FactorError] can[Resolve, Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            own: mutable darray[u64] = [Idle for _ in 0..<levels(seat.sockets.len)]
+            _ = |own|
+                fine =
+                    right: mutable darray[f64] = [0.0 for _ in state.upper]
+                    other: mutable darray[f64] = [0.0 for _ in state.targets]
+                    for level in 0..<own.count |fine: bool = true, own, right, other| -> fine:
+                        fine <- try level_merged(seat, state, 1.usize() << level.u64(), fine, clock, own[level:level + 1], right[:], other[:])
+                        try resolved(seat, watched)
+                raise FactorError.Tree if not try unanimous(seat, fine)
+            try told(seat, own[:], times)
+
+        def passed_down(seat: Seat, stride: u32, local: view[f64], incoming: mutable view[f64]) -> void error[FactorError] can[Unsafe.PointerCast]:
+            raise FactorError.Transport if Group::tree(seat.rank, seat.sockets, seat.ring, seat.timeout, stride, local, incoming, seat.message) == 0
+
+        def with_neighbours(seat: Seat, state: State, watched: bool, clock: i32, times: mutable view[u64]) -> void error[FactorError] can[Resolve, Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            return if seat.sockets.len == 1
+            _ =
+                own: mutable u64[1] = [0]
+                raise FactorError.Pair if not try unanimous(seat, try pair_merged(seat, state, receives(seat, 1), clock, own[:]))
+                try told(seat, own[:], times)
+            try resolved(seat, watched)
+
+        def pair_merged(seat: Seat, state: State, receiving: bool, clock: i32, time: mutable view[u64]) -> bool error[FactorError] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            right: mutable darray[f64] = [0.0 for _ in 0..<(state.upper.len if receiving else 0)]
+            other: mutable darray[f64] = [0.0 for _ in 0..<(state.targets.len if receiving else 0)]
+            try passed_over(seat, state.upper, right[:])
+            try passed_over(seat, state.targets, other[:])
+            not receiving or merged(state, right[:], other[:], clock, time)
+
+        def passed_over(seat: Seat, local: view[f64], incoming: mutable view[f64]) -> void error[FactorError] can[Unsafe.PointerCast]:
+            raise FactorError.Transport if Group::pair(seat.rank, seat.sockets, seat.ring, seat.timeout, local, incoming, seat.message) == 0
+
+        # Rank 0 takes every state that is left, merges them and solves. Whether that went well.
+        def reduced(seat: Seat, state: State, weights: mutable view[f64], route: Route, clock: i32, times: mutable view[u64]) -> bool error[FactorError] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            match route:
+                Route.Gathered: try solved_from(seat, state, weights, 1, clock, times)
+                Route.Paired: try solved_from(seat, state, weights, 2, clock, times)
+                Route.Along: try solved_from(seat, state, weights, seat.sockets.len, clock, times)
+
+        # The same, from the state of every STEP-th process.
+        def solved_from(seat: Seat, state: State, weights: mutable view[f64], step: usize, clock: i32, times: mutable view[u64]) -> bool error[FactorError] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            count = (seat.sockets.len + step - 1) / step
+            return (seat.rank != 0 or solved(1, state, state, weights, clock, times)) if count == 1
+            triangles: mutable darray[f64] = try left_over(seat, state.upper, step, count)
+            targets: mutable darray[f64] = try left_over(seat, state.targets, step, count)
+            seat.rank != 0 or solved(count, State{upper: triangles[:], targets: targets[:], width: state.width}, state, weights, clock, times)
+
+        # The states of every STEP-th process, on rank 0.
+        def left_over(seat: Seat, local: view[f64], step: usize, count: usize) -> darray[f64] error[FactorError] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            gathered: mutable darray[f64] = [0.0 for _ in 0..<(count * local.len if seat.rank == 0 else 0)]
+            _ = |gathered|
+                lengths: darray[u64] = [(8 * local.len).u64() if rank % step == 0 else 0 for rank in 0..<seat.sockets.len]
+                own = local[0:local.len if seat.rank.usize() % step == 0 else 0]
+                raise FactorError.Transport if Group::gather(seat.rank, seat.sockets, seat.timeout, bytes_of(own), bytes_of(gathered[:]), lengths[:], seat.message) == 0
+            gathered
+
+        def solved(count: usize, states: State, whole: State, weights: mutable view[f64], clock: i32, times: mutable view[u64]) -> bool can[Memory.Allocate, Abort.Panic]:
+            catch RidgeTree::measured_solve(count, states.width, states.upper, states.targets, weights, clock):
+                spent:
+                    times[times.len - 1] <- spent
+                    if count > 1:
+                        copied[f64](states.upper[0:whole.upper.len], whole.upper)
+                        copied[f64](states.targets[0:whole.targets.len], whole.targets)
+                    true
+                error _:
+                    false

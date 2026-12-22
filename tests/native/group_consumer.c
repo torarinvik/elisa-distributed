@@ -1,4 +1,5 @@
 /* A group of processes that use the transport through its generated header alone. */
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -7,7 +8,7 @@
 
 #include "elisa_group.h"
 
-enum { SIZE = 3 };
+enum { SIZE = 3, GROUPS = 4, ROUNDS = 200 };
 
 #define REQUIRE(condition)                                                                  \
     do {                                                                                    \
@@ -43,10 +44,49 @@ static void member(uint32_t rank, uint16_t port, const char *prefix) {
     REQUIRE(!elisa_group_barrier(rank, sockets, SIZE, 20, message, sizeof message));
 }
 
+/* One member of one of several groups whose members are all threads of this process. */
+typedef struct {
+    uint32_t rank;
+    uint16_t port;
+    char prefix[64];
+} Member;
+
+static void *threaded(void *given) {
+    const Member *own = given;
+    uint8_t message[256] = {0};
+    int32_t sockets[SIZE], ring[2];
+    uint64_t places[SIZE];
+    const char *address = "127.0.0.1";
+    REQUIRE(elisa_group_connect(own->rank, (const uint8_t *)address, strlen(address), own->port, (const uint8_t *)own->prefix,
+                                strlen(own->prefix), 20, sockets, SIZE, ring, 2, places, SIZE, message, sizeof message));
+    for (int round = 0; round < ROUNDS; round++) {
+        double sums[2] = {own->port, round * (own->rank + 1.0)}, scratch[2 * SIZE];
+        REQUIRE(elisa_group_ring_sum_f64(own->rank, sockets, SIZE, ring, 2, 20, sums, 2, scratch, 2, message, sizeof message));
+        REQUIRE(sums[0] == 3.0 * own->port && sums[1] == 6.0 * round);
+        REQUIRE(elisa_group_barrier(own->rank, sockets, SIZE, 20, message, sizeof message));
+    }
+    elisa_group_close(sockets, SIZE);
+    elisa_group_close(ring, 2);
+    return NULL;
+}
+
+static int groups_of_threads(uint16_t port) {
+    static Member members[GROUPS * SIZE];
+    pthread_t threads[GROUPS * SIZE];
+    for (uint32_t index = 0; index < GROUPS * SIZE; index++) {
+        members[index] = (Member){.rank = index % SIZE, .port = (uint16_t)(port + 1 + index / SIZE)};
+        snprintf(members[index].prefix, sizeof members[index].prefix, "/tmp/elisa-t-%d-%u", (int)getpid(), index / SIZE);
+        if (pthread_create(&threads[index], NULL, threaded, &members[index]) != 0) return 1;
+    }
+    for (uint32_t index = 0; index < GROUPS * SIZE; index++)
+        if (pthread_join(threads[index], NULL) != 0) return 1;
+    return 0;
+}
+
 int main(void) {
     uint16_t port = (uint16_t)(20000 + getpid() % 12000);
     char prefix[64];
-    int failed = 0;
+    int failed = elisa_distributed_abi_version() != 1 || elisa_group_protocol_version() == 0;
     snprintf(prefix, sizeof prefix, "/tmp/elisa-c-%d", (int)getpid());
     for (uint32_t rank = 0; rank < SIZE; rank++) {
         pid_t child = fork();
@@ -60,5 +100,5 @@ int main(void) {
         int status = 0;
         if (wait(&status) < 0 || status != 0) failed = 1;
     }
-    return failed;
+    return failed || groups_of_threads(port);
 }

@@ -4,11 +4,9 @@ from __future__ import annotations
 
 import ctypes
 import os
-import sys
 import threading
 import warnings
 from ctypes import (
-    CDLL,
     POINTER,
     Structure,
     byref,
@@ -21,7 +19,6 @@ from ctypes import (
 )
 from functools import lru_cache
 from inspect import Parameter, signature
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
 from elisa_learn import MultilayerGLE
@@ -43,7 +40,7 @@ from elisa_learn._gpu_training._curvature import DevicePreconditioner
 from elisa_learn._library_binding import Cancellation, flag
 
 from ._group import _MESSAGE_BYTES, GroupError
-from ._transport import VIEW
+from ._transport import VIEW, checked, library_path
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -102,13 +99,12 @@ class _Seat(Structure):
 @lru_cache(maxsize=1)
 def _library() -> Any:
     """The library, or None where `make blocks` has not built it."""
-    extension = {"darwin": ".dylib", "win32": ".dll"}.get(sys.platform, ".so")
-    path = Path(__file__).with_name("_blocks" + extension)
+    path = library_path("_blocks")
     if not path.is_file():
         warnings.warn(f"{path.name} is missing, so Python runs the blocks of a shared network's training: build it "
                       "with `make blocks`", RuntimeWarning, stacklevel=2)
         return None
-    native = CDLL(str(path))
+    native = checked(path, "make blocks")
     network = [POINTER(_Device), *VIEW, POINTER(_Plan)]
     signatures = {"train": [*network, POINTER(_Rule), POINTER(_Curvature), POINTER(_Progress), *VIEW, *VIEW, *VIEW,
                             POINTER(c_double), POINTER(c_uint32), POINTER(_Seat), *VIEW],
@@ -121,12 +117,12 @@ def _library() -> Any:
     return native
 
 
-def _finished(work: Callable[[], int], cancelled: Cancellation) -> int:
+def finished(work: Callable[[], int], cancelled: Cancellation) -> int:
     """What `work` returns. A signal such as Ctrl-C that raises in the main thread meanwhile sets `cancelled`."""
     if threading.current_thread() is not threading.main_thread():
         return work()
     results: list[int] = []
-    thread = threading.Thread(target=lambda: results.append(work()), name="elisa-shared-blocks")
+    thread = threading.Thread(target=lambda: results.append(work()), name="elisa-native-call")
     thread.start()
     try:
         thread.join()
@@ -265,7 +261,7 @@ class SharedBlocks:
 
         status = 0
         try:
-            status = _finished(lambda: self._group._lent(seated), cancelled)
+            status = finished(lambda: self._group._lent(seated), cancelled)
         finally:
             self._note(progress)
         if status:

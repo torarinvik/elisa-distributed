@@ -1,57 +1,6 @@
-"""Reduce rank-ordered square-root states using Elisa Learn."""
-include "std:effects.elisa"
-include "std:elisacore_runtime_clock.elisa"
-include "./training.elisa"
-include "estimation/square_root_ridge.elisa"
-
-module RidgeTree:
-    private:
-        def thread_time(clock: i32) -> u64 error[RidgeError]:
-            can Time.Read:
-                stamp: mutable MonotonicClockTime = MonotonicClockTime{seconds: 0, nanoseconds: 0}
-                raise RidgeError.Shape if monotonic_clock_read(clock, &stamp) != 0
-                (stamp.seconds * 1000000000 + stamp.nanoseconds).u64()
-
-        handler static Factors(width: usize, triangles: mutable view[f64], targets: mutable view[f64], right: mutable view[f64], responses: mutable view[f64]) for Training::Combine:
-            def merge(left: usize, other: usize) -> bool:
-                for index, value in triangles[other * right.len:(other + 1) * right.len].enumerate() |right|:
-                    right[index] <- value
-                for index, value in targets[other * responses.len:(other + 1) * responses.len].enumerate() |responses|:
-                    responses[index] <- value
-                can Memory.Allocate, Abort.Panic:
-                    catch SquareRootRidge::merge(triangles[left * right.len:(left + 1) * right.len], targets[left * responses.len:(left + 1) * responses.len], width, right, responses):
-                        value: true
-                        error _: false
-
-    public:
-        # Work on private copies. Solve only once, after the last merge.
-        def solve(count: usize, width: usize, triangles: mutable view[f64], targets: mutable view[f64], weights: mutable view[f64]) -> void error[RidgeError] can[Memory.Allocate, Abort.Panic]:
-            raise RidgeError.Shape if:
-                count == 0 or triangles.len % count != 0 or targets.len % count != 0
-                width == 0 or triangles.len < count or weights.len == 0 or weights.len != targets.len / count
-            return try SquareRootRidge::coefficients(triangles, targets, width, weights) if count == 1
-            _ = |triangles, targets|
-                right: mutable darray[f64] = [0.0 for _ in 0..<triangles.len / count]
-                responses: mutable darray[f64] = [0.0 for _ in 0..<weights.len]
-                can Training::Combine with Factors(width, triangles, targets, right[:], responses[:]):
-                    raise RidgeError.Shape if not Training::reduce(count)
-            try SquareRootRidge::coefficients(triangles[0:triangles.len / count], targets[0:weights.len], width, weights)
-
-        # Exclude argument conversion and result construction from native CPU.
-        def measured_solve(count: usize, width: usize, triangles: mutable view[f64], targets: mutable view[f64], weights: mutable view[f64], clock: i32) -> u64 error[RidgeError] can[Memory.Allocate, Abort.Panic]:
-            start = try thread_time(clock)
-            try solve(count, width, triangles, targets, weights)
-            (try thread_time(clock)) - start
-
-        def measured_merge(upper: mutable view[f64], targets: mutable view[f64], width: usize, right: view[f64], responses: mutable view[f64], clock: i32) -> u64 error[RidgeError] can[Memory.Allocate, Abort.Panic]:
-            start = try thread_time(clock)
-            try SquareRootRidge::merge(upper, targets, width, right, responses)
-            (try thread_time(clock)) - start
+"""Learn's square-root ridge arithmetic for Python callbacks, which add a process's own rows with it."""
+include "./fitting/ridge_tree.elisa"
 
 export pymodule _ridge:
-    fn measured_merge = RidgeTree::measured_merge
-    fn measured_solve = RidgeTree::measured_solve
     fn solve = RidgeTree::solve
-    fn share_prior = SquareRootRidge::share_prior
-    fn merge = SquareRootRidge::merge
     fn update = SquareRootRidge::update

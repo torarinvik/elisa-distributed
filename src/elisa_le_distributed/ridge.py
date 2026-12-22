@@ -1,13 +1,18 @@
 """One collective fit from compatible, independent square-root ridge shards."""
 from __future__ import annotations
 
+import json
+import os
 import time
 from array import array
 from collections.abc import Callable
+from ctypes import c_void_p, cast
 from dataclasses import dataclass
-from hashlib import sha256
 
-from . import _ridge
+from elisa_learn._library_binding import Cancellation, flag
+
+from . import _ridge  # noqa: F401 - `_ridge.update` adds rows in a callback
+from . import _ridge_library as _native
 from ._group import ProcessGroup
 
 
@@ -41,45 +46,74 @@ class ReductionCancelled(ReductionError):
     """At least one participant withdrew before the final vote."""
 
 
-def _check_cancellation(group, cancelled):
-    # Even a broken local probe must participate in the same collective.
-    error = None
+def train(rows: str | os.PathLike[str], checkpoint: str | os.PathLike[str], *, penalty: float, processes: int = 1,
+          save_every: int = 65536, retries: int = 2, timeout: int = 3600, resume: bool = False,
+          cancelled: Cancellation | None = None) -> int:
+    """Teach a ridge learner the rows of a file with processes of its own on this machine, as `build/ridge_train` does.
+
+    The answer is how often a process was lost and all went on from what they had kept. `cancelled` or Ctrl-C ends the
+    training, whose parts then stay beside `checkpoint` for a call with `resume`.
+    """
+    from ._shared_blocks import finished
+
+    for name, count, least in (("processes", processes, 1), ("save_every", save_every, 1), ("retries", retries, 0),
+                               ("timeout", timeout, 1)):
+        if type(count) is not int or not least <= count < 2**31:
+            raise ValueError(f"{name} must be a whole number of at least {least}")
+    request = Cancellation() if cancelled is None else cancelled
+    lost = [0]
+
+    def call() -> int:
+        status, lost[0] = _native.train(rows, checkpoint, penalty, processes, save_every, retries, timeout, resume,
+                                        flag(request))
+        return status
+
+    status = finished(call, request)
+    if status == _native.CANCELLED:
+        raise ReductionCancelled("ridge training cancelled")
+    if status:
+        raise ReductionError(_native.described(status))
+    return lost[0]
+
+
+class _Probe:
+    """The caller's probe as a function of C, which keeps the error that it raised."""
+
+    def __init__(self, cancelled: Callable[[], bool] | None) -> None:
+        self.error: Exception | None = None
+        self._cancelled = cancelled
+        self._function = _native.PROBE(self._answer)
+        self.address = None if cancelled is None else cast(self._function, c_void_p).value
+
+    def _answer(self) -> int:
+        try:
+            stop = self._cancelled()
+            if type(stop) is not bool:
+                raise TypeError("cancellation probe must return a bool")
+        except Exception as error:  # noqa: BLE001 - every rank hears that the probe failed
+            self.error = error
+            return _native.UNKNOWN
+        return int(stop)
+
+
+def _identity(group: ProcessGroup, plan: RidgePlan, shard: int, upper: array, targets: array, route: tuple[bool, bool]
+              ) -> bytes:
+    """What must be the same on every rank apart from the prior, or nothing where this rank cannot take part."""
     try:
-        stop = cancelled() if cancelled is not None else False
-        if type(stop) is not bool:
-            raise TypeError("cancellation probe must return a bool")
-    except Exception as exc:  # noqa: BLE001 - report probe failure to every rank
-        error = exc
-        stop = False
-    failures, withdrawals = group.all_reduce_sum((error is not None, stop))
-    if failures:
-        raise ReductionError("cancellation probe failed") from error
-    if withdrawals:
-        raise ReductionCancelled("ridge fit cancelled")
-
-
-def _manifest(plan, shard, upper, targets):
-    if any(type(n) is not int or n <= 0 for n in (plan.width, plan.outputs)):
-        raise ValueError("invalid dimensions")
-    names = (plan.encoder, plan.alphabet, plan.version, plan.batch)
-    if any(not isinstance(name, str) or not name for name in names):
-        raise ValueError("missing identity")
-    if type(shard) is not int:
-        raise ValueError("invalid shard")
-    if upper.typecode != "d" or targets.typecode != "d":
-        raise ValueError("expected FP64 arrays")
-    if len(upper) != plan.width * (plan.width + 1) // 2 or len(targets) != plan.width * plan.outputs:
-        raise ValueError("invalid prior shape")
-    digest = sha256(upper)
-    digest.update(targets)
-    return [shard, plan.width, plan.outputs, *names, digest.hexdigest()]
-
-
-def _merge(triangle, responses, width, right, other, measure_cpu):
-    if measure_cpu:
-        return _ridge.measured_merge(triangle, responses, width, right, other, time.CLOCK_THREAD_CPUTIME_ID)
-    _ridge.merge(triangle, responses, width, right, other)
-    return 0
+        if any(type(n) is not int or n <= 0 for n in (plan.width, plan.outputs)):
+            return b""
+        names = (plan.encoder, plan.alphabet, plan.version, plan.batch)
+        if any(not isinstance(name, str) or not name for name in names):
+            return b""
+        if type(shard) is not int or shard != group.rank or all(route):
+            return b""
+        if upper.typecode != "d" or targets.typecode != "d":
+            return b""
+        if len(upper) != plan.width * (plan.width + 1) // 2 or len(targets) != plan.width * plan.outputs:
+            return b""
+        return json.dumps([plan.width, plan.outputs, *names, *route]).encode()
+    except (ValueError, TypeError, AttributeError):
+        return b""
 
 
 def fit(group: ProcessGroup, plan: RidgePlan, shard: int, upper: array, targets: array,
@@ -95,92 +129,48 @@ def fit(group: ProcessGroup, plan: RidgePlan, shard: int, upper: array, targets:
     withdrawal between stages. No candidate escapes a cancelled fit.
     Empty shards leave it untouched. All ranks must participate in order.
     """
-    try:
-        manifest = _manifest(plan, shard, upper, targets) + [bool(paired), bool(tree), cancelled is not None]
-        if paired and tree:
-            manifest = None
-    except (ValueError, TypeError, AttributeError, BufferError):
-        manifest = None
-    manifests = group.all_gather_objects(manifest)
-    if any(not item or item[0] != rank or item[1:-1] != manifests[0][1:-1]
-           for rank, item in enumerate(manifests)):
-        raise ReductionError("invalid shard assignment or incompatible ridge plans or priors")
-
-    watch = any(item[-1] for item in manifests)
-    if watch:
-        _check_cancellation(group, cancelled)
+    route = bool(paired), bool(tree)
+    identity = _identity(group, plan, shard, upper, targets, route)
+    state = [array("d")] * 2 if not identity else [upper[:], targets[:]]
+    probe = _Probe(cancelled)
+    status, watched = _native.begin(group, *state, plan.width if identity else 0, identity, probe.address)
+    _checked(status, probe.error)
     error = None
     try:
-        triangle, responses = upper[:], targets[:]
-        if tree:
-            right = array("d", [0.0]) * len(triangle)
-            other = array("d", [0.0]) * len(responses)
-        _ridge.share_prior(triangle, responses, plan.width, group.size)
-        accumulate(triangle, responses)
-        if len(triangle) != len(upper) or len(responses) != len(targets):
+        accumulate(*state)
+        if len(state[0]) != len(upper) or len(state[1]) != len(targets):
             raise ValueError("accumulator resized its state")
-    except Exception as exc:  # noqa: BLE001 - every rank must receive the failure before returning
-        error = exc
-    if not all(group.all_gather_objects(error is None)):
-        raise ReductionError("shard accumulation failed") from error
+    except Exception as failure:  # noqa: BLE001 - every rank must receive the failure before returning
+        error = failure
+        state = [upper[:], targets[:]]
+    weights = array("d", bytes(8 * len(targets)))
+    clock = time.CLOCK_THREAD_CPUTIME_ID if measure_cpu else -1
+    status, times = _native.finish(group, *state, weights, plan.width, error is None, _native.ROUTES[route], probe.address,
+                                   watched, clock)
+    _checked(status, error or probe.error)
+    if not group.is_root:
+        return None
+    levels = (group.size - 1).bit_length()
+    pairs = tuple(times[:group.size]) if paired and group.size > 1 else ()
+    along = tuple(tuple(spent for spent in times[levels * rank:levels * (rank + 1)] if spent != _native.IDLE)
+                  for rank in range(group.size)) if tree else ()
+    return RidgeFit(*state, weights, times[-1] if measure_cpu else None, pairs, along)
 
-    if watch:
-        _check_cancellation(group, cancelled)
-    count = group.size
-    pair_times = ()
-    tree_times = ()
-    if tree:
-        timings = []
-        for level in range((count - 1).bit_length()):
-            stride = 1 << level
-            group._tree_doubles(triangle, right, stride)
-            group._tree_doubles(responses, other, stride)
-            if group.rank % (2 * stride) == 0 and group.rank + stride < count and error is None:
-                try:
-                    timings.append(_merge(triangle, responses, plan.width, right, other, measure_cpu))
-                except Exception as exc:  # noqa: BLE001 - drain transfers before rejecting on all ranks
-                    error = exc
-            if watch:
-                _check_cancellation(group, cancelled)
-        reports = group.all_gather_objects(timings if error is None else None)
-        if None in reports:
-            raise ReductionError("tree reduction failed") from error
-        tree_times = tuple(map(tuple, reports))
-        factors, projected = triangle, responses
-        count = 1
-    else:
-        if paired and count > 1:
-            right = group._pair_doubles(triangle)
-            other = group._pair_doubles(responses)
-            elapsed = 0
-            if right is not None:
-                try:
-                    elapsed = _merge(triangle, responses, plan.width, right, other, measure_cpu)
-                except Exception as exc:  # noqa: BLE001 - agree on failure before the gather
-                    error = exc
-            pair_times = tuple(group.all_gather_objects(elapsed if error is None else None))
-            if None in pair_times:
-                raise ReductionError("pair reduction failed") from error
-            if watch:
-                _check_cancellation(group, cancelled)
-            count = (count + 1) // 2
-        factors = group._gather_equal_doubles(triangle, paired=paired)
-        projected = group._gather_equal_doubles(responses, paired=paired)
-    result = None
-    if group.is_root:
-        try:
-            weights = array("d", [0.0]) * len(targets)
-            reduction_cpu_ns = None
-            if measure_cpu:
-                reduction_cpu_ns = _ridge.measured_solve(count, plan.width, factors, projected,
-                                                         weights, time.CLOCK_THREAD_CPUTIME_ID)
-            else:
-                _ridge.solve(count, plan.width, factors, projected, weights)
-            result = RidgeFit(factors[:len(upper)], projected[:len(targets)], weights, reduction_cpu_ns, pair_times, tree_times)
-        except Exception as exc:  # noqa: BLE001 - every rank must receive the failure before returning
-            error = exc
-    if not group.broadcast_object(error is None):
-        raise ReductionError("factor reduction failed") from error
-    if watch:
-        _check_cancellation(group, cancelled)
-    return result
+
+def _checked(status: int, cause: Exception | None) -> None:
+    """Raise what `status` says, on this rank as on all of them."""
+    if status == _native.CANCELLED:
+        raise ReductionCancelled("ridge fit cancelled")
+    if status:
+        raise ReductionError(_REFUSALS.get(status, "invalid arrays or settings")) from cause
+
+
+# What each status of the library says.
+_REFUSALS = {
+    70: "invalid shard assignment or incompatible ridge plans or priors",
+    71: "shard accumulation failed",
+    72: "pair reduction failed",
+    73: "tree reduction failed",
+    74: "factor reduction failed",
+    75: "cancellation probe failed",
+}

@@ -1,5 +1,6 @@
 /* Processes that fit one population together, as C programs would: Elisa Learn's library makes the networks. */
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -7,14 +8,9 @@
 #include <unistd.h>
 
 #include "elisa_learn_networks.h"
-/* Both headers declare the settings, which are the same. */
-#define ElisaLearnNetworkRule SharedNetworkRule
-#define ElisaLearnFitPlan SharedFitPlan
 #include "elisa_population.h"
-#undef ElisaLearnNetworkRule
-#undef ElisaLearnFitPlan
 
-enum { SIZE = 2, NETWORKS = 3, BATCH = 2, INPUTS = 2, HIDDEN = 5, STEPS = 6, PASSES = 20, COUNTS = 12 };
+enum { SIZE = 2, NETWORKS = 3, BATCH = 2, INPUTS = 2, HIDDEN = 5, STEPS = 6, PASSES = 20, MANY = 200000, COUNTS = 12 };
 
 #define REQUIRE(condition)                                                                  \
     do {                                                                                    \
@@ -27,27 +23,36 @@ enum { SIZE = 2, NETWORKS = 3, BATCH = 2, INPUTS = 2, HIDDEN = 5, STEPS = 6, PAS
 static float inputs[NETWORKS * STEPS * BATCH * INPUTS], targets[NETWORKS * STEPS * BATCH];
 static uint8_t message[256];
 static size_t cells_of_one;
+static uint32_t cancelled;
 
 /* Fit the networks FIRST up to LAST of the population, and leave every network's losses in `losses`. */
 static float *fitted(uint32_t rank, const int32_t *sockets, size_t size, uint64_t first, uint64_t last, double *losses,
-                     double rate, int32_t expected) {
+                     double rate, size_t count, int32_t expected) {
     uint64_t counts[COUNTS], widths[] = {INPUTS, HIDDEN, 1}, activations[] = {1, 0}, extras[] = {0, 0}, passes[2];
-    SharedNetworkRule rule = {.dt = 0.1, .tau_m = 0.4, .tau_r = 0.3, .threads = 1};
-    SharedFitPlan plan = {.copies = 1, .hold = 1, .rested = 1, .shuffled = 1};
-    double rates[PASSES], seconds[PASSES];
+    ElisaLearnNetworkRule rule = {.dt = 0.1, .tau_m = 0.4, .tau_r = 0.3, .threads = 1};
+    ElisaLearnFitPlan plan = {.copies = 1, .hold = 1, .rested = 1, .shuffled = 1};
+    double *rates = calloc(2 * count, sizeof *rates), *seconds = rates + count;
     size_t own = last - first, frame = STEPS * BATCH;
     REQUIRE(elisa_learn_network_describe(counts, COUNTS, BATCH, widths, 3, activations, 2, extras, 2, 0) == 0);
     cells_of_one = elisa_learn_network_cells(counts, COUNTS);
     size_t cells = own * cells_of_one;
     float *network = calloc(cells, sizeof *network);
     REQUIRE(network != NULL && elisa_learn_network_begin(counts, COUNTS, network, cells, 1 + 2 * first) == 0);
-    for (int pass = 0; pass < PASSES; pass++) rates[pass] = rate;
-    REQUIRE(elisa_population_fit(counts, COUNTS, network, cells, &rule, &plan, rates, PASSES,
+    REQUIRE(rates != NULL);
+    for (size_t pass = 0; pass < count; pass++) rates[pass] = rate;
+    REQUIRE(elisa_population_fit(counts, COUNTS, network, cells, &rule, &plan, rates, count,
                                  inputs + first * frame * INPUTS, own * frame * INPUTS, targets + first * frame,
-                                 own * frame, NULL, 0, NULL, 0, losses, PASSES * NETWORKS, NULL, 0, seconds, PASSES,
-                                 passes, 2, NULL, rank, sockets, size, 20, message, sizeof message) == expected);
-    REQUIRE(expected != 0 || passes[0] == PASSES);
+                                 own * frame, NULL, 0, NULL, 0, losses, count * NETWORKS, NULL, 0, seconds, count,
+                                 passes, 2, &cancelled, rank, sockets, size, 20, message, sizeof message) == expected);
+    REQUIRE(expected != 0 || passes[0] == count);
+    free(rates);
     return network;
+}
+
+static void *cancelling(void *unused) {
+    usleep(50000);
+    __atomic_store_n(&cancelled, 1, __ATOMIC_RELEASE);
+    return unused;
 }
 
 static void member(uint32_t rank, uint16_t port, const char *prefix) {
@@ -58,15 +63,23 @@ static void member(uint32_t rank, uint16_t port, const char *prefix) {
     REQUIRE(elisa_group_connect(rank, (const uint8_t *)address, strlen(address), port, (const uint8_t *)prefix,
                                 strlen(prefix), 20, sockets, SIZE, ring, 2, places, SIZE, message, sizeof message));
     uint64_t first = rank == 0 ? 0 : 2, last = rank == 0 ? 2 : NETWORKS;
-    float *one = fitted(0, alone, 1, 0, NETWORKS, whole, 0.05, 0);
-    float *part = fitted(rank, sockets, SIZE, first, last, shared, 0.05, 0);
+    float *one = fitted(0, alone, 1, 0, NETWORKS, whole, 0.05, PASSES, 0);
+    float *part = fitted(rank, sockets, SIZE, first, last, shared, 0.05, PASSES, 0);
     REQUIRE(memcmp(whole, shared, sizeof whole) == 0);
     REQUIRE(memcmp(one + first * cells_of_one, part, (last - first) * cells_of_one * sizeof *part) == 0);
     REQUIRE(whole[PASSES * NETWORKS - 1] < whole[NETWORKS - 1]);
     /* One process's own mistake ends the fit of both, and the group stays usable. */
-    free(fitted(rank, sockets, SIZE, first, last, shared, rank == 0 ? NAN : 0.05, rank == 0 ? 11 : 13));
+    free(fitted(rank, sockets, SIZE, first, last, shared, rank == 0 ? NAN : 0.05, PASSES, rank == 0 ? 11 : 13));
     REQUIRE(rank == 0 || strstr((char *)message, "another process") != NULL);
     REQUIRE(elisa_group_barrier(rank, sockets, SIZE, 20, message, sizeof message));
+    /* A thread of one process cancels the running fit of both. */
+    pthread_t thread;
+    double *many = calloc(MANY * NETWORKS, sizeof *many);
+    REQUIRE(many != NULL && (rank == 0 || pthread_create(&thread, NULL, cancelling, NULL) == 0));
+    free(fitted(rank, sockets, SIZE, first, last, many, 0.05, MANY, 5));
+    REQUIRE(many[0] > 0 && (rank == 0 || pthread_join(thread, NULL) == 0));
+    REQUIRE(elisa_group_barrier(rank, sockets, SIZE, 20, message, sizeof message));
+    free(many);
     free(one);
     free(part);
     elisa_group_close(sockets, SIZE);

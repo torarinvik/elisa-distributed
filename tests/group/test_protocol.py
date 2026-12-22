@@ -10,8 +10,9 @@ import socket
 import struct
 import time
 import unittest
+from unittest import mock
 
-from elisa_le_distributed import GroupError, ProcessGroup
+from elisa_le_distributed import GroupError, ProcessGroup, _transport
 from elisa_le_distributed._transport import protocol_version
 from harness import free_port, in_threads
 
@@ -65,6 +66,12 @@ def greeting(operation, version, payload=b""):
 class ProtocolTest(unittest.TestCase):
     def test_the_transport_speaks_version_two(self):
         self.assertEqual(protocol_version(), 2)
+
+    def test_a_library_of_another_version_is_refused(self):
+        path = _transport.library_path("_transport")
+        self.assertIsNotNone(_transport.checked(path, "make"))
+        with mock.patch.object(_transport, "_ABI_VERSION", 0), self.assertRaisesRegex(RuntimeError, "build it again"):
+            _transport.checked(path, "make")
 
     def test_rank_zero_greets_first_and_turns_away_another_version(self):
         port = free_port()

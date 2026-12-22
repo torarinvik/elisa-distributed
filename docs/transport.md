@@ -316,6 +316,11 @@ the interface as a pointer and a length.
 | `elisa_group_star_sum_f32`, `_f64` | Sum through the star; rank 0 also lends a buffer for what arrives. |
 | `elisa_group_ring_sum_f32`, `_f64` | Sum round the ring; every process lends a buffer for one chunk. |
 
+The libraries for populations, block learning and ridge fits hold these
+functions too, so that a program that uses one of them needs no other for its
+group. Link a program with the object file of one of them at most, and load
+further ones as shared libraries.
+
 ## Source files
 
 | File | What it holds |

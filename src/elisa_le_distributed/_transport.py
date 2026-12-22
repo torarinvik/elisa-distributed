@@ -21,12 +21,30 @@ def transport():
 
 
 def _opened():
-    extension = {"darwin": ".dylib", "win32": ".dll"}.get(sys.platform, ".so")
-    library = Path(__file__).with_name("_transport" + extension)
     try:
-        return CDLL(str(library))
+        return checked(library_path("_transport"), "make")
     except OSError as error:
         raise RuntimeError(f"unable to load the native transport; build it with make: {error}") from error
+
+
+# The version of the C interface that this package calls.
+_ABI_VERSION = 1
+
+
+def library_path(stem):
+    """Where the library of this name lies on this system, whether or not it has been built."""
+    return Path(__file__).with_name(stem + {"darwin": ".dylib", "win32": ".dll"}.get(sys.platform, ".so"))
+
+
+def checked(path, command):
+    """The library at `path`, which `command` builds, once it is found to have the C interface this package calls."""
+    library = CDLL(str(path))
+    version = getattr(library, "elisa_distributed_abi_version", None)
+    if version is not None:
+        version.argtypes, version.restype = [], c_uint32
+    if version is None or version() != _ABI_VERSION:
+        raise RuntimeError(f"{path.name} was built for another version of this package: build it again with `{command}`")
+    return library
 
 
 def _declared(native):

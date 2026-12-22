@@ -1,0 +1,181 @@
+"""
+The C interface of ridge fits by several processes. The library holds the
+transport of `group.elisa` too, whose connections the fits in a group borrow.
+
+`elisa_ridge_train` starts processes of its own on this machine and teaches one
+learner the rows of a file, as the program `ridge_train` does. The checkpoint
+it writes is Elisa Learn's, for `elisa_learn_ridge_load`. `lost` receives how
+often a process was lost and all went on from what they had kept. The processes
+begin as copies of the caller's, so call it while no other thread of the caller
+is inside a library that does not allow for `fork`.
+
+`elisa_ridge_fit` merges learners that the processes of a group have taught
+their own rows. Each began with the same penalty and an equal share of it, from
+`elisa_learn_ridge_share`. `identity` is any bytes that must be the same on all
+of them. Rank 0's learner ends as the whole, solved.
+
+`elisa_ridge_begin` and `elisa_ridge_finish` do the same with packed factors,
+and a caller that adds its rows between them. `identity` is empty on a process
+that cannot take part, which makes all of them refuse. `probe` is null, or a
+function `int32_t probe(void)` that answers 0 to go on, 1 to withdraw and 2
+where it cannot tell. `watched` tells the second call whether any process has
+one. `route` is 0 to merge all on rank 0, 1 to merge neighbours first and 2 to
+merge along a tree. `times` has room for `elisa_ridge_times` numbers: for each
+process the nanoseconds of each of its merges, with 18446744073709551615 at a
+level of the tree where it merged nothing, and then those of rank 0's
+reduction. They are nought where `clock` is negative, and otherwise measured
+with that clock.
+
+Every process of a group calls at the same time. Every array is borrowed for
+the call only. The statuses are 0 on success and those that
+`elisa_ridge_status_text` describes. A fit that fails on one process fails on
+all, leaves the group usable unless the status is 13, and leaves its arrays to
+be thrown away. When any thread of any process stores a nonzero value where
+its `cancelled` points, `elisa_ridge_fit` ends on all of them.
+"""
+include "./ridge_training.elisa"
+include "./factor_fit.elisa"
+
+struct ElisaRidgeJob layout(c):
+    # The rows to learn, as `rows.elisa` lays them out, and where to write the checkpoint.
+    rows: cstr
+    checkpoint: cstr
+    penalty: f64
+    # After how many rows each process keeps what it has learned.
+    save_every: u64
+    processes: u32
+    # How often to start again after a process is lost.
+    retries: u32
+    # How many seconds the processes wait for each other.
+    timeout: u32
+    # Whether to go on from what an earlier call kept.
+    resume: u32
+
+module RidgeInterface:
+    private:
+        const Success: i32 = 0
+        const Shape: i32 = 1
+        const Cancelled: i32 = 5
+        const Parted: i32 = 13
+
+        # Asks the caller's function, where it gave one.
+        handler static Probed(probe: uintptr) for Resolve:
+            def answer() -> FactorFit::Answer:
+                can Unsafe{PointerCast,IndirectCall}:
+                    found: i32 = 0 if probe == 0 else probe.cast[void&].call_as[fn() -> i32]()
+                    match found:
+                        0: FactorFit::Answer.Stay
+                        1: FactorFit::Answer.Withdraw
+                        _: FactorFit::Answer.Unknown
+
+        # The caller hears how many there were once the training is over.
+        handler static Counted for Losses:
+            def happened() -> void:
+                pass
+
+        handler static Asked(cancelled: u32&?) for Withdrawal:
+            def requested() -> bool:
+                can Cancellation with Flagged(cancelled):
+                    Cancellation.requested()
+
+        def training(reason: TrainError) -> i32:
+            match reason:
+                TrainError.Usage: Shape
+                TrainError.Rows: 65
+                TrainError.Learner: 66
+                TrainError.Checkpoint: 67
+                TrainError.Processes: 68
+                TrainError.Group: Parted
+                TrainError.Withdrawn: Cancelled
+
+        def reducing(reason: ReductionError) -> i32:
+            match reason:
+                ReductionError.Transport: Parted
+                ReductionError.Refused: 70
+                ReductionError.Cancelled: Cancelled
+
+        def fitting(reason: FactorError) -> i32:
+            match reason:
+                FactorError.Incompatible: 70
+                FactorError.Accumulation: 71
+                FactorError.Pair: 72
+                FactorError.Tree: 73
+                FactorError.Factor: 74
+                FactorError.Probe: 75
+                FactorError.Cancelled: Cancelled
+                FactorError.Transport: Parted
+
+        def route_of(route: u32) -> FactorFit::Route:
+            match route:
+                1: FactorFit::Route.Paired
+                2: FactorFit::Route.Along
+                _: FactorFit::Route.Gathered
+
+        # Whether the arrays hold a factor of WIDTH and at least one response.
+        def shaped(upper: usize, targets: usize, width: u64) -> bool:
+            width > 0 and width < 4294967296 and upper.u64() == width * (width + 1) / 2 and targets > 0 and targets.u64() % width == 0
+
+    public:
+        def text(status: i32) -> cstr:
+            match status:
+                0: "success"
+                1: "the arrays or settings do not have the shape the call needs"
+                5: "cancelled"
+                13: "the group was lost: a process left, or did not answer in time"
+                65: "the file of rows could not be read, or is not one"
+                66: "the learner refused the penalty or a row, such as one that is infinite or not a number"
+                67: "a checkpoint could not be read or written"
+                68: "processes could not be started, or were lost too often"
+                70: "the processes were given different work, or one of them could not do its part"
+                71: "a process could not add its rows"
+                72: "neighbours could not merge their states"
+                73: "states could not be merged along the tree"
+                74: "the whole could not be merged and solved"
+                75: "a process could not tell whether it withdraws"
+                _: "unknown status"
+
+        def train(job: ElisaRidgeJob&, lost: mutable u32&, cancelled: u32&?) -> i32 can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe{PointerCast,PointerArithmetic}, Thread.Sleep]:
+            can Losses with Counted():
+                catch RidgeTraining::run(TrainOptions{rows: job.rows, checkpoint: job.checkpoint, penalty: job.penalty, processes: job.processes, retries: job.retries, save_every: job.save_every.usize(), timeout: job.timeout, resume: job.resume != 0}, cancelled):
+                    count:
+                        lost[0] <- count
+                        Success
+                    error reason:
+                        training(reason)
+
+        def fit(counts: mutable view[u64], cells: mutable view[f64], identity: view[u8], cancelled: u32&?, rank: u32, sockets: view[i32], ring: view[i32], timeout: u32) -> i32 can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            return Shape if counts.len != RidgeLearners::Counts or cells.len == 0 or rank.usize() >= sockets.len or ring.len != 2 or timeout == 0
+            can Withdrawal with Asked(cancelled):
+                catch RidgeFit::fit(StateReduction::Seat{rank: rank, timeout: timeout, sockets: sockets, ring: ring}, RidgeLearner{counts: counts, cells: cells}, identity):
+                    _: Success
+                    error reason: reducing(reason)
+
+        def times(size: u64) -> u64:
+            size * (1.usize() if size < 3 else FactorFit::levels(size.usize())).u64() + 1
+
+        def begin(upper: mutable view[f64], targets: mutable view[f64], width: u64, identity: view[u8], probe: uintptr, watched: mutable u32&, rank: u32, sockets: view[i32], timeout: u32, message: mutable view[u8]) -> i32 can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            return Shape if rank.usize() >= sockets.len or timeout == 0
+            # A process whose arrays do not fit still tells the others.
+            known = identity[0:identity.len if shaped(upper.len, targets.len, width) else 0]
+            can Resolve with Probed(probe):
+                catch FactorFit::begun(FactorFit::Seat{rank: rank, timeout: timeout, sockets: sockets, ring: sockets[0:0], message: message}, FactorFit::State{upper: upper, targets: targets, width: width.usize()}, known, probe != 0):
+                    any_probe:
+                        watched[0] <- (1 if any_probe else 0)
+                        Success
+                    error reason:
+                        fitting(reason)
+
+        def finish(upper: mutable view[f64], targets: mutable view[f64], weights: mutable view[f64], width: u64, done: u32, route: u32, probe: uintptr, watched: u32, clock: i32, spent: mutable view[u64], rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, message: mutable view[u8]) -> i32 can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            return Shape if rank.usize() >= sockets.len or ring.len != 2 or timeout == 0 or route > 2
+            return Shape if not shaped(upper.len, targets.len, width) or weights.len != targets.len or spent.len.u64() != times(sockets.len.u64())
+            can Resolve with Probed(probe):
+                catch FactorFit::finished(FactorFit::Seat{rank: rank, timeout: timeout, sockets: sockets, ring: ring, message: message}, FactorFit::State{upper: upper, targets: targets, width: width.usize()}, weights, done != 0, route_of(route), watched != 0, clock, spent):
+                    _: Success
+                    error reason: fitting(reason)
+
+export fn elisa_ridge_status_text(status: i32) -> cstr = RidgeInterface::text
+export fn elisa_ridge_train(job: ElisaRidgeJob&, lost: mutable u32&, cancelled: u32&?) -> i32 = RidgeInterface::train
+export fn elisa_ridge_fit(counts: mutable view[u64], cells: mutable view[f64], identity: view[u8], cancelled: u32&?, rank: u32, sockets: view[i32], ring: view[i32], timeout: u32) -> i32 = RidgeInterface::fit
+export fn elisa_ridge_times(size: u64) -> u64 = RidgeInterface::times
+export fn elisa_ridge_begin(upper: mutable view[f64], targets: mutable view[f64], width: u64, identity: view[u8], probe: uintptr, watched: mutable u32&, rank: u32, sockets: view[i32], timeout: u32, message: mutable view[u8]) -> i32 = RidgeInterface::begin
+export fn elisa_ridge_finish(upper: mutable view[f64], targets: mutable view[f64], weights: mutable view[f64], width: u64, done: u32, route: u32, probe: uintptr, watched: u32, clock: i32, spent: mutable view[u64], rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, message: mutable view[u8]) -> i32 = RidgeInterface::finish

@@ -1,0 +1,102 @@
+"""The library that merges and solves the ridge states of a group's processes, and that trains with processes of its own."""
+
+from __future__ import annotations
+
+import os
+from array import array
+from ctypes import (
+    CFUNCTYPE,
+    Structure,
+    byref,
+    c_char_p,
+    c_double,
+    c_int32,
+    c_uint32,
+    c_uint64,
+    c_void_p,
+    create_string_buffer,
+)
+from functools import lru_cache
+from typing import TYPE_CHECKING, Any, Final
+
+from ._group import _MESSAGE_BYTES, GroupError
+from ._transport import VIEW, checked, library_path
+
+if TYPE_CHECKING:
+    from ._group import ProcessGroup
+
+PROBE: Final = CFUNCTYPE(c_int32)
+# What a probe answers where it cannot tell whether to withdraw.
+UNKNOWN: Final = 2
+CANCELLED: Final = 5
+_PARTED: Final = 13
+# The time of a process that merged nothing at a level of the tree.
+IDLE: Final = 2**64 - 1
+# The library's number for merging on rank 0, with neighbours first, and along a tree.
+ROUTES: Final = {(False, False): 0, (True, False): 1, (False, True): 2}
+
+
+class Job(Structure):
+    """`ElisaRidgeJob` of `src/native/fitting/ridge_interface.elisa`."""
+
+    _fields_ = [("rows", c_char_p), ("checkpoint", c_char_p), ("penalty", c_double), ("save_every", c_uint64),
+                ("processes", c_uint32), ("retries", c_uint32), ("timeout", c_uint32), ("resume", c_uint32)]
+
+
+@lru_cache(maxsize=1)
+def _library() -> Any:
+    try:
+        library = checked(library_path("_ridge_fit"), "make ridge")
+    except OSError as error:
+        raise RuntimeError(f"unable to load the ridge library; build it with make ridge: {error}") from error
+    library.elisa_ridge_times.argtypes = [c_uint64]
+    library.elisa_ridge_times.restype = c_uint64
+    library.elisa_ridge_status_text.argtypes = [c_int32]
+    library.elisa_ridge_status_text.restype = c_char_p
+    library.elisa_ridge_begin.argtypes = [*VIEW, *VIEW, c_uint64, *VIEW, c_void_p, c_void_p, c_uint32, *VIEW, c_uint32,
+                                          *VIEW]
+    library.elisa_ridge_finish.argtypes = [*VIEW, *VIEW, *VIEW, c_uint64, c_uint32, c_uint32, c_void_p, c_uint32, c_int32,
+                                           *VIEW, c_uint32, *VIEW, *VIEW, c_uint32, *VIEW]
+    library.elisa_ridge_train.argtypes = [c_void_p, c_void_p, c_void_p]
+    for name in ("elisa_ridge_begin", "elisa_ridge_finish", "elisa_ridge_train"):
+        getattr(library, name).restype = c_int32
+    return library
+
+
+def begin(group: ProcessGroup, upper: array, targets: array, width: int, identity: bytes, probe: int | None
+          ) -> tuple[int, int]:
+    """The status, and whether any process may withdraw. The arrays end as this process's share of the prior."""
+    watched, message = c_uint32(), create_string_buffer(_MESSAGE_BYTES)
+    status = group._lent(lambda rank, sockets, size, timeout: _library().elisa_ridge_begin(
+        *upper.buffer_info(), *targets.buffer_info(), width, identity, len(identity), probe, byref(watched), rank, sockets,
+        size, timeout, message, _MESSAGE_BYTES))
+    return _joined(group, status, message), watched.value
+
+
+def finish(group: ProcessGroup, upper: array, targets: array, weights: array, width: int, done: bool, route: int,
+           probe: int | None, watched: int, clock: int) -> tuple[int, list[int]]:
+    """The status and the merges' times. Rank 0's arrays end as the whole, solved."""
+    message = create_string_buffer(_MESSAGE_BYTES)
+    times = (c_uint64 * _library().elisa_ridge_times(group.size))()
+    status = group._lent(lambda rank, sockets, size, timeout: _library().elisa_ridge_finish(
+        *upper.buffer_info(), *targets.buffer_info(), *weights.buffer_info(), width, done, route, probe, watched, clock,
+        times, len(times), rank, sockets, size, group._ring, 2, timeout, message, _MESSAGE_BYTES))
+    return _joined(group, status, message), list(times)
+
+
+def _joined(group: ProcessGroup, status: int, message: Any) -> int:
+    if status == _PARTED:
+        raise GroupError(group._described(message))
+    return status
+
+
+def train(rows: str | os.PathLike[str], checkpoint: str | os.PathLike[str], penalty: float, processes: int, save_every: int, retries: int, timeout: int,
+          resume: bool, cancelled: Any) -> tuple[int, int]:
+    """The status, and how often a process was lost."""
+    lost = c_uint32()
+    job = Job(os.fsencode(rows), os.fsencode(checkpoint), penalty, save_every, processes, retries, timeout, resume)
+    return _library().elisa_ridge_train(byref(job), byref(lost), cancelled), lost.value
+
+
+def described(status: int) -> str:
+    return _library().elisa_ridge_status_text(status).decode()

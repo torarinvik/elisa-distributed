@@ -11,11 +11,11 @@ from array import array
 from pathlib import Path
 
 from elisa_learn.estimation import RidgeLearner
-from elisa_learn._library_binding import library
+from elisa_learn._library_binding import Cancellation, library
 from harness import REPOSITORY, TIMEOUT, launched
 
 from elisa_le_distributed import ProcessGroup
-from elisa_le_distributed.ridge import RidgePlan, _ridge, fit
+from elisa_le_distributed.ridge import ReductionCancelled, ReductionError, RidgePlan, _ridge, fit, train
 
 PROGRAM = REPOSITORY / "build" / "ridge_train"
 
@@ -155,6 +155,23 @@ class RidgeTrainTest(unittest.TestCase):
         self.assertNotEqual(self.left(), [])
         self.assertEqual(self.train("again", "--processes", 2, "--resume").returncode, 0)
         self.assertEqual((self.folder / "again").read_bytes(), (self.folder / "whole").read_bytes())
+
+    def test_the_library_trains_as_the_command_does(self) -> None:
+        write_rows(self.rows, 24, 3, 2501)
+        self.assertEqual(self.train("command", "--processes", 3).returncode, 0)
+        self.assertEqual(train(self.rows, self.folder / "library", penalty=0.5, processes=3), 0)
+        self.assertEqual((self.folder / "library").read_bytes(), (self.folder / "command").read_bytes())
+        request = Cancellation()
+        request.set()
+        with self.assertRaises(ReductionCancelled):
+            train(self.rows, self.folder / "cancelled", penalty=0.5, processes=3, cancelled=request)
+        self.assertFalse((self.folder / "cancelled").exists())
+        with self.assertRaisesRegex(ReductionError, "penalty"):
+            train(self.rows, self.folder / "refused", penalty=-1.0)
+        with self.assertRaisesRegex(ReductionError, "file of rows"):
+            train(self.folder / "absent", self.folder / "refused", penalty=0.5)
+        with self.assertRaisesRegex(ValueError, "processes"):
+            train(self.rows, self.folder / "refused", penalty=0.5, processes=0)
 
     def test_unusable_input_is_refused_once(self) -> None:
         write_rows(self.rows, 4, 1, 50)
