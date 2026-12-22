@@ -307,7 +307,8 @@ contract, and [`ridge_consumer.c`](tests/native/ridge_consumer.c) uses all of it
 
 `make test-native` checks the trainer against Python's fit, kills some of its
 processes and runs C programs on the generated headers of every library. With
-`PYTHON=` it runs only what needs no Python.
+`PYTHON=` it runs only what needs no Python. `make test-without-python` builds
+and runs that part where Python can neither start nor load.
 
 ## Fit a square-root ridge model
 
@@ -570,7 +571,9 @@ process joins a group as a CPU or Metal process does.
 
 ## Test
 
-`make test` runs every test:
+`make check` needs no compiler: it runs `ruff` and fails when Python gains
+loops beyond those listed in `tests/python_loops.txt`, since recurring work
+belongs in Elisa. `make test` runs every test:
 
 - `tests/group/` checks the transport: every collective, the ring's sums
   for every small group size and many buffer lengths, its order of
