@@ -81,6 +81,77 @@ static int groups_of_threads(uint16_t port) {
     return 0;
 }
 
+/* A member of a group over TCP, as one of several machines would join it. */
+typedef struct {
+    const char *secret;
+    uint32_t rank, timeout, given_up;
+    uint16_t port;
+    int joined;
+    uint8_t message[256];
+} Joiner;
+
+static void *joining(void *given) {
+    Joiner *own = given;
+    uint8_t *message = own->message;
+    int32_t sockets[MEMBERS], ring[2];
+    uint64_t places[MEMBERS];
+    const char *address = "127.0.0.1";
+    own->joined = elisa_group_join(own->rank, (const uint8_t *)address, strlen(address), own->port, NULL, 0,
+                                   (const uint8_t *)own->secret, strlen(own->secret), 0, own->timeout, &own->given_up, sockets,
+                                   MEMBERS, ring, 2, places, MEMBERS, message, sizeof own->message);
+    if (!own->joined) return NULL;
+    double sums[2] = {1 + own->rank, 0.5}, scratch[2 * MEMBERS];
+    REQUIRE(elisa_group_ring_sum_f64(own->rank, sockets, MEMBERS, ring, 2, 20, sums, 2, scratch, 2, message, sizeof own->message));
+    REQUIRE(sums[0] == 6 && sums[1] == 1.5);
+    REQUIRE(elisa_group_barrier(own->rank, sockets, MEMBERS, 20, message, sizeof own->message));
+    elisa_group_close(sockets, MEMBERS);
+    elisa_group_close(ring, 2);
+    return NULL;
+}
+
+/* Three members join with these secrets, of whom the first COUNT come at all. How many joined. */
+static int joined_with(uint16_t port, const char *const *secrets, uint32_t count, uint32_t timeout, int give_up, Joiner *members) {
+    pthread_t threads[MEMBERS];
+    int joined = 0;
+    for (uint32_t rank = 0; rank < count; rank++) {
+        members[rank] = (Joiner){.secret = secrets[rank], .rank = rank, .timeout = timeout, .port = port};
+        if (pthread_create(&threads[rank], NULL, joining, &members[rank]) != 0) return -1;
+    }
+    if (give_up) {
+        pause_for(300);
+        for (uint32_t rank = 0; rank < count; rank++) __atomic_store_n(&members[rank].given_up, 1, __ATOMIC_RELEASE);
+    }
+    for (uint32_t rank = 0; rank < count; rank++) {
+        if (pthread_join(threads[rank], NULL) != 0) return -1;
+        joined += members[rank].joined;
+    }
+    return joined;
+}
+
+/* Groups over TCP with a secret and without one, with a member that knows another, and one that is given up. */
+static int groups_over_tcp(uint16_t port) {
+    const char *open[MEMBERS] = {"", "", ""}, *shared[MEMBERS] = {"a secret that all know", "a secret that all know", "a secret that all know"},
+               *other[MEMBERS] = {"a secret that all know", "another secret altogether", "a secret that all know"}, *none[MEMBERS] = {"a secret that all know", "", "a secret that all know"};
+    Joiner members[MEMBERS];
+    if (joined_with(port, open, MEMBERS, 20, 0, members) != MEMBERS || joined_with(port + 1, shared, MEMBERS, 20, 0, members) != MEMBERS) {
+        fprintf(stderr, "a group did not meet: %s\n", (char *)members[0].message);
+        return 1;
+    }
+    if (joined_with(port + 2, other, MEMBERS, 3, 0, members) != 0 || strstr((char *)members[1].message, "secret") == NULL) {
+        fprintf(stderr, "another secret: %s\n", (char *)members[1].message);
+        return 1;
+    }
+    if (joined_with(port + 3, none, MEMBERS, 3, 0, members) != 0 || strstr((char *)members[1].message, "secret") == NULL) {
+        fprintf(stderr, "no secret: %s\n", (char *)members[1].message);
+        return 1;
+    }
+    if (joined_with(port + 4, shared, 1, 60, 1, members) != 0 || strstr((char *)members[0].message, "given up") == NULL) {
+        fprintf(stderr, "given up: %s\n", (char *)members[0].message);
+        return 1;
+    }
+    return 0;
+}
+
 int main(int count, char **arguments) {
     uint16_t port = test_port(0);
     if (count == 3) {
@@ -94,5 +165,5 @@ int main(int count, char **arguments) {
     this_program = arguments[0];
 #endif
     if (elisa_distributed_abi_version() != 1 || elisa_group_protocol_version() == 0) return 1;
-    return failed_members(MEMBERS, port, "", -1) != 0 || groups_of_threads(port);
+    return failed_members(MEMBERS, port, "", -1) != 0 || groups_of_threads(port) || groups_over_tcp(test_port(100));
 }
