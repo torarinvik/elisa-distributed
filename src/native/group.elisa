@@ -170,6 +170,10 @@ module Group:
             can Training::Reduction with BlockSum(rank, sockets, ring, timeout, use_ring != 0, scratch, message):
                 return Training::exchange(share, batch, rank == 0, gradient, calibration, loss, sums)
 
+        # The version of the C interface, which every library that holds the transport shares. It grows when a function or a structure changes, and not when one is added.
+        def abi_version() -> u32:
+            1
+
         # The version of the protocol this transport speaks, which every process of a group must share.
         def protocol_version() -> u32:
             Wire::VERSION
@@ -235,6 +239,7 @@ module Group:
             for position in 0..<lengths.len |total: u64 = 0| -> total:
                 total <- total + lengths[position]
 
+export fn elisa_distributed_abi_version() -> u32 = Group::abi_version
 export fn elisa_group_protocol_version() -> u32 = Group::protocol_version
 export fn elisa_group_connect(rank: u32, address: view[u8], port: u16, local: view[u8], timeout: u32, sockets: mutable view[i32], ring: mutable view[i32], places: mutable view[u64], message: mutable view[u8]) -> i32 = Group::connect
 export fn elisa_group_close(sockets: mutable view[i32]) -> void = Group::close

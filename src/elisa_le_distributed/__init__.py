@@ -5,7 +5,7 @@ from ._group import DEFAULT_TIMEOUT, GroupError, ProcessGroup
 from ._shards import shard_bounds
 
 __all__ = ["DEFAULT_PORT", "DEFAULT_TIMEOUT", "DataParallelNetwork", "DistributedPopulation", "GroupError", "Placement",
-           "ProcessGroup", "device_from_environment", "placement_from_environment", "shard_bounds"]
+           "ProcessGroup", "TrainingCancelled", "device_from_environment", "placement_from_environment", "shard_bounds"]
 
 
 def __getattr__(name):
@@ -17,4 +17,7 @@ def __getattr__(name):
     if name == "DataParallelNetwork":
         from ._data_parallel import DataParallelNetwork
         return DataParallelNetwork
+    if name == "TrainingCancelled":
+        from ._shared_blocks import TrainingCancelled
+        return TrainingCancelled
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

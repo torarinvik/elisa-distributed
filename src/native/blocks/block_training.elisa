@@ -1,0 +1,283 @@
+"""
+Trains one network over blocks of steps while other processes train the same
+network on other samples of every batch. The weights stay still over a block.
+Its gradient, probe and replay are added up over all processes before anything
+uses them, so every process takes the same step.
+
+`SharedBlock` is all this file knows about the other processes.
+"""
+
+# How a process fares, from best to worst.
+const enum Verdict of u8:
+    Fine = 0
+    Withdrawn = 1
+    Failed = 2
+    # The group cannot answer any more.
+    Lost = 3
+
+# Every process performs the same operations in the same order, with numbers of the same length.
+effect SharedBlock:
+    # Put what all processes found in place of what this one did. False where the group is lost.
+    def combined(gradient: mutable view[f32], calibration: mutable view[f32], loss: mutable view[f64]) -> bool
+    # The worst verdict of any process.
+    def worst(own: Verdict) -> Verdict
+
+# The whole batch is here.
+handler static Undivided for SharedBlock:
+    def combined(gradient: mutable view[f32], calibration: mutable view[f32], loss: mutable view[f64]) -> bool:
+        true
+
+    def worst(own: Verdict) -> Verdict:
+        own
+
+module BlockTraining:
+    public:
+        # One call's work: the frames are this process's, and the progress every process's.
+        struct Run:
+            share: BlockDevices::Share
+            frames: BlockDevices::Frames
+            plan: ElisaBlockPlan&
+            rule: ElisaBlockRule&
+            curvature: ElisaBlockCurvature&
+            progress: mutable ElisaBlockProgress&
+
+        """
+        Train on every block, and answer the loss of the frames. LOSSES receives
+        each block's, before its step. Where the training is cancelled, the
+        blocks before that have been learned and `progress` counts their steps.
+        After any other error the network is not usable on any process.
+        """
+        def trained(run: Run, losses: mutable view[f64]) -> f64 error[BlockError] can[SharedBlock, Cancellation, Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+            gradient: mutable darray[f32] = [0.0.f32() for _ in 0..<BlockDevices::parameters(run.share.layers)]
+            calibration: mutable darray[f32] = [0.0.f32() for _ in 0..<(3 * BlockDevices::neurons(run.share.layers) if run.rule.calibrated != 0 else 0)]
+            loss: mutable f64[1] = [0.0]
+            awaited: mutable Awaited[1] = [Awaited.Verdict]
+            work = Work{gradient: gradient[:], calibration: calibration[:], loss: loss[:], awaited: awaited[:]}
+            catch every_block(run, work, losses):
+                total:
+                    total / run.plan.steps.f64()
+                error reason:
+                    abandoned(work)
+                    raise reason
+
+        # How many blocks the steps make. The last may be shorter.
+        def blocks_in(plan: ElisaBlockPlan&) -> u32:
+            (plan.steps - 1) / plan.length + 1
+
+        # Train a network that no other process shares, with plain steps: the device takes all blocks in one go.
+        def trained_at_once(run: Run) -> f64 error[BlockError] can[Unsafe{PointerCast,IndirectCall}, Abort.Panic]:
+            descend(run)
+            loss = try BlockDevices::passed(run.share, pace_of(run.rule), plan_of(run, credit_phases(run.rule) | BlockPhases::STEP, 0), run.frames)
+            if run.rule.adam != 0:
+                run.progress.adam_steps <- run.progress.adam_steps + blocks_in(run.plan).u64()
+            run.progress.steps <- run.progress.steps + run.plan.steps.u64()
+            run.progress.continues <- 1
+            loss
+
+    private:
+        type Products = BlockHost::Products
+
+        # What the other processes wait for this one to send next.
+        const enum Awaited of u32:
+            Verdict = 0
+            Gradient = 1
+            Probe = 2
+            Replay = 3
+            # They have stopped, too.
+            Nothing = 4
+
+        struct Work:
+            gradient: mutable view[f32]
+            calibration: mutable view[f32]
+            loss: mutable view[f64]
+            # One cell.
+            awaited: mutable view[Awaited]
+
+        def finite(values: view[f32]) -> bool:
+            all value in values where value - value == 0.0
+
+        def pace_of(rule: ElisaBlockRule&) -> BlockDevices::Pace:
+            BlockDevices::Pace{dt: rule.dt.f32(), tau_m: rule.tau_m.f32(), tau_r: rule.tau_r.f32(), eta: rule.eta.f32(), weight_keep: BlockSettings::weight_keep(rule)}
+
+        # The phases that leave a block's gradient.
+        def credit_phases(rule: ElisaBlockRule&) -> u32:
+            calibrating: u32 = BlockPhases::CALIBRATE if rule.calibrated != 0 else 0
+            whitening: u32 = BlockPhases::WHITEN if rule.whiten.f32() != 0.0 or rule.whiten_band.f32() != 0.0 else 0
+            BlockPhases::TAPES | BlockPhases::REVERSE | calibrating | whitening | BlockPhases::GRADIENT
+
+        # What the device is asked to do. PROBE is the number of a probe, counted from one, or zero.
+        def plan_of(run: Run, phases: u32, probe: u64) -> BlockHost::Plan:
+            follows = run.progress.continues != 0 or phases & BlockPhases::TAPES == 0
+            BlockHost::Plan{
+                length: run.plan.length,
+                phases: phases,
+                boundary: BlockLayout::Boundary.Calibrated if run.rule.calibrated != 0 else BlockLayout::Boundary.Zero,
+                probing: 1 if probe != 0 else 0,
+                seed: ((run.curvature.seed.u64() + probe) & 0xffffffff).u32() if probe != 0 else 0,
+                continues: 1 if follows else 0,
+                feeds_back: 1 if run.rule.calibrated != 0 else 0,
+                supervised: 1,
+                # No layer's rates are recorded.
+                record_layer: 0xffffffff,
+                passes: BlockHost::Passes.Fastest,
+                forgetting: run.rule.forgetting.f32(),
+                whitening: BlockLayout::Whitening{strength: run.rule.whiten.f32(), cut: run.rule.whiten_cut.f32(), band: run.rule.whiten_band.f32()},
+                products: run.rule.products.Products(),
+                input_halves: BlockHost::InputHalves.Fastest,
+                first_sample: run.plan.first_sample,
+                whole_batch: run.plan.batch,
+                rates: ScanGroups::Rates.Half if run.rule.half_rates != 0 else ScanGroups::Rates.Single
+            }
+
+        # Tell the device how the next step moves the weights.
+        def descend(run: Run) -> void:
+            adam = Layout::AdamLayout{stepping: run.rule.adam, first_step: BlockSettings::adam_steps(run.progress), second_decay: run.rule.second_decay.f32(), epsilon: run.rule.epsilon.f32()}
+            layers = run.share.layers
+            for index in 0..<layers.len |layers|:
+                layer = layers[index]
+                layers[index] <- Layout::LayerLayout{..layer, descent: Layout::DescentLayout{..layer.descent, momentum: run.rule.momentum.f32(), nesterov: run.rule.nesterov, adam: adam}, time: Layout::TimeLayout{..layer.time, rate: 0.0}}
+
+        # The frames of one block. The last may be shorter.
+        def frames_of(run: Run, block: u32) -> BlockDevices::Frames can[Abort.Panic]:
+            first = block * run.plan.length
+            steps = run.plan.length if run.plan.length < run.plan.steps - first else run.plan.steps - first
+            BlockDevices::Frames{steps: steps, inputs: part(run.frames.inputs, run.frames.steps, first, steps), targets: part(run.frames.targets, run.frames.steps, first, steps)}
+
+        def part(frames: view[f32], steps: u32, first: u32, count: u32) -> view[f32] can[Abort.Panic]:
+            width = frames.len / steps.usize()
+            frames[first.usize() * width:(first + count).usize() * width]
+
+        def every_block(run: Run, work: Work, losses: mutable view[f64]) -> f64 error[BlockError] can[SharedBlock, Cancellation, Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+            total = for block in 0..<blocks_in(run.plan) |total: f64 = 0.0, losses| -> total:
+                try agreed(work, Verdict.Withdrawn if Cancellation.requested() else Verdict.Fine)
+                frames = frames_of(run, block)
+                losses[block.usize()] <- try one_block(run, work, frames)
+                total <- total + frames.steps.f64() * losses[block.usize()]
+            # Nobody goes on from a last step that another process could not take.
+            try agreed(work, Verdict.Fine)
+            total
+
+        def one_block(run: Run, work: Work, frames: BlockDevices::Frames) -> f64 error[BlockError] can[SharedBlock, Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+            loss = try along_gradient(run, work, frames) if run.curvature.kind == BlockCurvature.None else try along_curvature(run, work, frames)
+            run.progress.steps <- run.progress.steps + frames.steps.u64()
+            loss
+
+        # A step along the gradient, or along the moments that descent keeps of it.
+        def along_gradient(run: Run, work: Work, frames: BlockDevices::Frames) -> f64 error[BlockError] can[SharedBlock, Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+            before = try credited(run, work, frames)
+            descend(run)
+            _ = try BlockDevices::passed(run.share, pace_of(run.rule), plan_of(run, BlockPhases::STEP, 0), frames)
+            if run.rule.adam != 0:
+                run.progress.adam_steps <- run.progress.adam_steps + 1
+            before
+
+        # Leave the whole batch's gradient on the device, and answer its loss.
+        def credited(run: Run, work: Work, frames: BlockDevices::Frames) -> f64 error[BlockError] can[SharedBlock, Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+            work.awaited[0] <- Awaited.Gradient
+            work.loss[0] <- try BlockDevices::passed(run.share, pace_of(run.rule), plan_of(run, credit_phases(run.rule), 0), frames)
+            run.progress.continues <- 1
+            try exchanged(run, work, Awaited.Gradient)
+            work.loss[0]
+
+        # Add up a kind of sum that the others wait for. Whether or not it succeeds, nobody waits for it afterwards.
+        def summed(work: Work, gradient: mutable view[f32], calibration: mutable view[f32]) -> bool can[SharedBlock]:
+            work.awaited[0] <- Awaited.Nothing
+            SharedBlock.combined(gradient, calibration, work.loss)
+
+        # Read what the pass left, add it up over the processes, and write the sums back.
+        def exchanged(run: Run, work: Work, kind: Awaited) -> void error[BlockError] can[SharedBlock, Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+            gradient = work.gradient if kind != Awaited.Replay else work.gradient[0:0]
+            calibration = work.calibration if kind == Awaited.Gradient else work.calibration[0:0]
+            return if run.plan.samples == run.plan.batch
+            try BlockDevices::read_blocks(run.share, gradient, 0)
+            try BlockDevices::read_blocks(run.share, calibration, gradient.len)
+            raise BlockError.Parted if not summed(work, gradient, calibration)
+            if work.loss[0] - work.loss[0] != 0.0:
+                # A process that could not take its part sent no number for its loss.
+                raise (BlockError.Diverged if SharedBlock.worst(Verdict.Fine) == Verdict.Fine else BlockError.Parted)
+            raise BlockError.Diverged if not finite(gradient)
+            work.awaited[0] <- Awaited.Verdict
+            raise BlockError.Diverged if not finite(calibration)
+            try BlockDevices::write_blocks(run.share, gradient, 0)
+            try BlockDevices::write_blocks(run.share, calibration, gradient.len)
+
+        # A damped step along the curvature, taken back where it raises the block's loss and `trust` asks for that.
+        def along_curvature(run: Run, work: Work, frames: BlockDevices::Frames) -> f64 error[BlockError] can[SharedBlock, Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+            start = try state_of(run)
+            before = try credited(run, work, frames)
+            try stepped(run, work, frames, start, before)
+
+        # Take the step after a block whose loss was BEFORE and whose state began as START, and answer that loss.
+        def stepped(run: Run, work: Work, frames: BlockDevices::Frames, start: darray[f32], before: f64) -> f64 error[BlockError] can[SharedBlock, Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+            kept = try estimated(run, work, frames)
+            try BlockCurvatures::stepped(run.share, run.curvature, run.rule.products, run.progress)
+            _ = try BlockDevices::passed(run.share, pace_of(run.rule), plan_of(run, BlockPhases::STEP, 0), frames)
+            return before if run.curvature.trust == 0
+            try judged(run, work, frames, start, kept, before)
+
+        # Keep the gradient for the step and fold one into the factors where it is time to. Answers the state before the step.
+        def estimated(run: Run, work: Work, frames: BlockDevices::Frames) -> darray[f32] error[BlockError] can[SharedBlock, Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+            try BlockCurvatures::held(run.share)
+            if run.progress.curvature_blocks % run.curvature.probe_every.u64() == 0:
+                try probed(run, work, frames)
+                try BlockCurvatures::folded(run.share, run.curvature, run.rule.products, run.progress)
+            run.progress.curvature_blocks <- run.progress.curvature_blocks + 1
+            if run.curvature.trust != 0:
+                work.awaited[0] <- Awaited.Replay
+            try state_of(run)
+
+        # The state that a refused step goes back to, or nothing where every step is kept.
+        def state_of(run: Run) -> darray[f32] error[BlockError] can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+            return [] if run.curvature.trust == 0
+            state: mutable darray[f32] = [0.0.f32() for _ in 0..<BlockStates::count(run.share.layers, run.share.samples)]
+            try BlockDevices::read_state(run.share, state[:])
+            state
+
+        # Put a probe's gradient in place of the block's, where the curvature is estimated from probes.
+        def probed(run: Run, work: Work, frames: BlockDevices::Frames) -> void error[BlockError] can[SharedBlock, Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+            return if run.curvature.kind != BlockCurvature.GaussNewton
+            work.awaited[0] <- Awaited.Probe
+            _ = try BlockDevices::passed(run.share, pace_of(run.rule), plan_of(run, BlockPhases::REVERSE | BlockPhases::GRADIENT, run.progress.folds + 1), frames)
+            try exchanged(run, work, Awaited.Probe)
+
+        # Run the block again after its step from where it STARTed, and go back to what was KEPT if it does no better than BEFORE.
+        def judged(run: Run, work: Work, frames: BlockDevices::Frames, start: darray[f32], kept: darray[f32], before: f64) -> f64 error[BlockError] can[SharedBlock, Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+            state: mutable darray[f32] = [0.0.f32() for _ in 0..<kept.count]
+            try BlockDevices::read_state(run.share, state[:])
+            BlockStates::copy_activity(run.share.layers, run.share.samples, start[:], state[:])
+            try BlockDevices::write_state(run.share, state[:])
+            work.loss[0] <- try BlockDevices::passed(run.share, pace_of(run.rule), plan_of(run, BlockPhases::TAPES, 0), frames)
+            try exchanged(run, work, Awaited.Replay)
+            if work.loss[0] < before:
+                BlockCurvatures::accepted(run.curvature, run.progress)
+                BlockStates::copy_activity(run.share.layers, run.share.samples, kept[:], state[:])
+                try BlockDevices::write_state(run.share, state[:])
+            else:
+                BlockCurvatures::rejected(run.progress)
+                again: mutable darray[f32] = kept.clone()
+                try BlockDevices::write_state(run.share, again[:])
+            before
+
+        # Go on only if every process does.
+        def agreed(work: Work, own: Verdict) -> void error[BlockError] can[SharedBlock]:
+            work.awaited[0] <- Awaited.Verdict
+            found = SharedBlock.worst(own)
+            work.awaited[0] <- Awaited.Nothing if found != Verdict.Fine else Awaited.Verdict
+            raise BlockError.Cancelled if found == Verdict.Withdrawn
+            raise BlockError.Parted if found != Verdict.Fine
+
+        # Give the processes that wait for this one what they wait for, and the news with it.
+        def abandoned(work: Work) -> void can[SharedBlock]:
+            return if work.awaited[0] == Awaited.Nothing
+            if work.awaited[0] != Awaited.Verdict:
+                gradient = work.gradient if work.awaited[0] != Awaited.Replay else work.gradient[0:0]
+                calibration = work.calibration if work.awaited[0] == Awaited.Gradient else work.calibration[0:0]
+                for index in 0..<gradient.len |gradient|:
+                    gradient[index] <- 0.0
+                for index in 0..<calibration.len |calibration|:
+                    calibration[index] <- 0.0
+                work.loss[0] <- f64_from_bits(NotANumber)
+                return if not SharedBlock.combined(gradient, calibration, work.loss)
+            _ = SharedBlock.worst(Verdict.Failed)
+
+        const NotANumber: u64 = 0x7ff8000000000000

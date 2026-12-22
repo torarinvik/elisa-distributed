@@ -8,7 +8,8 @@ import unittest
 from unittest.mock import patch
 
 from elisa_learn import MultilayerGLE
-from elisa_le_distributed import DataParallelNetwork, ProcessGroup
+from elisa_learn._library_binding import Cancellation
+from elisa_le_distributed import DataParallelNetwork, GroupError, ProcessGroup, TrainingCancelled
 from elisa_le_distributed._data_parallel import samples_of
 from data_parallel import scenario
 from harness import TESTS, TIMEOUT, block_device, free_port, in_threads, launched
@@ -76,6 +77,25 @@ class DataParallelNetworkTest(unittest.TestCase):
         self.assertEqual(reports[0], reports[1])
         self.assertEqual((runs[0] / "final.json").read_bytes(), (runs[1] / "final.json").read_bytes())
 
+    def test_the_library_gives_the_bits_that_python_gives(self):
+        for settings in scenario.SETTINGS:
+            with self.subTest(settings=settings):
+                python, native = (self.run_workers(2, step, settings, self.folder(f"{step}-{settings}"))
+                                  for step in ("hooked", "native"))
+                for one, other in zip(python, native):
+                    self.assertEqual((one["returned"], one["parameters"]), (other["returned"], other["parameters"]))
+
+    def test_a_checkpoint_goes_on_as_if_training_had_not_stopped(self):
+        for settings in scenario.SETTINGS:
+            with self.subTest(settings=settings):
+                folder = self.folder(f"checkpoint-{settings}")
+                expected = self.run_workers(2, "native", settings, folder)
+                resumed = self.run_workers(2, "checkpoint", settings, folder)
+                for one, other in zip(expected, resumed):
+                    self.assertEqual((one["returned"][1:], one["parameters"]), (other["returned"], other["parameters"]))
+                other = self.run_workers(4, "checkpoint", settings, folder)[0]
+                self.assert_close(other["returned"], expected[0]["returned"][1:], "four processes")
+
     def test_a_saved_network_resumes_on_another_number_of_processes(self):
         trained = self.folder("saved")
         self.run_workers(4, "train", "momentum", trained)
@@ -87,6 +107,60 @@ class DataParallelNetworkTest(unittest.TestCase):
                 shutil.copy(trained / "first.json", folder / "first.json")
                 for rank, report in enumerate(self.run_workers(processes, "resume", "momentum", folder)):
                     self.assert_close(report["blocks"], expected["blocks"], f"rank {rank} of {processes}")
+
+
+@unittest.skipUnless(DEVICE, "block learning needs a GPU: build the core library's Metal, CUDA or ROCm backend")
+class EndingTest(unittest.TestCase):
+    """How a call of the library ends early, on every process of a group."""
+
+    def ended(self, options, before=None, steps=20):
+        (inputs, targets), port = scenario.frames(0, steps), free_port()
+
+        def run(rank):
+            with ProcessGroup(rank, 2, port=port, timeout=TIMEOUT) as group:
+                network = DataParallelNetwork.from_widths(scenario.BATCH, scenario.WIDTHS, group=group, device=DEVICE,
+                                                          **scenario.OPTIONS)
+                if before is not None:
+                    before(network)
+                settings = {**scenario.SETTINGS["momentum"], **options(rank)}
+                try:
+                    return network.train_blocks(inputs, targets, **settings)
+                finally:
+                    # The processes can still talk to each other.
+                    if before is None:
+                        group.barrier()
+
+        return in_threads(2, run)
+
+    def test_processes_with_different_settings_refuse_to_train(self):
+        for outcome in self.ended(lambda rank: {"eta": 0.05 + 0.01 * rank}):
+            self.assertIsInstance(outcome, GroupError)
+            self.assertRegex(str(outcome), "different networks, settings or frames")
+
+    def test_any_process_cancels_the_training_of_all(self):
+        request = Cancellation()
+        request.set()
+        for outcome in self.ended(lambda rank: {"cancelled": request} if rank == 1 else {}):
+            self.assertIsInstance(outcome, TrainingCancelled)
+            self.assertEqual(outcome.steps, 0)
+
+    def test_a_loss_that_explodes_ends_the_training_of_all(self):
+        for outcome in self.ended(lambda _: {"eta": 1e30}):
+            self.assertIsInstance(outcome, FloatingPointError)
+
+    def test_a_lost_process_ends_the_training_of_the_others(self):
+        lost, survivor = self.ended(lambda _: {}, before=lambda network: network.group.is_root and network.group.close())
+        self.assertIsInstance(lost, GroupError)
+        self.assertIsInstance(survivor, GroupError)
+
+    def test_a_file_that_is_no_checkpoint_is_refused_by_all(self):
+        with tempfile.NamedTemporaryFile() as file:
+            file.write(b"ELBLOCK1 and nothing more")
+            file.flush()
+            with ProcessGroup(0, 1, port=free_port()) as group:
+                network = DataParallelNetwork.from_widths(4, (2, 1), group=group, device=DEVICE)
+                with self.assertRaisesRegex(ValueError, "not a whole checkpoint"):
+                    network.resume(file.name)
 
 
 class SharingTest(unittest.TestCase):

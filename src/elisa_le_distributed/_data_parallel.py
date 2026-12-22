@@ -7,7 +7,10 @@ import os
 from pathlib import Path
 
 from elisa_learn import MultilayerGLE
+from elisa_learn._layers import _sequence_buffer
+from elisa_learn._library_binding import Cancellation
 
+from . import _shared_blocks
 from ._shards import shard_bounds
 
 # The parts of a layer's checkpoint that hold one row per sample of the batch, and what each row is as wide as.
@@ -87,6 +90,7 @@ class DataParallelNetwork:
                              f"than rank 0's")
         self._local = MultilayerGLE.from_state_dict(_rows_of(checkpoint, self._samples),
                                                     device=network.device if device is None else device)
+        self._shared = _shared_blocks.SharedBlocks(group, self._local, self._batch, self._samples)
 
     @classmethod
     def from_widths(cls, batch, widths, *, group, seed=0, device="cpu", **options):
@@ -134,22 +138,35 @@ class DataParallelNetwork:
     def device(self):
         return self._local.device
 
-    def train_blocks(self, inputs, targets, *, before_step=None, **settings):
+    def train_blocks(self, inputs, targets, *, before_step=None, cancelled=None, **settings):
         """Train with exact credit over blocks, as `MultilayerGLE.train_blocks` does, and return the whole batch's
         loss.
 
         Each block's gradient, Gauss-Newton probe and trust-region replay is
-        added across the processes before anything uses it. `before_step`,
-        where given, is then called with the block's `BlockPause`, which
-        holds the whole batch's gradient and losses. Each sample's probes
-        draw the noise they would draw in the whole batch, so the call
+        added across the processes before anything uses it. Each sample's
+        probes draw the noise they would draw in the whole batch, so the call
         settles `first_sample` and `whole_batch` itself.
+
+        `make blocks` builds the library that takes all blocks in one call.
+        `cancelled`, an `elisa_learn._library_binding.Cancellation` that any
+        thread may set, ends that call before its next block on every
+        process, with a `TrainingCancelled`.
+
+        `before_step`, where given on any process, is called with each
+        block's `BlockPause`, which holds the whole batch's gradient and
+        losses. Python then runs the blocks, as it does where the device
+        does not keep the curvature.
         """
         for name in ("first_sample", "whole_batch"):
             if name in settings:
                 raise TypeError(f"{name} is set by the DataParallelNetwork from this process's share of the batch")
         if before_step is not None and not callable(before_step):
             raise TypeError("before_step must be a function that takes a BlockPause")
+        prepared = self._prepared(inputs, targets, settings) if before_step is None else None
+        if _shared_blocks.taken_together(self._group, prepared is not None):
+            return self._shared.train(*prepared, cancelled=Cancellation() if cancelled is None else cancelled)
+        if cancelled is not None:
+            raise ValueError("cancelled needs the library to take the blocks on every process")
 
         def paused(pause):
             self._exchanged(pause)
@@ -161,6 +178,35 @@ class DataParallelNetwork:
         return self._local.train_blocks(self._share(inputs, "inputs"), self._share(targets, "targets"),
                                         first_sample=self._samples.start, whole_batch=self._batch,
                                         before_step=hook, **settings)
+
+    def _prepared(self, inputs, targets, settings):
+        """What the library takes for a call: how, both kinds of frames and the number of steps. None where Python
+        has to run the blocks, and where a mistake keeps this process from training, which Python then reports."""
+        if not _shared_blocks.available():
+            return None
+        try:
+            frames, wanted = self._frames(inputs, "inputs"), self._frames(targets, "targets")
+            how = self._shared.prepared(settings)
+        except (TypeError, ValueError, OverflowError, RuntimeError):
+            return None
+        steps = frames[1]
+        return None if how is None or steps == 0 or wanted[1:] != frames[1:] else (how, frames[0], wanted[0], steps)
+
+    def _frames(self, values, name):
+        """`values` packed, how many frames they are and how many samples each has: the whole batch's or this
+        process's."""
+        layers = self._local._layers
+        width = layers[0].inputs if name == "inputs" else layers[-1].outputs
+        shape = getattr(values, "shape", None)
+        if shape is None or len(shape) != 3:
+            values = list(values)
+            samples = len(values[0]) if values else 0
+        else:
+            samples = shape[1]
+        if samples not in (self._batch, len(self._samples)):
+            raise ValueError(f"{name} holds frames of {samples} samples")
+        packed = _sequence_buffer(values, samples, width, name, borrow=True)
+        return packed, len(packed) // (samples * width), samples
 
     def evaluate(self, inputs, targets, **settings):
         """The whole batch's loss with learning off, as `MultilayerGLE.evaluate` gives it."""
@@ -196,6 +242,18 @@ class DataParallelNetwork:
             partial.write_text(json.dumps(_joined(gathered), allow_nan=False))
             os.replace(partial, target)
         self._group.barrier()
+
+    def checkpoint(self, path):
+        """Write everything the training carries from call to call to `path`: with the network its moments, its
+        curvature and what the calibrated boundary has learned. Rank 0 writes the file, and every process returns
+        once it is there. A C program can go on from it with `elisa_blocks_resume`."""
+        self._shared.save(path)
+
+    def resume(self, path):
+        """Go on from a file that `checkpoint` wrote for a network of these layers and this batch, on any number of
+        processes. Only rank 0 needs to see the file. With as many processes as before, training gives the same bits
+        as if it had not stopped, unless the curvature needed more than the device's precision."""
+        self._shared.resume(path)
 
     def _exchanged(self, pause):
         """Make the block paused as `pause` hold the whole batch's sums in place of this process's.

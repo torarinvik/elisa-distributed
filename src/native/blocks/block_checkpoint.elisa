@@ -1,0 +1,274 @@
+"""
+Checkpoints of a network in training, written by rank 0 for all processes in
+the format of Elisa Learn's `checkpoints/files.elisa`. A checkpoint holds the
+whole batch's state, what the last block left for the next, what the boundary's
+gains are fitted from, and the curvature, so training goes on as if it had never stopped, and on any number
+of processes.
+"""
+include "checkpoints/files.elisa"
+
+module BlockCheckpoints:
+    public:
+        # The numbers that say what a checkpoint holds: its version, layers, batch and curvature, then each layer, then the progress.
+        def count_of(layers: usize) -> usize:
+            Fixed + LayerWords * layers + ProgressWords
+
+        # The state of the whole batch and then its features, put together from every process's share of them. SHARES has each one's number of samples.
+        def whole(seat: BlockGroups::Seat, share: BlockDevices::Share, shares: view[u64], batch: u32) -> darray[f32] error[BlockError] can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+            state: mutable darray[f32] = [0.0.f32() for _ in 0..<activity_count(share.layers, batch)]
+            _ = |state|
+                gathered =
+                    lengths: darray[u64] = [4 * activity_count(share.layers, samples.u32()).u64() for samples in shares]
+                    sent = try own_bytes(seat, share)
+                    BlockGroups::assembled(seat, sent[:], lengths[:])
+                raise BlockError.Parted if gathered.count == 0
+                pasted(share.layers, batch, shares, gathered[:], state[:])
+            state
+
+        # Put the shares, whose bytes follow each other in GATHERED, into the state of the whole batch.
+        def pasted(layers: view[Layout::LayerLayout], batch: u32, shares: view[u64], gathered: view[u8], state: mutable view[f32]) -> void can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+            for samples in shares |state, first: u32 = 0, start: usize = 0|:
+                own = numbers_in(gathered, start, activity_count(layers, samples.u32()))
+                BlockStates::paste(layers, batch, first, samples.u32(), own[0:BlockStates::count(layers, samples.u32())], state[0:BlockStates::count(layers, batch)])
+                BlockStates::paste_features(layers, batch, first, samples.u32(), own[BlockStates::count(layers, samples.u32()):own.count], state[BlockStates::count(layers, batch):state.len])
+                first <- first + samples.u32()
+                start <- start + 4 * own.count
+
+        # Rank 0 writes the file. Every process returns once it is there.
+        def save(seat: BlockGroups::Seat, share: BlockDevices::Share, progress: ElisaBlockProgress&, shares: view[u64], batch: u32, path: cstr) -> void error[BlockError] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic, Blocking.IO]:
+            stored =
+                state = try whole(seat, share, shares, batch)
+                written(share, progress, state, batch, path) if seat.rank == 0 else true
+            catch BlockGroups::agreed(seat, Verdict.Fine if stored else Verdict.Failed):
+                _:
+                    pass
+                error reason:
+                    raise (reason if stored else BlockError.Storage)
+
+        # A checkpoint's bytes, which rank 0 reads, on every process.
+        def read(seat: BlockGroups::Seat, path: cstr) -> darray[u8] error[BlockError] can[Unsafe.PointerCast, Memory{Allocate,Release}, Abort.Panic, Blocking.IO]:
+            bytes: mutable darray[u8] = opened(path) if seat.rank == 0 else []
+            _ = |bytes|
+                count =
+                    size: mutable u8[8] = [((bytes.count.u64() >> (8 * place).u64()) & 255).u8() for place in 0..<8]
+                    try BlockGroups::spread(seat, size[:])
+                    CheckpointFiles::word(size[:], 0).usize()
+                raise BlockError.Format if count == 0
+                if seat.rank != 0:
+                    bytes <- [0.u8() for _ in 0..<count]
+            try BlockGroups::spread(seat, bytes[:])
+            bytes
+
+        def word(bytes: view[u8], index: usize) -> u64 can[Abort.Panic]:
+            CheckpointFiles::word(bytes, CheckpointFiles::MagicBytes + 8 * index)
+
+        def layers_in(bytes: view[u8]) -> usize can[Abort.Panic]:
+            word(bytes, 1).usize()
+
+        # Which moments the network keeps for its descent: 0 for none, 1 for momentum, 2 for Adam.
+        def moments_in(bytes: view[u8]) -> u64 can[Abort.Panic]:
+            (word(bytes, Fixed + 3) / Velocity) & 3
+
+        def batch_in(bytes: view[u8]) -> u64 can[Abort.Panic]:
+            word(bytes, 2)
+
+        """
+        Put a checkpoint's network on the device, which must hold one of the same
+        layers. It runs a block first, so that the device makes room for what blocks
+        leave.
+        """
+        def restore(seat: BlockGroups::Seat, share: BlockDevices::Share, progress: mutable ElisaBlockProgress&, first: u32, batch: u32, bytes: view[u8]) -> void error[BlockError] can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+            raise BlockError.Format if not fits(share.layers, batch, bytes)
+            try blocks_restored(seat, share, bytes, first, batch)
+            _ =
+                own: mutable darray[f32] = [0.0.f32() for _ in 0..<BlockStates::count(share.layers, share.samples)]
+                _ = |own|
+                    everyone = numbers_in(bytes, state_start(share.layers), BlockStates::count(share.layers, batch))
+                    BlockStates::cut(share.layers, batch, first, share.samples, everyone[:], own[:])
+                try BlockDevices::write_state(share, own[:])
+            _ =
+                layers = share.layers
+                for index in 0..<layers.len |layers|:
+                    layers[index] <- BlockStates::scaled(layers[index], f64_from_bits(word(bytes, Fixed + LayerWords * index + 4)).f32())
+            resumed(progress, bytes, Fixed + LayerWords * share.layers.len)
+
+    private:
+        const Version: u64 = 1
+        const Fixed: usize = 4
+        const LayerWords: usize = 5
+        const ProgressWords: usize = 10
+        # What a layer has, added up: time constants of its own, traces that learn them, and its moments.
+        const MembraneTimes: u64 = 1
+        const ProspectiveTimes: u64 = 2
+        const Traces: u64 = 4
+        const Velocity: u64 = 8
+
+        # Where the state begins, after all that describes it.
+        def state_start(layers: view[Layout::LayerLayout]) -> usize:
+            CheckpointFiles::MagicBytes + 8 * count_of(layers.len)
+
+        # This process's state. The others wait for it even where its device fails, so all of them hear of that first.
+        def own_bytes(seat: BlockGroups::Seat, share: BlockDevices::Share) -> darray[u8] error[BlockError] can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+            own: mutable darray[f32] = [0.0.f32() for _ in 0..<BlockStates::count(share.layers, share.samples)]
+            read = catch BlockDevices::read_state(share, own[:]):
+                _: Verdict.Fine
+                error _: Verdict.Failed
+            catch BlockGroups::agreed(seat, read):
+                _:
+                    _ = |own|
+                        features = left_in_blocks(share, features_start(share), BlockStates::features(share.layers, share.samples))
+                        own <- own.extend(features[:])
+                    bytes_of(own[:])
+                error reason: raise (reason if read == Verdict.Fine else BlockError.Device)
+
+        # Where the block buffer keeps the features that the next block compares with what it finds: after the gradient, three numbers for each neuron, and the features of the block under way.
+        def features_start(share: BlockDevices::Share) -> usize:
+            BlockDevices::parameters(share.layers) + 3 * BlockDevices::neurons(share.layers) + BlockStates::features(share.layers, share.samples)
+
+        # Where a checkpoint keeps what the gains are fitted from.
+        def calibration_start(layers: view[Layout::LayerLayout], batch: u32) -> usize can[Memory.Allocate, Abort.Panic]:
+            state_start(layers) + 4 * activity_count(layers, batch)
+
+        # How many numbers the state of so many samples and its features are.
+        def activity_count(layers: view[Layout::LayerLayout], samples: u32) -> usize can[Memory.Allocate, Abort.Panic]:
+            BlockStates::count(layers, samples) + BlockStates::features(layers, samples)
+
+        # Put back what the last block left for the next: this process's features, what the gains are fitted from, and the curvature.
+        def blocks_restored(seat: BlockGroups::Seat, share: BlockDevices::Share, bytes: view[u8], first: u32, batch: u32) -> void error[BlockError] can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+            try primed(share, word(bytes, 3) > 0)
+            _ =
+                features: mutable darray[f32] = [0.0.f32() for _ in 0..<BlockStates::features(share.layers, share.samples)]
+                _ = |features|
+                    everyone = numbers_in(bytes, state_start(share.layers) + 4 * BlockStates::count(share.layers, batch), BlockStates::features(share.layers, batch))
+                    BlockStates::cut_features(share.layers, batch, first, share.samples, everyone[:], features[:])
+                try BlockDevices::write_blocks(share, features[:], features_start(share))
+            _ =
+                calibration: mutable darray[f32] = numbers_in(bytes, calibration_start(share.layers, batch), 3 * BlockDevices::neurons(share.layers))
+                # Only rank 0 carries the running sums, so that the next exchange counts them once.
+                for index in 0..<(0 if seat.rank == 0 else 2 * BlockDevices::neurons(share.layers)) |calibration|:
+                    calibration[index] <- 0.0
+                try BlockDevices::write_blocks(share, calibration[:], BlockDevices::parameters(share.layers))
+            curvature: mutable darray[f32] = numbers_in(bytes, calibration_start(share.layers, batch) + 12 * BlockDevices::neurons(share.layers), word(bytes, 3).usize())
+            try BlockDevices::write_curvature(share, curvature[:], 0)
+
+        def magic() -> sview:
+            "ELBLOCK1"
+
+        def bytes_of(values: view[f32]) -> darray[u8] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+            bytes: mutable darray[u8] = [0.u8() for _ in 0..<4 * values.len]
+            if values.len > 0:
+                _ = memcpy((&bytes[0]).cast[mutable void&], (&values[0]).cast[void&], bytes.count)
+            bytes
+
+        def numbers_in(bytes: view[u8], start: usize, count: usize) -> darray[f32] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+            values: mutable darray[f32] = [0.0.f32() for _ in 0..<count]
+            if count > 0:
+                _ = memcpy((&values[0]).cast[mutable void&], (&bytes[start]).cast[void&], 4 * count)
+            values
+
+        def present(first: u32, flag: u64) -> u64:
+            flag if first != Layout::ABSENT else 0
+
+        def parts_of(layer: Layout::LayerLayout) -> u64:
+            moments: u64 = 0 if layer.descent.velocity == Layout::ABSENT else (1 if layer.descent.second_moment == Layout::ABSENT else 2)
+            present(layer.time.tau_m, MembraneTimes) + present(layer.time.tau_r, ProspectiveTimes) + present(layer.time.traces, Traces) + Velocity * moments
+
+        def words_of(layer: Layout::LayerLayout) -> u64[LayerWords]:
+            [layer.inputs.u64(), layer.outputs.u64(), layer.activation.u32().u64(), parts_of(layer), f64_to_bits(layer.descent.eta_scale.f64())]
+
+        def progress_words(progress: ElisaBlockProgress&) -> u64[ProgressWords]:
+            [f64_to_bits(progress.damping), progress.steps, progress.adam_steps, progress.curvature_blocks, progress.folds, progress.accepted, progress.rejected, progress.damping_changes, progress.inverted, progress.continues]
+
+        def resumed(progress: mutable ElisaBlockProgress&, bytes: view[u8], first: usize) -> void can[Abort.Panic]:
+            progress.damping <- f64_from_bits(word(bytes, first))
+            progress.steps <- word(bytes, first + 1)
+            progress.adam_steps <- word(bytes, first + 2)
+            progress.curvature_blocks <- word(bytes, first + 3)
+            progress.folds <- word(bytes, first + 4)
+            progress.accepted <- word(bytes, first + 5)
+            progress.rejected <- word(bytes, first + 6)
+            progress.damping_changes <- word(bytes, first + 7)
+            progress.inverted <- word(bytes, first + 8)
+            progress.continues <- word(bytes, first + 9)
+
+        # Whether the words from FIRST on describe this layer. Its learning rate's scale, the last of them, may differ.
+        def described(layer: Layout::LayerLayout, bytes: view[u8], first: usize) -> bool can[Abort.Panic]:
+            words = words_of(layer)
+            all place in 0..<LayerWords - 1 where word(bytes, first + place) == words[place]
+
+        # Whether the checkpoint holds a network of these layers and this batch.
+        def fits(layers: view[Layout::LayerLayout], batch: u32, bytes: view[u8]) -> bool can[Memory.Allocate, Abort.Panic]:
+            return false if layers_in(bytes) != layers.len or batch_in(bytes) != batch.u64()
+            return false if any index, layer in layers.enumerate() where not described(layer, bytes, Fixed + LayerWords * index)
+            return false if word(bytes, 3) != 0 and word(bytes, 3) != BlockDevices::curvature_values(layers).u64()
+            numbers = activity_count(layers, batch) + 3 * BlockDevices::neurons(layers) + word(bytes, 3).usize()
+            bytes.len == least_bytes(layers.len) + 4 * numbers
+
+        # The file's bytes, or none where it is not a whole checkpoint of this kind.
+        def opened(path: cstr) -> darray[u8] can[Unsafe.PointerCast, Memory{Allocate,Release}, Abort.Panic, Blocking.IO]:
+            bytes = catch CheckpointFiles::read(path):
+                found: found
+                error _: []
+            return [] if bytes.count < least_bytes(1) or not CheckpointFiles::intact(bytes[:], magic()) or word(bytes[:], 0) != Version
+            return [] if layers_in(bytes[:]) == 0 or layers_in(bytes[:]) > bytes.count / 8 or bytes.count < least_bytes(layers_in(bytes[:]))
+            bytes
+
+        # How long the file of a network of so many layers is at least.
+        def least_bytes(layers: usize) -> usize:
+            CheckpointFiles::MagicBytes + 8 * count_of(layers) + CheckpointFiles::DigestBytes
+
+        # COUNT numbers that blocks left from FIRST on, all zero where no block has run on the device.
+        def left_in_blocks(share: BlockDevices::Share, first: usize, count: usize) -> darray[f32] can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+            values: mutable darray[f32] = [0.0.f32() for _ in 0..<count]
+            catch BlockDevices::read_blocks(share, values[:], first):
+                _: values
+                error _: [0.0.f32() for _ in 0..<values.count]
+
+        def finite(values: view[f32]) -> bool:
+            all value in values where value - value == 0.0
+
+        # How many numbers of curvature the device has, which are none before the first fold.
+        def curvature_kept(layers: view[Layout::LayerLayout], progress: ElisaBlockProgress&) -> usize:
+            BlockDevices::curvature_values(layers) if progress.folds > 0 else 0
+
+        def description(share: BlockDevices::Share, progress: ElisaBlockProgress&, batch: u32) -> darray[u64] can[Memory.Allocate, Abort.Panic]:
+            fixed: mutable darray[u64] = [Version, share.layers.len.u64(), batch.u64(), curvature_kept(share.layers, progress).u64()]
+            for layer in share.layers |fixed|:
+                fixed <- fixed.extend(words_of(layer)[:])
+            fixed <- fixed.extend(progress_words(progress)[:])
+            fixed
+
+        def written(share: BlockDevices::Share, progress: ElisaBlockProgress&, state: darray[f32], batch: u32, path: cstr) -> bool can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic, Blocking.IO]:
+            bytes =
+                cells: mutable darray[f32] = state.clone()
+                _ = |cells|
+                    calibration = left_in_blocks(share, BlockDevices::parameters(share.layers), 3 * BlockDevices::neurons(share.layers))
+                    cells <- cells.extend(calibration[:])
+                return false if not finite(cells[:])
+                _ = |cells|
+                    curvature: mutable darray[f32] = [0.0.f32() for _ in 0..<curvature_kept(share.layers, progress)]
+                    catch BlockDevices::read_curvature(share, curvature[:], 0):
+                        _:
+                            pass
+                        error _:
+                            return false
+                    cells <- cells.extend(curvature[:])
+                counts = description(share, progress, batch)
+                CheckpointFiles::sealed(magic(), counts[:], (&cells[0]).cast[void&], 4 * cells.count)
+            catch CheckpointFiles::replace(bytes[:], path):
+                _: true
+                error _: false
+
+        # Run a block of one silent step. What it leaves in the state is written over afterwards.
+        def primed(share: BlockDevices::Share, curvature: bool) -> void error[BlockError] can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+            _ =
+                inputs: darray[f32] = [0.0.f32() for _ in 0..<(share.samples * share.layers[0].inputs).usize()]
+                targets: darray[f32] = [0.0.f32() for _ in 0..<(share.samples * share.layers[share.layers.len - 1].outputs).usize()]
+                plan = BlockHost::Plan{
+                    length: 1, phases: BlockPhases::TAPES | BlockPhases::REVERSE | BlockPhases::GRADIENT, boundary: BlockLayout::Boundary.Zero, probing: 0, seed: 0, continues: 0, feeds_back: 0, supervised: 1,
+                    record_layer: 0xffffffff, passes: BlockHost::Passes.Fastest, forgetting: 1.0, whitening: BlockLayout::Whitening{strength: 0.0, cut: 1.0, band: 0.0},
+                    products: BlockHost::Products.Single, input_halves: BlockHost::InputHalves.Fastest, first_sample: 0, whole_batch: 0, rates: ScanGroups::Rates.Single
+                }
+                try BlockDevices::passed(share, BlockDevices::Pace{dt: 1.0, tau_m: 1.0, tau_r: 1.0, eta: 0.0, weight_keep: 1.0}, plan, BlockDevices::Frames{steps: 1, inputs: inputs[:], targets: targets[:]})
+            if curvature:
+                try BlockDevices::moved(share, NewtonLayout::Action.Hold, 0.0, 0)

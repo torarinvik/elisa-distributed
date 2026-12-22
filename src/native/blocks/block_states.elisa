@@ -1,0 +1,169 @@
+"""
+Where a network's state lies in the numbers its device holds, and how the
+state of a whole batch is cut into the shares of the processes and put back.
+Weights and what goes with them are the same in every share. A neuron's
+activity has one row for each sample, and each share has its own samples'.
+"""
+include "networks/network.elisa"
+
+module BlockStates:
+    public:
+        """
+        Whether LAYERS describe a network that learns in blocks, with its parts one
+        after another as this file expects them. Learned feedback is not among them.
+        """
+        def valid(layers: view[Layout::LayerLayout], samples: u32) -> bool can[Memory.Allocate, Abort.Panic]:
+            return false if layers.len == 0 or samples == 0
+            return false if any layer in layers where layer.inputs == 0 or layer.outputs == 0 or layer.backward != Layout::ABSENT
+            return false if any index in 1..<layers.len where layers[index].inputs != layers[index - 1].outputs
+            for piece in pieces_of(layers, samples) |next: usize = 0| -> true:
+                return false if piece.first != next
+                next <- next + piece.count
+
+        # How many numbers the state has.
+        def count(layers: view[Layout::LayerLayout], samples: u32) -> usize can[Memory.Allocate, Abort.Panic]:
+            (total + piece.count for piece in pieces_of(layers, samples) with total: usize = 0)
+
+        # Whether the activity can be divided among processes. The traces of time constants that learn cannot.
+        def divisible(layers: view[Layout::LayerLayout]) -> bool:
+            all layer in layers where layer.time.traces == Layout::ABSENT
+
+        # A layer that multiplies its learning rate by SCALE.
+        def scaled(layer: Layout::LayerLayout, scale: f32) -> Layout::LayerLayout:
+            Layout::LayerLayout{..layer, descent: Layout::DescentLayout{..layer.descent, eta_scale: scale}}
+
+        # Take the activity of one state into another of the same share.
+        def copy_activity(layers: view[Layout::LayerLayout], samples: u32, source: view[f32], state: mutable view[f32]) -> void can[Memory.Allocate, Abort.Panic]:
+            for piece in contiguous(layers, samples) |state|:
+                copy(source[piece.first:piece.first + piece.count], state[piece.first:piece.first + piece.count]) if piece.row > 0
+
+        # Cut the share of SAMPLES samples from the FIRST on out of the state of a batch of BATCH.
+        def cut(layers: view[Layout::LayerLayout], batch: u32, first: u32, samples: u32, whole: view[f32], share: mutable view[f32]) -> void can[Memory.Allocate, Abort.Panic]:
+            for piece in contiguous(layers, batch) |share, next: usize = 0|:
+                size = samples.usize() * piece.row if piece.row > 0 else piece.count
+                copy(stretch(whole, piece.first + first.usize() * piece.row, size), share[next:next + size])
+                next <- next + size
+
+        # Put a share's activity, and with it all that the shares have in common, into the state of the whole batch.
+        def paste(layers: view[Layout::LayerLayout], batch: u32, first: u32, samples: u32, share: view[f32], whole: mutable view[f32]) -> void can[Memory.Allocate, Abort.Panic]:
+            for piece in contiguous(layers, batch) |whole, next: usize = 0|:
+                size = samples.usize() * piece.row if piece.row > 0 else piece.count
+                copy(share[next:next + size], stretch(whole, piece.first + first.usize() * piece.row, size))
+                next <- next + size
+
+        # How many numbers the last block left for the next one to fit gains from: one for each sample and neuron.
+        def features(layers: view[Layout::LayerLayout], samples: u32) -> usize:
+            (total + samples.usize() * layer.outputs.usize() for layer in layers with total: usize = 0)
+
+        # `cut` and `paste` for those numbers.
+        def cut_features(layers: view[Layout::LayerLayout], batch: u32, first: u32, samples: u32, whole: view[f32], share: mutable view[f32]) -> void can[Abort.Panic]:
+            for layer in layers |share, start: usize = 0, next: usize = 0|:
+                size = samples.usize() * layer.outputs.usize()
+                copy(stretch(whole, start + first.usize() * layer.outputs.usize(), size), share[next:next + size])
+                start <- start + batch.usize() * layer.outputs.usize()
+                next <- next + size
+
+        def paste_features(layers: view[Layout::LayerLayout], batch: u32, first: u32, samples: u32, share: view[f32], whole: mutable view[f32]) -> void can[Abort.Panic]:
+            for layer in layers |whole, start: usize = 0, next: usize = 0|:
+                size = samples.usize() * layer.outputs.usize()
+                copy(share[next:next + size], stretch(whole, start + first.usize() * layer.outputs.usize(), size))
+                start <- start + batch.usize() * layer.outputs.usize()
+                next <- next + size
+
+        # The device's description of a network whose arrays Elisa Learn's library made, for SAMPLES of its samples.
+        def described(counts: view[u64], samples: u32, layers: mutable view[Layout::LayerLayout]) -> void can[Abort.Panic]:
+            for index in 0..<layers.len |layers, next: u32 = 0|:
+                placed = layer_at(counts, index, samples, next)
+                layers[index] <- placed
+                next <- next + (total + piece.count.u32() for piece in pieces(placed, samples)[:] with total: u32 = 0)
+
+        """
+        Copy between the arrays of a network that Elisa Learn's library made, and the
+        state of its whole batch as the device keeps it. Both have the same parts, in
+        another order.
+        """
+        def from_cells(counts: view[u64], cells: view[f32], layers: view[Layout::LayerLayout], state: mutable view[f32]) -> void can[Memory.Allocate, Abort.Panic]:
+            for index, place in NetworkLayout::places(counts).enumerate() |state|:
+                for number, piece in pieces(layers[index], counts[0].u32())[:].enumerate() |state|:
+                    first = place.starts[CellParts[number]]
+                    copy(cells[first:first + piece.count], state[piece.first:piece.first + piece.count])
+
+        def to_cells(counts: view[u64], cells: mutable view[f32], layers: view[Layout::LayerLayout], state: view[f32]) -> void can[Memory.Allocate, Abort.Panic]:
+            for index, place in NetworkLayout::places(counts).enumerate() |cells|:
+                for number, piece in pieces(layers[index], counts[0].u32())[:].enumerate() |cells|:
+                    first = place.starts[CellParts[number]]
+                    copy(state[piece.first:piece.first + piece.count], cells[first:first + piece.count])
+
+    private:
+        type Activation = Layout::Activation
+
+        const Parts: usize = 13
+
+        # One part of one layer.
+        struct Piece:
+            first: usize
+            count: usize
+            # How many numbers each sample has, or zero for a part that all samples share.
+            row: usize
+
+        # The parts in the order the device keeps them, as Elisa Learn's networks number them.
+        const CellParts: usize[Parts] = [NetworkPart::Weights, NetworkPart::Bias, NetworkPart::Soma, NetworkPart::ErrorState, NetworkPart::Rates, NetworkPart::Errors, NetworkPart::Feedback, NetworkPart::MembraneTimes, NetworkPart::ProspectiveTimes, NetworkPart::TimeState, NetworkPart::TimeMoments, NetworkPart::Velocity, NetworkPart::SecondMoment]
+
+        def copy(source: view[f32], destination: mutable view[f32]) -> void can[Abort.Panic]:
+            for index, value in source.enumerate() |destination|:
+                destination[index] <- value
+
+        def stretch[Lent](values: Lent, first: usize, count: usize) -> Lent can[Abort.Panic]:
+            values[first:first + count]
+
+        def common(first: u32, count: usize) -> Piece:
+            Piece{first: first.usize(), count: 0 if first == Layout::ABSENT else count, row: 0}
+
+        def activity(first: u32, samples: u32, row: usize) -> Piece:
+            Piece{first: first.usize(), count: 0 if first == Layout::ABSENT else samples.usize() * row, row: row}
+
+        # A part the layer lacks has no numbers.
+        def pieces(layer: Layout::LayerLayout, samples: u32) -> Piece[Parts]:
+            outputs = layer.outputs.usize()
+            weights = layer.inputs.usize() * outputs
+            [
+                common(layer.weights, weights), common(layer.bias, outputs),
+                activity(layer.soma, samples, outputs), activity(layer.error_state, samples, outputs), activity(layer.rates, samples, outputs), activity(layer.errors, samples, outputs), activity(layer.feedback, samples, layer.inputs.usize()),
+                common(layer.time.tau_m, outputs), common(layer.time.tau_r, outputs),
+                activity(layer.time.traces, samples, DenseLayer::TIME_STATE_PARTS.usize() * outputs), common(layer.time.moments, DenseLayer::TIME_MOMENT_PARTS.usize() * outputs),
+                common(layer.descent.velocity, weights + outputs), common(layer.descent.second_moment, weights + outputs)
+            ]
+
+        def pieces_of(layers: view[Layout::LayerLayout], samples: u32) -> darray[Piece] can[Memory.Allocate, Abort.Panic]:
+            [piece for layer in layers for piece in pieces(layer, samples)[:] if piece.count > 0]
+
+        # The parts of a state of SAMPLES samples, whose places LAYERS may give for another number of them.
+        def contiguous(layers: view[Layout::LayerLayout], samples: u32) -> darray[Piece] can[Memory.Allocate, Abort.Panic]:
+            for piece in pieces_of(layers, samples) |next: usize = 0, placed: darray[Piece] = []| -> placed:
+                placed <- placed.push(Piece{..piece, first: next})
+                next <- next + piece.count
+
+        def layer_at(counts: view[u64], index: usize, samples: u32, first: u32) -> Layout::LayerLayout can[Abort.Panic]:
+            inputs = NetworkLayout::width(counts, index).u32()
+            outputs = NetworkLayout::width(counts, index + 1).u32()
+            rows = samples * outputs
+            soma = first + inputs * outputs + outputs
+            times = soma + 4 * rows + samples * inputs
+            membrane = NetworkLayout::extras(counts, index) & NetworkExtra::MembraneTimes != 0
+            prospective = NetworkLayout::extras(counts, index) & NetworkExtra::ProspectiveTimes != 0
+            velocity = times + (outputs if membrane else 0) + (outputs if prospective else 0)
+            Layout::LayerLayout{
+                inputs: inputs, outputs: outputs, weights: first, bias: first + inputs * outputs,
+                soma: soma, error_state: soma + rows, rates: soma + 2 * rows, errors: soma + 3 * rows, feedback: soma + 4 * rows,
+                activation: NetworkLayout::activation(counts, index).u32().Activation(),
+                time: Layout::TimeLayout{tau_m: times if membrane else Layout::ABSENT, tau_r: times + (outputs if membrane else 0) if prospective else Layout::ABSENT, traces: Layout::ABSENT, moments: Layout::ABSENT, rate: 0.0},
+                backward: Layout::ABSENT, error_slope: Layout::ABSENT, corrected_m: Layout::ABSENT, corrected_r: Layout::ABSENT, pull: Layout::ABSENT,
+                alignment: Layout::AlignmentLayout{aligned: Layout::ABSENT, rate_change: Layout::ABSENT, input_noise: Layout::ABSENT},
+                descent: Layout::DescentLayout{
+                    velocity: velocity if counts[4] > 0 else Layout::ABSENT,
+                    second_moment: velocity + inputs * outputs + outputs if counts[4] > 1 else Layout::ABSENT,
+                    momentum: 0.0, nesterov: 0,
+                    adam: Layout::AdamLayout{stepping: 0, first_step: 0, second_decay: 0.0, epsilon: 0.0},
+                    eta_scale: 1.0
+                }
+            }

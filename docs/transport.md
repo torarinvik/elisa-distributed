@@ -305,6 +305,7 @@ the interface as a pointer and a length.
 
 | Function | Purpose |
 | --- | --- |
+| `elisa_distributed_abi_version` | The version of the C interface of this library and of the others that hold the transport. |
 | `elisa_group_protocol_version` | The version of the protocol this transport speaks. |
 | `elisa_group_connect` | Join the group, filling the star's sockets, the ring's two, and rank 0's table of ring ports. Its `local` view starts the paths of the Unix-domain sockets of a group on one machine, and is empty for TCP. |
 | `elisa_group_close` | Close every socket of a view. |

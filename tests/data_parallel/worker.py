@@ -2,6 +2,9 @@
 
     worker.py train SETTINGS DEVICE FOLDER    trains from scratch, saving after each call
     worker.py resume SETTINGS DEVICE FOLDER   loads FOLDER/first.json and trains the second call
+    worker.py hooked SETTINGS DEVICE FOLDER   trains with a hook, so that Python runs the blocks
+    worker.py native SETTINGS DEVICE FOLDER   trains in the library, leaving a checkpoint after the first call
+    worker.py checkpoint SETTINGS DEVICE FOLDER   goes on from that checkpoint
 
 Each process writes what it saw to FOLDER/<rank>.json: the losses, and a
 fingerprint of its parameters, which every process should share.
@@ -28,6 +31,21 @@ def main(step, settings, device, folder):
                                                       **scenario.OPTIONS)
             saved = ("first.json", "final.json")
             reported = scenario.trained(network, settings, after_call=lambda number: network.save(folder / saved[number]))
+        elif step in ("hooked", "native", "checkpoint"):
+            network = DataParallelNetwork.from_widths(scenario.BATCH, scenario.WIDTHS, group=group, device=device,
+                                                      **scenario.OPTIONS)
+            left = step == "checkpoint"
+            if left:
+                network.resume(folder / "first.blocks")
+            reported = {"returned": []}
+            for number, first in enumerate((0, scenario.CALLS[0])):
+                if left and number == 0:
+                    continue
+                hook = {"before_step": id} if step == "hooked" else {}
+                reported["returned"].append(network.train_blocks(*scenario.frames(first, scenario.CALLS[number]), **hook,
+                                                                 **scenario.SETTINGS[settings]))
+                if step == "native" and number == 0:
+                    network.checkpoint(folder / "first.blocks")
         else:
             network = DataParallelNetwork.load(folder / "first.json", group=group, device=device)
             reported = scenario.trained(network, settings, calls=scenario.CALLS[1:], first=scenario.CALLS[0])

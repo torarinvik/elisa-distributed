@@ -1,0 +1,118 @@
+"""
+One process's share of a network on its GPU, as Elisa Learn's Metal, CUDA and
+ROCm libraries hold it. Those libraries differ from machine to machine, so a
+caller names the functions of the one it loaded instead of linking it here.
+"""
+include "gpu/blocks/block_host.elisa"
+include "gpu/newton/newton_layout.elisa"
+
+# A trainer that `elisa_gpu_create_compiled` or its siblings made, and the addresses of the functions of the
+# same library that serve it. The last five are zero where the library keeps no curvature.
+struct ElisaBlockDevice layout(c):
+    trainer: uintptr
+    run_blocks: uintptr
+    read_blocks: uintptr
+    write_blocks: uintptr
+    read_state: uintptr
+    write_state: uintptr
+    newton: uintptr
+    read_curvature: uintptr
+    write_curvature: uintptr
+    invert_curvature: uintptr
+
+error BlockError:
+    # The arrays do not fit the network, or the network cannot learn in blocks.
+    Shape
+    # A setting is outside its range.
+    Setting
+    # The device refused, and the message says why.
+    Device
+    # The loss or the gradient is no longer finite.
+    Diverged
+    Cancelled
+    # A checkpoint could not be read or written.
+    Storage
+    # The file is no checkpoint of this network.
+    Format
+    # Another process ended the training, or the group was lost.
+    Parted
+
+module BlockDevices:
+    public:
+        # A network's place on the device. `layers` says where its state lies, and holds the settings of its descent.
+        struct Share:
+            device: ElisaBlockDevice&
+            layers: mutable view[Layout::LayerLayout]
+            samples: u32
+            message: mutable view[u8]
+
+        # What every pass of a call integrates with, in the numbers the device computes with.
+        struct Pace:
+            dt: f32
+            tau_m: f32
+            tau_r: f32
+            eta: f32
+            weight_keep: f32
+
+        # Frames for this process's samples, one step after another.
+        struct Frames:
+            steps: u32
+            inputs: view[f32]
+            targets: view[f32]
+
+        def parameters(layers: view[Layout::LayerLayout]) -> usize:
+            (total + layer.outputs.usize() * (layer.inputs.usize() + 1) for layer in layers with total: usize = 0)
+
+        def neurons(layers: view[Layout::LayerLayout]) -> usize:
+            (total + layer.outputs.usize() for layer in layers with total: usize = 0)
+
+        # How many numbers the device keeps for the curvature's factors, as many again for their inverses, and for all it does with them.
+        def factors(layers: view[Layout::LayerLayout]) -> usize:
+            (total + layer.outputs.usize() * layer.outputs.usize() + (layer.inputs.usize() + 1) * (layer.inputs.usize() + 1) for layer in layers with total: usize = 0)
+
+        def curvature_values(layers: view[Layout::LayerLayout]) -> usize:
+            2 * factors(layers) + 1 + (total + 2 * (layer.inputs.usize() + 1) * layer.outputs.usize() + 2 + NewtonStatuses::A_LAYER.usize() for layer in layers with total: usize = 0)
+
+        # Run the plan's phases, and answer the loss of the frames.
+        def passed(share: Share, pace: Pace, plan: BlockHost::Plan, frames: Frames) -> f64 error[BlockError] can[Unsafe{PointerCast,IndirectCall}, Abort.Panic]:
+            loss: mutable f32 = 0.0
+            _ =
+                taken: mutable u32 = 0
+                raise BlockError.Device if share.device.run_blocks.cast[void&].call_as[fn(uintptr, Layout::LayerLayout&, u32, u32, f32&, f32&, u32, u32, f32, f32, f32, f32, f32, BlockHost::Plan&, mutable f32&, uintptr, mutable u32&, mutable u8&, usize) -> i32](share.device.trainer, &share.layers[0], share.layers.len.u32(), 1, &frames.inputs[0], &frames.targets[0], share.samples, frames.steps, pace.dt, pace.tau_m, pace.tau_r, pace.eta, pace.weight_keep, &plan, &loss, 0, &taken, &share.message[0], share.message.len) == 0
+            loss.f64()
+
+        # The gradient lies first in the block buffer, and what the boundary is calibrated from after it.
+        def read_blocks(share: Share, values: mutable view[f32], first: usize) -> void error[BlockError] can[Unsafe{PointerCast,IndirectCall}, Abort.Panic]:
+            try copied(share, share.device.read_blocks, values, first)
+
+        def write_blocks(share: Share, values: mutable view[f32], first: usize) -> void error[BlockError] can[Unsafe{PointerCast,IndirectCall}, Abort.Panic]:
+            try copied(share, share.device.write_blocks, values, first)
+
+        def read_curvature(share: Share, values: mutable view[f32], first: usize) -> void error[BlockError] can[Unsafe{PointerCast,IndirectCall}, Abort.Panic]:
+            try copied(share, share.device.read_curvature, values, first)
+
+        def write_curvature(share: Share, values: mutable view[f32], first: usize) -> void error[BlockError] can[Unsafe{PointerCast,IndirectCall}, Abort.Panic]:
+            try copied(share, share.device.write_curvature, values, first)
+
+        def write_state(share: Share, state: mutable view[f32]) -> void error[BlockError] can[Unsafe{PointerCast,IndirectCall}, Abort.Panic]:
+            try copied(share, share.device.write_state, state, 0)
+
+        def read_state(share: Share, state: mutable view[f32]) -> void error[BlockError] can[Unsafe{PointerCast,IndirectCall}, Abort.Panic]:
+            raise BlockError.Device if share.device.read_state.cast[void&].call_as[fn(uintptr, mutable f32&, usize, mutable u8&, usize) -> i32](share.device.trainer, &state[0], state.len, &share.message[0], share.message.len) == 0
+
+        # One move of the curvature step on the gradient the last block left.
+        def moved(share: Share, action: NewtonLayout::Action, amount: f32, rows: u32) -> void error[BlockError] can[Unsafe{PointerCast,IndirectCall}, Abort.Panic]:
+            raise BlockError.Device if share.device.newton.cast[void&].call_as[fn(uintptr, u32, u32, u32, f32, u32, mutable u8&, usize) -> i32](share.device.trainer, action.u32(), share.layers.len.u32(), 1, amount, rows, &share.message[0], share.message.len) == 0
+
+        # Invert the damped factors. False where the device's precision does not suffice.
+        def inverted(share: Share, damping: f32, correction: f32, rows: u32) -> bool error[BlockError] can[Unsafe{PointerCast,IndirectCall}, Abort.Panic]:
+            outcome = share.device.invert_curvature.cast[void&].call_as[fn(uintptr, u32, u32, u32, f32, f32, u32, mutable u8&, usize) -> i32](share.device.trainer, share.layers.len.u32(), 1, 0, damping, correction, rows, &share.message[0], share.message.len)
+            raise BlockError.Device if outcome == 0
+            outcome == 1
+
+    private:
+        # Every copy but the state's takes the same arguments, whichever way it goes.
+        def copied(share: Share, entry: uintptr, values: mutable view[f32], first: usize) -> void error[BlockError] can[Unsafe{PointerCast,IndirectCall}, Abort.Panic]:
+            return if values.len == 0
+            can Unsafe.PointerCast:
+                raise BlockError.Device if entry.cast[void&].call_as[fn(uintptr, mutable f32&, usize, u32, mutable u8&, usize) -> i32](share.device.trainer, &values[0], values.len, first.u32(), &share.message[0], share.message.len) == 0

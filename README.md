@@ -169,14 +169,18 @@ samples and 4 processes, rank 0 takes samples 0 to 3, rank 1 samples 4 to
 weighted by its share of the batch, and what the calibrated boundary
 learned from their samples, and every process takes the same step.
 
-At a pause, Python lends the block's buffers to Elisa. A static handler
-reduces gradients, calibration statistics and loss together in FP64 over
-the same star or ring as a regular sum. Every rank fits gains from the
+Once `make blocks CORE=../elisa-learn` has built it, a library written in Elisa
+takes all blocks of a call on each process, with the same bits as when Python
+runs them one by one. Python still does where a process passes `before_step`,
+where any process lacks the library, and where the device does not keep a
+Gauss-Newton step's matrices, as with a `damping_floor` below 0.001.
+
+After each pass of a block a static handler reduces gradients, calibration
+statistics and loss together in FP64 over the same star or ring as a regular
+sum. Every rank fits gains from the
 rounded statistics. Only rank 0 carries the sums into the next block,
 so earlier samples count once. Replay exchanges just the loss. The
-optional `before_step` hook runs after the exchange. The group keeps enough
-FP64 workspace for its largest reduction and reuses it until the group closes.
-It retains no references to the caller's gradient or calibration buffers.
+optional `before_step` hook runs after the exchange.
 
 ```python
 from elisa_le_distributed import DataParallelNetwork, ProcessGroup
@@ -209,6 +213,7 @@ two runs on the same number of processes give the same bits.
 | `evaluate(inputs, targets, ...)` | The whole batch's loss with learning off. |
 | `state_dict()`, `network()` | The whole network, every sample's state included, on every process. |
 | `save(path)` | Rank 0 writes the whole network in the format `MultilayerGLE.load` reads. |
+| `checkpoint(path)`, `resume(path)` | Writes and reads everything the training carries on, as [Stop and go on](#stop-and-go-on) describes. |
 | `samples`, `local` | This process's samples, and its share as a `MultilayerGLE`. |
 
 A saved network resumes on any number of processes, since the file holds
@@ -219,6 +224,35 @@ anew. `train_blocks` needs a GPU on every process, as in the core library.
 ```sh
 python3 -m elisa_le_distributed.launch --processes 2 examples/data_parallel.py --device metal
 ```
+
+### Stop and go on
+
+`network.save` keeps the network. `network.checkpoint` also keeps what the
+training has learned on the side: the boundary's gains, the curvature and the
+trust region's damping. After `network.resume(path)`, as many processes as
+before go on with the same bits as if they had never stopped, and another
+number goes on with the same losses apart from rounding. The exception is a
+curvature that needed more than the device's precision, whose first inversion
+afterwards may round otherwise.
+
+`train_blocks(..., cancelled=request)` ends before its next block once any
+thread of any process has called `request.set()`, where `request` is an
+`elisa_learn._library_binding.Cancellation`. Every process then raises
+`TrainingCancelled`, whose `steps` says how many steps the network has learned.
+Ctrl-C on one process ends the call on the others in the same way. Processes that pass different settings refuse to
+train, and when one is lost the others raise a `GroupError`. The network must
+then come from a checkpoint.
+
+### From C
+
+A C program calls the same library through `build/elisa_blocks.h`.
+`elisa_blocks_share` cuts a process's part out of a network from Elisa Learn's
+library, `elisa_blocks_train` trains it on the device of one of Elisa Learn's
+GPU libraries, `elisa_blocks_save` and `elisa_blocks_resume` keep checkpoints
+that Python can read too, and `elisa_blocks_collect` gives every process the
+whole network back.
+[`blocks.elisa`](src/native/blocks/blocks.elisa) is the contract, and
+[`blocks_consumer.c`](tests/native/blocks_consumer.c) a complete program.
 
 ## Train a ridge model without Python
 

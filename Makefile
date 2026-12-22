@@ -37,7 +37,7 @@ build/transport.o: $(NATIVE_SOURCES)
 	ELISA_STAGE1_PIC=1 "$(ELISAC)" -Wnever-leak=strict -O2 -emit obj -o "$@" src/native/group.elisa
 
 .PHONY: test
-test: all ridge population
+test: all ridge population blocks
 	PYTHONPATH="src:$(CORE)/src$${PYTHONPATH:+:$$PYTHONPATH}" "$(PYTHON)" -m unittest discover -s tests -v
 
 # Each system the transport is built for by `make cross`: the compiler's name for it, then zig's.
@@ -68,7 +68,7 @@ build/cross/big-endian.log: $(NATIVE_SOURCES)
 
 .PHONY: clean
 clean:
-	rm -rf build src/elisa_le_distributed/_transport.dylib src/elisa_le_distributed/_transport.so src/elisa_le_distributed/_transport.dll src/elisa_le_distributed/_launch $(RIDGE_MODULE) $(POPULATION)
+	rm -rf build src/elisa_le_distributed/_transport.dylib src/elisa_le_distributed/_transport.so src/elisa_le_distributed/_transport.dll src/elisa_le_distributed/_launch $(RIDGE_MODULE) $(POPULATION) $(BLOCKS)
 
 # The C header of the transport, and a trainer that needs neither Python nor any other program.
 FITTING_SOURCES := src/native/ridge_train.elisa $(wildcard src/native/fitting/*.elisa) $(NATIVE_SOURCES) $(CORE)/src/checkpoints/files.elisa $(wildcard $(CORE)/src/estimation/ridge_*.elisa) $(CORE)/src/estimation/square_root_ridge.elisa $(CORE)/src/estimation/linear.elisa
@@ -95,11 +95,18 @@ build/population_consumer: tests/native/population_consumer.c build/population.o
 	$(CC) -Wall -Wextra -Werror -O2 -Ibuild -I"$(CORE)/build" -o "$@" "$<" build/population.o "$(CORE)/build/libelisa_learn.a" \
 		-lm -lpthread $(if $(filter Darwin,$(shell uname -s 2>/dev/null)),-framework Accelerate)
 
+# One network shared by processes that hold their parts on this machine's GPU. It passes over a machine without Metal.
+build/blocks_consumer: tests/native/blocks_consumer.c build/blocks.o build/elisa_blocks.h
+	$(MAKE) -C "$(CORE)" library
+	$(CC) -Wall -Wextra -Werror -O2 -Ibuild -I"$(CORE)/build" -o "$@" "$<" build/blocks.o "$(CORE)/build/libelisa_learn.a" \
+		-lm -lpthread $(if $(filter Darwin,$(shell uname -s 2>/dev/null)),-framework Accelerate)
+
 # `make test-native PYTHON=` runs what needs no Python: a C group, and a trainer whose results agree with themselves.
-test-native: native population build/group_consumer build/population_consumer
+test-native: native population blocks build/group_consumer build/population_consumer build/blocks_consumer
 	./build/group_consumer
 	./build/population_consumer
-	for file in build/ridge_train build/group_consumer build/population_consumer $(POPULATION) $(LAUNCHER); do \
+	./build/blocks_consumer "$(CORE)/src/elisa_learn"
+	for file in build/ridge_train build/group_consumer build/population_consumer build/blocks_consumer $(POPULATION) $(BLOCKS) $(LAUNCHER); do \
 		$(LINKED) "$$file" > build/linked || exit 1; \
 		if grep -i 'libpython\|Python\.framework' build/linked; then echo "$$file needs Python" >&2; exit 1; fi; \
 	done
@@ -128,6 +135,26 @@ build/population.o: $(POPULATION_SOURCES)
 	ELISA_STAGE1_PIC=1 "$(ELISAC)" -I "$(CORE)/src" -Wnever-leak=strict -O2 -emit obj -o "$@" "$<"
 
 build/elisa_population.h: $(POPULATION_SOURCES)
+	mkdir -p build
+	"$(ELISAC)" -I "$(CORE)/src" -emit header -o "$@" "$<"
+
+# One network that several processes train over blocks. Its gradients are added up as the transport adds them, without
+# fusing a product and a sum.
+BLOCKS := src/elisa_le_distributed/_blocks$(EXTENSION)
+BLOCK_SOURCES := $(wildcard src/native/blocks/*.elisa) $(NATIVE_SOURCES) $(wildcard $(CORE)/src/*.elisa $(CORE)/src/networks/*.elisa $(CORE)/src/matrices/*.elisa) \
+	$(wildcard $(CORE)/src/gpu/*.elisa $(CORE)/src/gpu/blocks/*.elisa $(CORE)/src/gpu/newton/*.elisa) $(CORE)/src/checkpoints/files.elisa \
+	$(CORE)/src/control/cancellation.elisa $(CORE)/src/interface/flag.elisa
+.PHONY: blocks
+blocks: $(BLOCKS) build/elisa_blocks.h
+
+$(BLOCKS): build/blocks.o
+	$(CC) -shared -o "$@" "$<" $(SYSTEM_LIBRARIES) -lm -lpthread $(if $(filter Darwin,$(shell uname -s 2>/dev/null)),-framework Accelerate)
+
+build/blocks.o: src/native/blocks/blocks.elisa $(BLOCK_SOURCES)
+	mkdir -p build
+	ELISA_STAGE1_PIC=1 "$(ELISAC)" -I "$(CORE)/src" -Wnever-leak=strict -fstrict-fp -O2 -emit obj -o "$@" "$<"
+
+build/elisa_blocks.h: src/native/blocks/blocks.elisa $(BLOCK_SOURCES)
 	mkdir -p build
 	"$(ELISAC)" -I "$(CORE)/src" -emit header -o "$@" "$<"
 

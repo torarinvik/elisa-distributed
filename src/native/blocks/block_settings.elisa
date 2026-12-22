@@ -1,0 +1,126 @@
+"""What a caller of block training chooses, and what the training keeps from call to call."""
+
+const enum BlockCurvature of u32:
+    # Plain steps, with momentum or Adam where the rule says so.
+    None = 0
+    # Estimated from probes: the block's reverse, run again on random errors.
+    GaussNewton = 1
+    # Estimated from the gradients themselves.
+    EmpiricalFisher = 2
+
+# How the network integrates and learns, as `train_blocks` of Elisa Learn describes.
+struct ElisaBlockRule layout(c):
+    dt: f64
+    tau_m: f64
+    tau_r: f64
+    eta: f64
+    weight_decay: f64
+    # Under Adam, what the first moments decay by.
+    momentum: f64
+    second_decay: f64
+    epsilon: f64
+    # How the calibrated boundary's running sums decay with each block.
+    forgetting: f64
+    whiten: f64
+    whiten_cut: f64
+    whiten_band: f64
+    nesterov: u32
+    adam: u32
+    # Nonzero to estimate what later blocks owe a block's last step.
+    calibrated: u32
+    # 0 for products in single precision, 1 in half, 2 in half without a correction.
+    products: u32
+    # Nonzero to keep the rates in half precision.
+    half_rates: u32
+
+# How the curvature steps, unused where `kind` is zero.
+struct ElisaBlockCurvature layout(c):
+    decay: f64
+    damping_floor: f64
+    # The largest root mean square of a layer's step, and zero for no bound.
+    step_bound: f64
+    kind: BlockCurvature
+    # Nonzero to take back a step that raises its block's loss.
+    trust: u32
+    probe_every: u32
+    invert_every: u32
+    # The rows of each diagonal block of a factor, and zero for whole factors.
+    rows: u32
+    seed: u32
+
+# Which frames a call trains on, and which samples of them are this process's.
+struct ElisaBlockPlan layout(c):
+    steps: u32
+    # The steps between two updates of the weights.
+    length: u32
+    batch: u32
+    first_sample: u32
+    samples: u32
+    reserved: u32
+
+# What a training carries from one call to the next, zero at first but for the damping. It is the same on every process.
+struct ElisaBlockProgress layout(c):
+    # Relative to the mean curvature.
+    damping: mutable f64
+    steps: mutable u64
+    adam_steps: mutable u64
+    # Blocks that stepped along the curvature, and how often a gradient was folded into it.
+    curvature_blocks: mutable u64
+    folds: mutable u64
+    # Steps the trust region kept and took back.
+    accepted: mutable u64
+    rejected: mutable u64
+    damping_changes: mutable u64
+    # One more than the inversions counted when the factors were last inverted, and zero before that.
+    inverted: mutable u64
+    # Nonzero where the next frames follow the last ones in time.
+    continues: mutable u64
+
+module BlockSettings:
+    public:
+        # Past this many Adam steps the bias corrections are one in 32-bit numbers.
+        const AdamStepLimit: u64 = 2147483648
+
+        def adam_steps(progress: ElisaBlockProgress&) -> u32:
+            (progress.adam_steps if progress.adam_steps < AdamStepLimit else AdamStepLimit).u32()
+
+        def valid(rule: ElisaBlockRule&, curvature: ElisaBlockCurvature&) -> bool:
+            return false if not (timing_valid(rule) and boundary_valid(rule) and descent_valid(rule))
+            curvature.kind == BlockCurvature.None or curvature_valid(rule, curvature)
+
+        # Whether the frames and the samples can be what the plan says. A probe counts its noise in 32 bits.
+        def planned(plan: ElisaBlockPlan&) -> bool:
+            plan.steps > 0 and plan.length > 0 and plan.samples > 0 and plan.batch >= plan.samples and plan.first_sample <= plan.batch - plan.samples and plan.batch < 0xffffffff / plan.samples
+
+        # What each block's step multiplies the weights by.
+        def weight_keep(rule: ElisaBlockRule&) -> f32:
+            (1.0 - (rule.eta.f32().f64() * rule.weight_decay.f32().f64()).f32().f64()).f32()
+
+    private:
+        # Finite in the 32-bit numbers the device computes with.
+        def finite(value: f64) -> bool:
+            narrowed = value.f32()
+            narrowed - narrowed == 0.0
+
+        def share_of_one(value: f64) -> bool:
+            value >= 0.0 and value.f32() < 1.0
+
+        def timing_valid(rule: ElisaBlockRule&) -> bool:
+            return false if not (finite(rule.dt) and finite(rule.tau_m) and finite(rule.tau_r) and finite(rule.eta))
+            rule.dt.f32() > 0.0 and rule.tau_m.f32() >= rule.dt.f32() and rule.tau_r.f32() >= rule.dt.f32()
+
+        def boundary_valid(rule: ElisaBlockRule&) -> bool:
+            return false if not (rule.forgetting >= 0.0 and rule.forgetting <= 1.0) or rule.products > 2
+            return false if not (finite(rule.whiten) and finite(rule.whiten_band) and finite(rule.whiten_cut))
+            rule.whiten >= 0.0 and rule.whiten_band >= 0.0 and rule.whiten_cut.f32() > 0.0
+
+        def descent_valid(rule: ElisaBlockRule&) -> bool:
+            return false if not (share_of_one(rule.momentum) and rule.weight_decay >= 0.0 and finite(rule.weight_decay))
+            return false if not (weight_keep(rule) > 0.0)
+            return rule.nesterov == 0 and share_of_one(rule.second_decay) and finite(rule.epsilon) and rule.epsilon.f32() > 0.0 if rule.adam != 0
+            rule.nesterov == 0 or rule.momentum > 0.0
+
+        def curvature_valid(rule: ElisaBlockRule&, curvature: ElisaBlockCurvature&) -> bool:
+            return false if curvature.kind.u32() > 2 or rule.adam != 0 or rule.momentum != 0.0
+            return false if curvature.probe_every == 0 or curvature.invert_every == 0 or curvature.rows > 2147483647
+            share_of_one(curvature.decay) and finite(curvature.damping_floor) and curvature.damping_floor >= 0.0 and finite(curvature.step_bound) and curvature.step_bound >= 0.0

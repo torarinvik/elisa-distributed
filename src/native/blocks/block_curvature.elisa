@@ -1,0 +1,68 @@
+"""
+The step along a block's curvature. The device folds gradients into the
+factors, multiplies and usually inverts them. This file decides when, and how
+much damping a step gets.
+"""
+include "matrices/curvature.elisa"
+
+@link_name("pow")
+extern power_of(base: f64, exponent: f64) -> f64
+
+module BlockCurvatures:
+    public:
+        # Keep the block's gradient for the step, while a probe takes its place.
+        def held(share: BlockDevices::Share) -> void error[BlockError] can[Unsafe{PointerCast,IndirectCall}, Abort.Panic]:
+            try BlockDevices::moved(share, NewtonLayout::Action.Hold, 0.0, 0)
+
+        # Take the gradient on the device into the factors.
+        def folded(share: BlockDevices::Share, curvature: ElisaBlockCurvature&, products: u32, progress: mutable ElisaBlockProgress&) -> void error[BlockError] can[Unsafe{PointerCast,IndirectCall}, Abort.Panic]:
+            try BlockDevices::moved(share, NewtonLayout::Action.Fold if products == 0 else NewtonLayout::Action.HalfFold, curvature.decay.f32(), curvature.rows)
+            progress.folds <- progress.folds + 1
+
+        # Put the damped step in place of the gradient.
+        def stepped(share: BlockDevices::Share, curvature: ElisaBlockCurvature&, products: u32, progress: mutable ElisaBlockProgress&) -> void error[BlockError] can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+            if progress.inverted != inversions(curvature, progress) + 1:
+                try inverted(share, curvature, progress)
+                progress.inverted <- inversions(curvature, progress) + 1
+            try BlockDevices::moved(share, NewtonLayout::Action.Step if products == 0 else NewtonLayout::Action.HalfStep, curvature.step_bound.f32(), curvature.rows)
+
+        # A step lowered its block's loss: trust the curvature more.
+        def accepted(curvature: ElisaBlockCurvature&, progress: mutable ElisaBlockProgress&) -> void:
+            progress.accepted <- progress.accepted + 1
+            damped(progress, larger(progress.damping / 2.0, larger(curvature.damping_floor, LeastDamping)))
+
+        # A step raised its block's loss: trust it less.
+        def rejected(progress: mutable ElisaBlockProgress&) -> void:
+            progress.rejected <- progress.rejected + 1
+            damped(progress, progress.damping * 4.0 if progress.damping * 4.0 < MostDamping else MostDamping)
+
+    private:
+        const LeastDamping: f64 = 1e-8
+        const MostDamping: f64 = 1e4
+
+        def larger(left: f64, right: f64) -> f64:
+            left if left > right else right
+
+        def damped(progress: mutable ElisaBlockProgress&, damping: f64) -> void:
+            if damping != progress.damping:
+                progress.damping <- damping
+                progress.damping_changes <- progress.damping_changes + 1
+
+        # How often the factors should have been inverted by now: after the first fold, every few from it, and at each change of damping.
+        def inversions(curvature: ElisaBlockCurvature&, progress: ElisaBlockProgress&) -> u64:
+            interval = curvature.invert_every.u64()
+            (progress.folds + interval - 1) / interval + progress.damping_changes
+
+        # Invert on the device, or here in double precision where the device's does not suffice.
+        def inverted(share: BlockDevices::Share, curvature: ElisaBlockCurvature&, progress: ElisaBlockProgress&) -> void error[BlockError] can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+            return if try BlockDevices::inverted(share, progress.damping.f32(), correction(curvature, progress).f32(), curvature.rows)
+            values: mutable darray[f32] = [0.0.f32() for _ in 0..<BlockDevices::factors(share.layers)]
+            try BlockDevices::read_curvature(share, values[:], 0)
+            _ =
+                sizes: darray[u32] = [layer.outputs if side == 0 else layer.inputs + 1 for layer in share.layers for side in 0..<2]
+                raise BlockError.Diverged if not HostCurvature::invert(values[:], sizes[:], curvature.rows, progress.damping, correction(curvature, progress))
+            try BlockDevices::write_curvature(share, values[:], values.count)
+
+        # The share of their final weight that the factors' running means have reached.
+        def correction(curvature: ElisaBlockCurvature&, progress: ElisaBlockProgress&) -> f64:
+            1.0 - power_of(curvature.decay, progress.folds.f64())

@@ -1,0 +1,346 @@
+"""The library in which the processes of a group train one network over blocks together."""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import sys
+import threading
+import warnings
+from ctypes import (
+    CDLL,
+    POINTER,
+    Structure,
+    byref,
+    c_char_p,
+    c_double,
+    c_int32,
+    c_uint32,
+    c_uint64,
+    c_void_p,
+)
+from functools import lru_cache
+from inspect import Parameter, signature
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Final
+
+from elisa_learn import MultilayerGLE
+from elisa_learn._arguments import _step_parameters, _weight_keep
+from elisa_learn._descent import _descent, _wanted_moments
+from elisa_learn._gpu_training._blocks import (
+    _CURVATURES,
+    _bounds,
+    _check_learns_blocks,
+    _curvature_block,
+    _inversion_interval,
+    _layer_shapes,
+    _probe_interval,
+    _samples,
+    _settings,
+    _tape_precision,
+)
+from elisa_learn._gpu_training._curvature import DevicePreconditioner
+from elisa_learn._library_binding import Cancellation, flag
+
+from ._group import _MESSAGE_BYTES, GroupError
+from ._transport import VIEW
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
+    from ._group import ProcessGroup
+
+_SHAPE, _CANCELLED, _STORAGE, _FORMAT, _SETTING, _DIVERGED, _PARTED, _DEVICE = 1, 5, 6, 7, 11, 12, 13, 64
+_LARGEST_COUNT: Final = 2**32
+# The names of a device's functions, in the order the library takes their addresses.
+_ENTRIES: Final = ("run_blocks", "read_blocks", "write_blocks", "read", "write", "newton", "read_curvature",
+                   "write_curvature", "invert_curvature")
+# What `train_blocks` takes besides its frames, and what each setting is where a call leaves it out.
+_PARAMETERS: Final = {name: parameter.default for name, parameter in signature(MultilayerGLE.train_blocks).parameters.items()
+                      if parameter.kind is Parameter.KEYWORD_ONLY}
+
+
+class TrainingCancelled(RuntimeError):
+    """A process cancelled the training between two blocks. The network has learned the first `steps` steps."""
+
+    def __init__(self, steps: int) -> None:
+        super().__init__(f"the training was cancelled after {steps} steps")
+        self.steps = steps
+
+
+class _Device(Structure):
+    _fields_ = [("trainer", c_void_p), *((name, c_void_p) for name in _ENTRIES)]
+
+
+class _Rule(Structure):
+    _fields_ = [*((name, c_double) for name in ("dt", "tau_m", "tau_r", "eta", "weight_decay", "momentum",
+                                                "second_decay", "epsilon", "forgetting", "whiten", "whiten_cut",
+                                                "whiten_band")),
+                *((name, c_uint32) for name in ("nesterov", "adam", "calibrated", "products", "half_rates"))]
+
+
+class _Curvature(Structure):
+    _fields_ = [*((name, c_double) for name in ("decay", "damping_floor", "step_bound")),
+                *((name, c_uint32) for name in ("kind", "trust", "probe_every", "invert_every", "rows", "seed"))]
+
+
+class _Plan(Structure):
+    _fields_ = [(name, c_uint32) for name in ("steps", "length", "batch", "first_sample", "samples", "reserved")]
+
+
+class _Progress(Structure):
+    _fields_ = [("damping", c_double),
+                *((name, c_uint64) for name in ("steps", "adam_steps", "curvature_blocks", "folds", "accepted",
+                                                "rejected", "damping_changes", "inverted", "continues"))]
+
+
+class _Seat(Structure):
+    _fields_ = [("sockets", c_void_p), ("size", c_uint64), ("ring", c_void_p), ("rank", c_uint32),
+                ("timeout", c_uint32)]
+
+
+@lru_cache(maxsize=1)
+def _library() -> Any:
+    """The library, or None where `make blocks` has not built it."""
+    extension = {"darwin": ".dylib", "win32": ".dll"}.get(sys.platform, ".so")
+    path = Path(__file__).with_name("_blocks" + extension)
+    if not path.is_file():
+        warnings.warn(f"{path.name} is missing, so Python runs the blocks of a shared network's training: build it "
+                      "with `make blocks`", RuntimeWarning, stacklevel=2)
+        return None
+    native = CDLL(str(path))
+    network = [POINTER(_Device), *VIEW, POINTER(_Plan)]
+    signatures = {"train": [*network, POINTER(_Rule), POINTER(_Curvature), POINTER(_Progress), *VIEW, *VIEW, *VIEW,
+                            POINTER(c_double), POINTER(c_uint32), POINTER(_Seat), *VIEW],
+                  "save": [*network, POINTER(_Progress), c_char_p, POINTER(_Seat), *VIEW],
+                  "resume": [*network, POINTER(_Progress), c_char_p, POINTER(_Seat), *VIEW],
+                  "saved": [c_char_p, *VIEW, POINTER(_Seat), *VIEW]}
+    for name, arguments in signatures.items():
+        function = getattr(native, f"elisa_blocks_{name}")
+        function.argtypes, function.restype = arguments, c_int32
+    return native
+
+
+def _finished(work: Callable[[], int], cancelled: Cancellation) -> int:
+    """What `work` returns. A signal such as Ctrl-C that raises in the main thread meanwhile sets `cancelled`."""
+    if threading.current_thread() is not threading.main_thread():
+        return work()
+    results: list[int] = []
+    thread = threading.Thread(target=lambda: results.append(work()), name="elisa-shared-blocks")
+    thread.start()
+    try:
+        thread.join()
+    except BaseException:
+        cancelled.set()
+        thread.join()
+        raise
+    return results[0]
+
+
+class SharedBlocks:
+    """One process's share of a network that a group trains, as the library sees it."""
+
+    def __init__(self, group: ProcessGroup, model: MultilayerGLE, batch: int, samples: range) -> None:
+        self._group, self._model, self._batch, self._own = group, model, batch, samples
+        # What a checkpoint said of the curvature, until a step along it makes a place for that.
+        self._resumed: _Progress | None = None
+
+    def prepared(self, options: dict[str, Any]) -> tuple[_Rule, _Curvature, int] | None:
+        """How the library takes a call with these options, or None where Python has to."""
+        chosen = {**_PARAMETERS, **options}
+        if chosen.keys() != _PARAMETERS.keys() or Parameter.empty in chosen.values():
+            return None
+        model = self._model
+        _check_learns_blocks(model._gpu)
+        _, dt, tau_m, tau_r, eta = _step_parameters(1, chosen["dt"], chosen["tau_m"], chosen["tau_r"], chosen["eta"])
+        _weight_keep(eta, chosen["weight_decay"])
+        shared = _settings(chosen["block"], chosen["boundary"], chosen["forgetting"], chosen["whiten"],
+                           chosen["whiten_cut"], chosen["whiten_band"], dt, chosen["matrix_precision"],
+                           _samples(self._own.start, self._batch, len(self._own)),
+                           _tape_precision(chosen["tape_precision"], chosen["matrix_precision"], chosen["block"],
+                                           model._gpu))
+        rule = _Rule(dt=dt, tau_m=tau_m, tau_r=tau_r, eta=eta, weight_decay=chosen["weight_decay"],
+                     forgetting=shared["forgetting"], whiten=shared["strength"], whiten_cut=shared["cut"],
+                     whiten_band=shared["band"], calibrated=shared["boundary"], products=shared["products"],
+                     half_rates=shared["rates"])
+        if chosen["optimizer"] in _CURVATURES:
+            curvature = self._curvature(chosen)
+            return None if curvature is None else (rule, curvature, shared["length"])
+        momentum, nesterov, adam = _descent(chosen["optimizer"], chosen["momentum"], chosen["nesterov"], chosen["betas"],
+                                            chosen["epsilon"], model._adam_steps)
+        rule.momentum, rule.nesterov, rule.adam = momentum, nesterov, adam["stepping"]
+        rule.second_decay, rule.epsilon = adam["second_decay"], adam["epsilon"]
+        model._start_moments(_wanted_moments(momentum, adam))
+        return rule, _Curvature(), shared["length"]
+
+    def _curvature(self, chosen: dict[str, Any]) -> _Curvature | None:
+        """The settings of a step along the curvature, or None where its matrices are not kept on the device.
+
+        The network keeps the settings of the first call that stepped along its curvature.
+        """
+        newton = {name: chosen[name] for name in ("damping", "curvature_decay")}
+        newton |= {"shapes": _layer_shapes(self._model), "curvature_block": _curvature_block(chosen["curvature_block"]),
+                   "invert_every": _inversion_interval(chosen["invert_every"]),
+                   **_bounds(chosen["damping_floor"], chosen["step_bound"])}
+        every = _probe_interval(chosen["probe_every"])
+        learner = self._model._block_learner
+        started = learner.curvatures is not None
+        if not isinstance(learner.preconditioner(newton), DevicePreconditioner) or every >= _LARGEST_COUNT:
+            return None
+        if not started and self._resumed is not None:
+            self._note_curvature(self._resumed)
+        kept = learner.curvatures[0]
+        return _Curvature(decay=kept.decay, damping_floor=kept.damping_floor, step_bound=kept.step_bound or 0.0,
+                          kind=_CURVATURES[chosen["optimizer"]] + 1, trust=bool(chosen["trust"]), probe_every=every,
+                          invert_every=kept.invert_every, rows=kept.block, seed=chosen["probe_seed"] % _LARGEST_COUNT)
+
+    def train(self, how: tuple[_Rule, _Curvature, int], inputs: Any, targets: Any, steps: int,
+              cancelled: Cancellation) -> float:
+        """Train on `steps` steps of frames, of the whole batch or of this process's samples, and return their loss."""
+        rule, curvature, length = how
+        plan, before = self._plan(steps, length), self._model._steps
+        # One process hands plain steps to its device all at once.
+        blocks = 0 if self._group.size == 1 and not curvature.kind else -(-steps // length)
+        losses, mean = (c_double * blocks)(), c_double()
+
+        def call(network: tuple[Any, ...], progress: _Progress, seat: _Seat, message: Any) -> int:
+            return _library().elisa_blocks_train(
+                *network, byref(plan), byref(rule), byref(curvature), byref(progress), *_lent(inputs), *_lent(targets),
+                losses, blocks, byref(mean), flag(cancelled), byref(seat), message, _MESSAGE_BYTES)
+
+        try:
+            self._called(call, cancelled)
+        except _Stopped as stopped:
+            if stopped.status == _CANCELLED:
+                raise TrainingCancelled(self._model._steps - before) from None
+            raise stopped.explained(self._group) from None
+        return mean.value
+
+    def save(self, path: str | os.PathLike[str]) -> None:
+        """Write a checkpoint of the whole training to `path`, from rank 0."""
+        self._kept("save", path)
+
+    def resume(self, path: str | os.PathLike[str]) -> None:
+        """Go on from the checkpoint at `path`, which only rank 0 reads."""
+        found = (c_uint64 * 4)()
+
+        def described(_: Any, _progress: _Progress, seat: _Seat, message: Any) -> int:
+            return _library().elisa_blocks_saved(os.fsencode(path), found, 4, byref(seat), message, _MESSAGE_BYTES)
+
+        self._explained(described)
+        self._model._start_moments(("velocity", "second_moment")[:found[2]])
+        self._kept("resume", path)
+
+    def _kept(self, name: str, path: str | os.PathLike[str]) -> None:
+        plan = self._plan(1, 1)
+        self._explained(lambda network, progress, seat, message: getattr(_library(), f"elisa_blocks_{name}")(
+            *network, byref(plan), byref(progress), os.fsencode(path), byref(seat), message, _MESSAGE_BYTES))
+
+    def _explained(self, work: Callable[..., int]) -> None:
+        if _library() is None:
+            raise ImportError("this needs the library of shared blocks: build it with `make blocks`")
+        try:
+            self._called(work, Cancellation())
+        except _Stopped as stopped:
+            raise stopped.explained(self._group) from None
+
+    def _plan(self, steps: int, length: int) -> _Plan:
+        return _Plan(steps=steps, length=min(length, _LARGEST_COUNT - 1), batch=self._batch,
+                     first_sample=self._own.start, samples=len(self._own))
+
+    def _called(self, work: Callable[..., int], cancelled: Cancellation) -> None:
+        """Do `work` with the network's device, the progress so far, the group's seat and room for a message."""
+        gpu, message, progress = self._model._gpu, ctypes.create_string_buffer(_MESSAGE_BYTES), self._progress()
+        if gpu is None:
+            raise RuntimeError("block learning runs on a GPU backend that has the block kernels")
+        library = gpu._library
+        device = _Device(gpu._handle, *(_address(library, f"elisa_gpu_{name}") for name in _ENTRIES))
+
+        def seated(rank: int, sockets: Any, size: int, timeout: int) -> int:
+            seat = _Seat(ctypes.addressof(sockets), size, ctypes.addressof(self._group._ring), rank, timeout)
+            with gpu._lock:
+                gpu._check_state()
+                gpu._hold_blocks()
+                return work((byref(device), gpu._layout, len(gpu._layout)), progress, seat, message)
+
+        status = 0
+        try:
+            status = _finished(lambda: self._group._lent(seated), cancelled)
+        finally:
+            self._note(progress)
+        if status:
+            gpu._failed = gpu._failed or status in (_DEVICE, _DIVERGED)
+            raise _Stopped(status, message)
+
+    def _progress(self) -> _Progress:
+        model, learner = self._model, self._model._block_learner
+        blocks, folds = learner.newton_counts
+        progress = _Progress(steps=model._steps, adam_steps=model._adam_steps, curvature_blocks=blocks, folds=folds,
+                             accepted=learner.accepted, rejected=learner.rejected, continues=learner.continues)
+        if learner.curvatures is not None:
+            kept, inverted = learner.curvatures[0], learner._preconditioner._inverted_at
+            progress.damping, progress.damping_changes = kept.damping, kept._damping_changes
+            progress.inverted = 0 if inverted is None else inverted[0] + 1
+        elif self._resumed is not None:
+            for name in ("damping", "damping_changes", "inverted"):
+                setattr(progress, name, getattr(self._resumed, name))
+        return progress
+
+    def _note(self, progress: _Progress) -> None:
+        model, learner = self._model, self._model._block_learner
+        model._steps, model._adam_steps, learner.continues = progress.steps, progress.adam_steps, bool(progress.continues)
+        learner._blocks, learner._probes = progress.curvature_blocks, progress.folds
+        learner.accepted, learner.rejected = progress.accepted, progress.rejected
+        if learner.curvatures is None:
+            self._resumed = progress if progress.folds else None
+        else:
+            self._note_curvature(progress)
+
+    def _note_curvature(self, progress: _Progress) -> None:
+        learner = self._model._block_learner
+        kept = learner.curvatures[0]
+        kept.damping, kept.probes, kept._damping_changes = progress.damping, progress.folds, progress.damping_changes
+        learner._preconditioner._inverted_at = [progress.inverted - 1] if progress.inverted else None
+
+
+class _Stopped(Exception):
+    """The library ended a call with a status other than zero."""
+
+    def __init__(self, status: int, message: Any) -> None:
+        super().__init__(status)
+        self.status, self._message = status, message
+
+    def explained(self, group: ProcessGroup) -> Exception:
+        """The exception a caller sees."""
+        text = self._message.value.decode(errors="replace")
+        return {
+            _SHAPE: ValueError("the frames, or the layers of the network, do not fit the call"),
+            _SETTING: ValueError("a setting of the training is outside its range"),
+            _DIVERGED: FloatingPointError("the loss or the gradient is no longer finite; lower eta"),
+            _STORAGE: OSError("the checkpoint could not be read or written"),
+            _FORMAT: ValueError("the file is not a whole checkpoint of this network and batch"),
+            _DEVICE: RuntimeError(text),
+        }.get(self.status) or GroupError(group._described(self._message))
+
+
+def _lent(values: Sequence[float]) -> tuple[Any, int]:
+    """Where a packed FP32 buffer starts and how many values it holds. The caller keeps the buffer."""
+    from elisa_learn._library_binding import lent
+    return lent(memoryview(values).cast("B").cast("f"), ctypes.c_float, "f")
+
+
+def _address(library: Any, name: str) -> int:
+    """The address of a function of a device's library, or zero where the library lacks it."""
+    return ctypes.cast(getattr(library, name), c_void_p).value or 0 if hasattr(library, name) else 0
+
+
+def taken_together(group: ProcessGroup, able: bool) -> bool:
+    """Whether every process can train in the library."""
+    if group.size == 1:
+        return able
+    return b"\0" not in group.all_gather_bytes(b"\1" if able else b"\0")
+
+
+def available() -> bool:
+    """Whether the library is built."""
+    return _library() is not None
