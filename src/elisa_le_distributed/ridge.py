@@ -13,7 +13,8 @@ from elisa_learn._library_binding import Cancellation, flag
 
 from . import _ridge  # noqa: F401 - `_ridge.update` adds rows in a callback
 from . import _ridge_library as _native
-from ._group import ProcessGroup
+from ._environment import DEFAULT_PORT
+from ._group import GroupError, ProcessGroup
 
 
 @dataclass(frozen=True)
@@ -74,6 +75,43 @@ def train(rows: str | os.PathLike[str], checkpoint: str | os.PathLike[str], *, p
     if status:
         raise ReductionError(_native.described(status))
     return lost[0]
+
+
+def train_across(rows: str | os.PathLike[str], checkpoint: str | os.PathLike[str], *, penalty: float, rank: int, machines: int,
+                 address: str, port: int = DEFAULT_PORT, secret: str | None = None, listen_everywhere: bool = False,
+                 own_rows: bool = False, save_every: int = 65536, retries: int = 2, timeout: int = 3600, resume: bool = False,
+                 cancelled: Cancellation | None = None) -> int:
+    """Teach one ridge learner on several machines, each of which makes this call with its own `rank`.
+
+    All of them read `rows`, or with `own_rows` each has a file of its own. Rank 0, at `address`, writes `checkpoint`. A
+    machine that is lost comes back by making the call again with `resume`, and the others wait for it up to `timeout`
+    seconds, `retries` times. The answer is how often they had to. The other arguments are those of `train` and
+    `ProcessGroup`.
+    """
+    from ._shared_blocks import finished
+
+    if type(machines) is not int or type(rank) is not int or not 0 <= rank < machines <= 1024:
+        raise ValueError("rank must lie from 0 below machines, of which there are at most 1024")
+    if min(save_every, timeout) < 1 or max(save_every, timeout, retries) >= 2**31 or retries < 0 or not 0 < port < 65536:
+        raise ValueError("save_every and timeout must be at least 1, retries at least 0, and port a TCP port")
+    request = Cancellation() if cancelled is None else cancelled
+    job = _native.Job(os.fsencode(rows), os.fsencode(checkpoint), penalty, save_every, machines, retries, timeout, resume)
+    place = _native.Place(address.encode(), None if secret is None else secret.encode(), port, rank, listen_everywhere,
+                          own_rows)
+    outcome, reason = [0], [""]
+
+    def call() -> int:
+        status, outcome[0], reason[0] = _native.train_across(job, place, flag(request))
+        return status
+
+    status = finished(call, request)
+    if status == _native.CANCELLED:
+        raise ReductionCancelled("ridge training cancelled")
+    if status == _native.PARTED:
+        raise GroupError(f"rank {rank} of {machines}: {reason[0]}")
+    if status:
+        raise ReductionError(_native.described(status))
+    return outcome[0]
 
 
 class _Probe:

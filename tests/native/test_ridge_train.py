@@ -12,10 +12,10 @@ from pathlib import Path
 
 from elisa_learn.estimation import RidgeLearner
 from elisa_learn._library_binding import Cancellation, library
-from harness import REPOSITORY, TIMEOUT, launched
+from harness import REPOSITORY, TIMEOUT, free_port, in_threads, launched
 
-from elisa_le_distributed import ProcessGroup
-from elisa_le_distributed.ridge import ReductionCancelled, ReductionError, RidgePlan, _ridge, fit, train
+from elisa_le_distributed import GroupError, ProcessGroup
+from elisa_le_distributed.ridge import ReductionCancelled, ReductionError, RidgePlan, _ridge, fit, train, train_across
 
 PROGRAM = REPOSITORY / "build" / "ridge_train"
 
@@ -172,6 +172,40 @@ class RidgeTrainTest(unittest.TestCase):
             train(self.folder / "absent", self.folder / "refused", penalty=0.5)
         with self.assertRaisesRegex(ValueError, "processes"):
             train(self.rows, self.folder / "refused", penalty=0.5, processes=0)
+
+    def test_machines_train_together_and_wait_for_one_that_comes_back(self) -> None:
+        """Each thread stands for a machine. The last is started again after it withdrew, and then learns nothing anew."""
+        secret = "a secret for these tests"
+        with tempfile.TemporaryDirectory() as folder:
+            rows, single, across = (Path(folder) / name for name in ("rows", "single", "across"))
+            write_rows(rows, 12, 2, 3001)
+            train(rows, single, penalty=0.5, processes=3)
+            port = free_port()
+
+            def machine(rank: int) -> int:
+                def call(resume: bool, timeout: int = TIMEOUT, cancelled: Cancellation | None = None) -> int:
+                    return train_across(rows, across, penalty=0.5, rank=rank, machines=3, address="127.0.0.1", port=port,
+                                        secret=secret, timeout=timeout, resume=resume, cancelled=cancelled)
+
+                if rank == 2:
+                    withdrawn = Cancellation()
+                    withdrawn.set()
+                    with self.assertRaises(ReductionCancelled):
+                        call(False, cancelled=withdrawn)
+                return call(True)
+
+            self.assertEqual(in_threads(3, machine), [0, 0, 0])
+            self.assertEqual(across.read_bytes(), single.read_bytes())
+            self.assertEqual(sorted(path.name for path in Path(folder).iterdir()), ["across", "rows", "single"])
+
+    def test_a_machine_whose_others_never_come_says_so(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            rows = Path(folder) / "rows"
+            write_rows(rows, 4, 1, 100)
+            with self.assertRaisesRegex(GroupError, "only 0 of the 1 other processes connected"):
+                train_across(rows, Path(folder) / "model", penalty=0.5, rank=0, machines=2, address="127.0.0.1",
+                             port=free_port(), timeout=1, retries=0)
+            self.assertEqual(len([path for path in Path(folder).iterdir() if "part" in path.name]), 1)
 
     def test_unusable_input_is_refused_once(self) -> None:
         write_rows(self.rows, 4, 1, 50)

@@ -1,0 +1,113 @@
+"""
+One ridge learner taught by several machines, each of which runs this once. A
+machine learns its rows, from a file that all of them can read or from one of
+its own, and keeps its part beside its checkpoint as it goes. Only then does it
+join the others, and a fixed tree merges the parts, so a machine that is away
+while it or others learn is not missed.
+
+A machine that is lost during the merge makes the others go back to their
+parts and wait for it to return. It returns by being started again with
+`resume`, on the same machine or, where all read the same rows, on any other
+that takes its rank. The merge then begins anew, and since neither the parts nor
+the tree have changed, the checkpoint that rank 0 writes has the bytes it would
+have had without the loss.
+"""
+include "./ridge_training.elisa"
+
+# Where the machines meet, and which of them this one is.
+struct MachinePlace:
+    rank: u32
+    port: u16
+    address: view[u8]
+    # Empty for a group that anyone who reaches the port may join.
+    secret: view[u8]
+    # Whether to listen on every address of this machine although there is no secret.
+    everywhere: bool
+    # Whether the file holds this machine's rows alone, rather than those of all machines in rank order.
+    own_rows: bool
+
+module RidgeMachines:
+    private:
+        # How long to leave the others alone before meeting them again, in microseconds.
+        const Pause: u64 = 1000000
+
+        handler static Withdrawing(cancelled: u32&?) for Withdrawal:
+            def requested() -> bool:
+                withdrawn(cancelled)
+
+        def withdrawn(cancelled: u32&?) -> bool:
+            can Cancellation with Flagged(cancelled):
+                Cancellation.requested()
+
+        def part_of(options: TrainOptions&, place: MachinePlace&, shape: RowsHeader) -> TrainPart can[Memory.Allocate, Abort.Panic]:
+            own = RidgeTraining::part(options, shape, place.rank)
+            TrainPart{..own, first: 0, last: shape.rows} if place.own_rows else own
+
+        # Meet the other machines and merge what all have learned. MESSAGE receives why they could not meet.
+        def together(learner: RidgeLearner, options: TrainOptions&, place: MachinePlace&, shape: RowsHeader, cancelled: u32&?, message: mutable view[u8]) -> void error[TrainError] can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe.PointerCast, Thread.Sleep]:
+            sockets: mutable darray[i32] = [-1 for _ in 0..<options.processes.usize()]
+            ring: mutable i32[2] = [-1, -1]
+            defer block:
+                Group::close(sockets[:])
+                Group::close(ring[:])
+            _ = |sockets, ring|
+                places: mutable darray[u64] = [0 for _ in 0..<sockets.count]
+                raise (TrainError.Withdrawn if withdrawn(cancelled) else TrainError.Group) if Group::join(place.rank, place.address, place.port, place.address[0:0], place.secret, 1 if place.everywhere else 0, options.timeout, cancelled, sockets[:], ring[:], places[:], message) == 0
+            can Withdrawal with Withdrawing(cancelled):
+                # Files of its own may have another number of rows on every machine, and those of all machines may not.
+                catch RidgeTraining::merged(StateReduction::Seat{rank: place.rank, timeout: options.timeout, sockets: sockets[:], ring: ring[:]}, learner, options, 0 if place.own_rows else shape.rows.u64()):
+                    _:
+                        pass
+                    error reason:
+                        match reason:
+                            ReductionError.Cancelled:
+                                raise TrainError.Withdrawn
+                            ReductionError.Refused:
+                                raise TrainError.Unlike
+                            ReductionError.Transport:
+                                _ = Messages::refusal(message, "a machine was lost while the parts were merged")
+                                raise TrainError.Group
+
+        # Whether the parts are merged. False where a machine was lost on the way.
+        def attempted(learner: RidgeLearner, options: TrainOptions&, place: MachinePlace&, shape: RowsHeader, cancelled: u32&?, message: mutable view[u8]) -> bool error[TrainError] can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe.PointerCast, Thread.Sleep]:
+            catch together(learner, options, place, shape, cancelled, message):
+                _:
+                    true
+                TrainError.Group:
+                    false
+                error reason:
+                    raise reason
+
+        # Merge this machine's part with the others', from the start again each time a machine is lost.
+        def merged_at_last(learner: RidgeLearner, options: TrainOptions&, place: MachinePlace&, shape: RowsHeader, own: TrainPart&, cancelled: u32&?, message: mutable view[u8]) -> u32 error[TrainError] can[Losses, Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe.PointerCast, Thread.Sleep]:
+            for attempt in 0..<(options.retries + 1):
+                if attempt > 0:
+                    # A merge that ended early leaves this machine's learner with parts of others.
+                    try RidgeTraining::resumed(learner, (&own.name[0]).cast[cstr], (own.last - own.first).u64())
+                return attempt if try attempted(learner, options, place, shape, cancelled, message)
+                Losses.happened(message[0:(index if byte == 0 and end == message.len else end for index, byte in message.enumerate() with end: usize = message.len)])
+                Platform::paused(Pause)
+            raise TrainError.Group
+
+    public:
+        """
+        Teach this machine's part and merge it with the others', and answer how
+        often the machines lost each other or could not meet. MESSAGE says why
+        they did so last. The part stays where the training fails.
+        `options.processes` is the number of machines.
+        """
+        def run(options: TrainOptions, place: MachinePlace, cancelled: u32&?, message: mutable view[u8]) -> u32 error[TrainError] can[Losses, Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe{PointerCast,PointerArithmetic}, Thread.Sleep]:
+            raise TrainError.Usage if options.processes == 0 or options.processes > 1024 or options.save_every == 0 or options.timeout == 0 or place.rank >= options.processes
+            shape = try RidgeTraining::shape_of(options.rows)
+            own = part_of(&options, &place, shape)
+            Drafts::removed(own.name[0:own.name.count - 1])
+            if not options.resume:
+                _ = unlink(&own.name[0])
+            counts: mutable darray[u64] = [0 for _ in 0..<RidgeLearners::Counts]
+            cells: mutable darray[f64] = try RidgeTraining::cells_for(shape)
+            learner = RidgeLearner{counts: counts[:], cells: cells[:]}
+            can Cancellation with Flagged(cancelled):
+                try RidgeTraining::accumulated(learner, &options, shape, &own)
+            losses = try merged_at_last(learner, &options, &place, shape, &own, cancelled, message)
+            _ = unlink(&own.name[0])
+            losses

@@ -12,6 +12,10 @@ module CommandLine:
         def said(text: sview) -> void can[Blocking.IO]:
             _ = write_raw(2, text.data, text.len)
 
+        # The bytes of TEXT, where it lies.
+        def bytes(text: sview) -> view[u8] can[Unsafe.PointerCast]:
+            view_from_parts[u8](text.data.cast[void&], text.len)
+
         def named(argument: cstr, name: sview) -> bool can[Abort.Panic]:
             text: sview = argument[:]
             text == name

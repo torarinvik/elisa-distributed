@@ -1,6 +1,6 @@
 """
-Trains one ridge learner on several processes of this machine, without any
-host language:
+Trains one ridge learner on several processes of this machine, or on several
+machines, without any host language:
 
     ridge_train ROWS CHECKPOINT --penalty P [--processes N] [--retries R]
                 [--save-every ROWS] [--timeout SECONDS] [--resume]
@@ -14,15 +14,35 @@ once. With --resume a new run starts from the
 parts an interrupted one left, which must have used the same rows.
 
 The same arguments give the same bytes, however often processes were lost.
+
+    ridge_train ROWS CHECKPOINT --penalty P --machines N --rank R
+                --address HOST [--port PORT] [--everywhere] [--own-rows]
+                [--retries R] [--save-every ROWS] [--timeout SECONDS] [--resume]
+
+Started on each of N machines, with ranks from 0, it teaches that machine's run
+of the rows in ROWS, or all of them with --own-rows, and merges the machines'
+parts. HOST is the machine of rank 0, which writes CHECKPOINT. The variable
+ELISA_GROUP_SECRET holds what only these machines know. Without it each machine
+listens only where the others reach it, unless --everywhere says otherwise. A
+machine that was lost goes on from its part when it is started again with
+--resume, while the others wait for it.
 """
-include "./fitting/ridge_training.elisa"
+include "./fitting/ridge_machines.elisa"
+
+@link_name("getenv")
+extern variable_named(name: cstr) -> u8&?
 
 module RidgeTrain:
     private:
         handler static Announced for Losses:
-            def happened() -> void:
-                can Blocking.IO:
-                    CommandLine::said("ridge_train: a process was lost\n")
+            def happened(reason: view[u8]) -> void:
+                can Blocking.IO, Abort.Panic:
+                    if reason.len == 0:
+                        CommandLine::said("ridge_train: a process was lost\n")
+                    else:
+                        CommandLine::said("ridge_train: ")
+                        _ = write_raw(2, &reason[0], reason.len)
+                        CommandLine::said("\n")
 
         def reported(reason: TrainError) -> i32 can[Blocking.IO]:
             CommandLine::said(explained(reason))
@@ -30,13 +50,14 @@ module RidgeTrain:
 
         def explained(reason: TrainError) -> sview:
             match reason:
-                TrainError.Usage: "usage: ridge_train ROWS CHECKPOINT --penalty P [--processes N] [--retries R] [--save-every ROWS] [--timeout SECONDS] [--resume]\n"
+                TrainError.Usage: "usage: ridge_train ROWS CHECKPOINT --penalty P [--processes N] [--retries R] [--save-every ROWS] [--timeout SECONDS] [--resume] [--machines N --rank R --address HOST [--port PORT] [--everywhere] [--own-rows]]\n"
                 TrainError.Rows: "ridge_train: the rows could not be read or are not a rows file\n"
                 TrainError.Learner: "ridge_train: a row is not finite, or the penalty is not positive\n"
                 TrainError.Checkpoint: "ridge_train: a checkpoint could not be read or written\n"
                 TrainError.Group: "ridge_train: the processes lost touch with each other\n"
                 TrainError.Processes: "ridge_train: no checkpoint was written\n"
                 TrainError.Withdrawn: "ridge_train: stopped\n"
+                TrainError.Unlike: "ridge_train: the machines were given different work, or one of them could not do its part\n"
 
         def count_of(text: cstr, least: u64, most: u64) -> u64 error[TrainError] can[Abort.Panic]:
             catch CommandLine::count(text[:], least, most):
@@ -56,30 +77,60 @@ module RidgeTrain:
             return TrainOptions{..options, timeout: (try count_of(value, 1, 86400)).u32()} if CommandLine::named(name, "--timeout")
             raise TrainError.Usage
 
-        def options_of(arguments: view[cstr]) -> TrainOptions error[TrainError] can[Memory.Allocate, Abort.Panic]:
+        # What the command line asks for. Without an address, all processes run here.
+        struct Command:
+            options: TrainOptions
+            place: MachinePlace
+
+        def text_of(name: cstr) -> view[u8] can[Unsafe.PointerCast]:
+            found: u8& = get variable_named(name) else return CommandLine::bytes("")
+            CommandLine::bytes(found.cast[cstr][:])
+
+        def alone() -> MachinePlace can[Unsafe.PointerCast]:
+            MachinePlace{rank: 0, port: 29500, address: CommandLine::bytes(""), secret: text_of("ELISA_GROUP_SECRET"), everywhere: false, own_rows: false}
+
+        # COMMAND with one more option and its value.
+        def placed(command: Command, name: cstr, value: cstr) -> Command error[TrainError] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            return Command{..command, place: MachinePlace{..command.place, rank: (try count_of(value, 0, 1023)).u32()}} if CommandLine::named(name, "--rank")
+            return Command{..command, place: MachinePlace{..command.place, port: (try count_of(value, 1, 65535)).u16()}} if CommandLine::named(name, "--port")
+            return Command{..command, place: MachinePlace{..command.place, address: CommandLine::bytes(value[:])}} if CommandLine::named(name, "--address")
+            return Command{..command, options: TrainOptions{..command.options, processes: (try count_of(value, 1, 1024)).u32()}} if CommandLine::named(name, "--machines")
+            Command{..command, options: try changed(command.options, name, value)}
+
+        # COMMAND with an option that takes no value, or none where NAME is not one.
+        def switched(command: Command, name: cstr) -> Command? can[Abort.Panic]:
+            return Command{..command, options: TrainOptions{..command.options, resume: true}} if CommandLine::named(name, "--resume")
+            return Command{..command, place: MachinePlace{..command.place, everywhere: true}} if CommandLine::named(name, "--everywhere")
+            return Command{..command, place: MachinePlace{..command.place, own_rows: true}} if CommandLine::named(name, "--own-rows")
+            null
+
+        def command_of(arguments: view[cstr]) -> Command error[TrainError] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
             raise TrainError.Usage if arguments.len < 3
-            base = TrainOptions{rows: arguments[1], checkpoint: arguments[2], penalty: 0.0, processes: 1, retries: 2, save_every: 65536, timeout: 3600, resume: false}
-            while index < arguments.len |index: mutable usize = 3, options: mutable TrainOptions = base| -> options:
-                if CommandLine::named(arguments[index], "--resume"):
-                    options <- TrainOptions{..options, resume: true}
+            base = Command{options: TrainOptions{rows: arguments[1], checkpoint: arguments[2], penalty: 0.0, processes: 1, retries: 2, save_every: 65536, timeout: 3600, resume: false}, place: alone()}
+            while index < arguments.len |index: usize = 3, command: Command = base| -> command:
+                if switched(command, arguments[index]) is next:
+                    command <- next
                     index <- index + 1
                 else:
                     raise TrainError.Usage if index + 1 == arguments.len
-                    options <- try changed(options, arguments[index], arguments[index + 1])
+                    command <- try placed(command, arguments[index], arguments[index + 1])
                     index <- index + 2
 
     public:
         def status_of(arguments: view[cstr]) -> i32 can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe{PointerCast,PointerArithmetic}, Thread.Sleep]:
-            can Losses with Announced():
-                catch run(arguments):
-                    _:
-                        0
-                    error reason:
-                        reported(reason)
+            catch run(arguments):
+                _:
+                    0
+                error reason:
+                    reported(reason)
 
     private:
-        def run(arguments: view[cstr]) -> u32 error[TrainError] can[Losses, Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe{PointerCast,PointerArithmetic}, Thread.Sleep]:
-            try RidgeTraining::run(try options_of(arguments), null)
+        def run(arguments: view[cstr]) -> u32 error[TrainError] can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe{PointerCast,PointerArithmetic}, Thread.Sleep]:
+            command = try command_of(arguments)
+            can Losses with Announced():
+                return try RidgeTraining::run(command.options, null) if command.place.address.len == 0
+                message: mutable u8[256] = []
+                try RidgeMachines::run(command.options, command.place, null, message[:])
 
 def main(argc: i64, argv: mutable void&) -> i32 can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe{PointerCast,PointerArithmetic}, Thread.Sleep]:
     arguments: darray[cstr] =
