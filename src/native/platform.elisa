@@ -19,6 +19,7 @@ put its first byte lowest. A build for a processor that keeps numbers the
 other way round stops with an error rather than send numbers the other
 processes would misread.
 """
+include "std:platform/windows_text.elisa"
 
 module Platform:
     public:
@@ -133,6 +134,11 @@ module Platform:
             receiving: PollEntry
 
         static if ELISA_TARGET_OS_WINDOWS:
+            # Whether `socket`, bound to a port, has it to itself. Windows binds no port that another
+            # process has, and its firewall would ask the user about a listener.
+            def free_to_listen(socket: i32) -> bool:
+                socket >= 0
+
             # One socket that `WSAPoll` watches, as C lays out `WSAPOLLFD`.
             struct PollEntry layout(c):
                 descriptor: u64
@@ -159,6 +165,10 @@ module Platform:
                 start_winsock(WINSOCK_VERSION, &data) == 0
 
         static else:
+            # Whether `socket`, bound to a port, may listen there.
+            def free_to_listen(socket: i32) -> bool:
+                listening(socket)
+
             # One socket that `poll` watches, as C lays out `pollfd`.
             struct PollEntry layout(c):
                 descriptor: i32
@@ -332,8 +342,13 @@ module Platform:
             @link_name(connect)
             extern connect_local(socket: u64, address: LocalAddress&, length: AddressLength) -> i32
             # The C library's removal of a file by its path.
-            @link_name(_unlink)
-            extern remove_name(path: u8[104]&) -> i32
+            @link_name(_wunlink)
+            extern remove_wide_name(path: u16&) -> i32
+
+            def remove_name(path: u8[104]&) -> i32:
+                name: mutable WindowsText::WidePath = zeroed
+                remove_wide_name(&name[0]) if WindowsText::path(&path[0], &name) else -1
+
             @callconv(winapi)
             @link_name(getsockname)
             extern socket_name(socket: u64, address: mutable SocketAddress&, length: mutable AddressLength&) -> i32

@@ -28,6 +28,11 @@ module CommandLine:
 
         def count(text: sview, least: u64, most: u64) -> u64 error[ArgumentError] can[Abort.Panic]:
             raise ArgumentError.Count if text.len == 0 or text.len > 9 or any byte in text where byte < 48 or byte > 57
-            value: u64 = (10 * total + (byte - 48).u64() for byte in text with total: u64 = 0)
+            value = try number(text)
             raise ArgumentError.Count if value < least or value > most
             value
+
+        # Any 64-bit number, as `digits` writes it.
+        def number(text: sview) -> u64 error[ArgumentError] can[Abort.Panic]:
+            raise ArgumentError.Count if text.len == 0 or text.len > 20 or any byte in text where byte < 48 or byte > 57
+            (10 * total + (byte - 48).u64() for byte in text with total: u64 = 0)

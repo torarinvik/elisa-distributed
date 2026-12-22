@@ -1,11 +1,11 @@
 """What the tests share: free ports, groups of threads, and groups of processes started by the launcher."""
 import os
 from pathlib import Path
+import random
+import socket
 import subprocess
 import sys
 from threading import Thread
-
-from elisa_le_distributed import _windows_launch
 
 TESTS = Path(__file__).resolve().parents[1]
 REPOSITORY = TESTS.parent
@@ -15,7 +15,14 @@ TIMEOUT = 20
 
 def free_port():
     """A port no process on this machine listens on now, below those the system hands out to outgoing connections."""
-    return _windows_launch._free_port()
+    while True:
+        port = random.randrange(20000, 32768)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            try:
+                probe.bind(("", port))
+            except OSError:
+                continue
+        return port
 
 
 def in_threads(size, work):

@@ -1,6 +1,6 @@
 """
-One ridge learner taught by several processes of this machine. Each learns an
-equal run of the rows in a file, keeps its part beside the checkpoint as it
+One ridge learner taught by several processes of this machine, each of which
+runs the program `ridge_train`. Each learns an equal run of the rows in a file, keeps its part beside the checkpoint as it
 goes, and a fixed tree merges the parts. When a process is lost the others stop,
 and all start again from their parts. Whoever asks for the training may store a
 nonzero value where `cancelled` points, which stops the processes.
@@ -18,6 +18,7 @@ include "./rows.elisa"
 include "./processes.elisa"
 include "./drafts.elisa"
 include "../command_line.elisa"
+include "../ports.elisa"
 
 error TrainError:
     # No process can be asked for in this way.
@@ -38,6 +39,8 @@ struct TrainOptions:
     save_every: usize
     timeout: u32
     resume: bool
+    # The program `ridge_train`, which each process runs.
+    program: sview
 
 # A worker's part of the job.
 struct TrainPart:
@@ -55,26 +58,19 @@ module RidgeTraining:
     private:
         # A multiple of the learner's own tile, so that where a run was interrupted does not show in the result.
         const ChunkRows: usize = 1024
-        const FirstPort: u32 = 20000
-        const Ports: u32 = 12768
+        # What a worker is told after its rank: its parent's number, the port, and the job.
+        const WorkerArguments: usize = 11
 
         # A worker whose parent has gone gives up, so that nothing outlives the command.
         handler static Orphaned(parent: i32) for Cancellation:
             def requested() -> bool:
-                process_parent() != parent
+                ChildProcesses::parent_left(parent)
 
         handler static Abandoned(parent: i32) for Withdrawal:
             def requested() -> bool:
-                process_parent() != parent
+                ChildProcesses::parent_left(parent)
 
-        handler static Worker(options: TrainOptions&, port: u16) for Processes::Work:
-            def run(rank: u32, parent: i32) -> i32:
-                can Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe{PointerCast,PointerArithmetic}, Thread.Sleep:
-                    catch trained(options, rank, parent, port):
-                        _: 0
-                        error reason: status_of(reason)
-
-        handler static Requested(cancelled: u32&?) for Processes::Demand:
+        handler static Requested(cancelled: u32&?) for Workers::Demand:
             def withdrawn() -> bool:
                 can Cancellation with Flagged(cancelled):
                     Cancellation.requested()
@@ -88,7 +84,7 @@ module RidgeTraining:
                 TrainError.Checkpoint: 6
                 TrainError.Processes: 7
                 TrainError.Withdrawn: 8
-                TrainError.Group: Processes::TryAgain
+                TrainError.Group: Workers::TryAgain
 
         def reason_of(status: i32) -> TrainError:
             match status:
@@ -190,9 +186,7 @@ module RidgeTraining:
             try taught(learner, options, shape, own, stream)
 
         def joined(options: TrainOptions&, rank: u32, port: u16, sockets: mutable view[i32], ring: mutable view[i32]) -> void error[TrainError] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast, Thread.Sleep]:
-            prefix: mutable darray[u8] = []
-            prefix.extend("/tmp/elisa-ridge-")
-            prefix <- CommandLine::digits(prefix, port.u64())
+            prefix = Ports::local_prefix("elisa-ridge-", port)
             places: mutable darray[u64] = [0 for _ in 0..<sockets.len]
             message: mutable u8[256] = []
             address: darray[u8] = [byte for byte in "127.0.0.1"]
@@ -244,17 +238,35 @@ module RidgeTraining:
             try together(learner, options, own, parent, port)
             _ = unlink(&own.name[0])
 
-        # A port that nothing listens on now. Rank 0 holds it while the processes meet.
-        def free_port(attempt: u32) -> u16 error[TrainError] can[Unsafe.PointerCast]:
-            for step in 0..<100.u32():
-                port = (FirstPort + (process_own().u32() * 37 + attempt * 101 + step * 7) % Ports).u16()
-                catch Sockets::listening(Sockets::network_endpoint(0, port)):
-                    listener:
-                        Sockets::release(listener)
-                        return port
-                    error _:
-                        pass
-            raise TrainError.Group
+        # A port for the workers to meet at, or whose number names the sockets they meet through.
+        def free_port(attempt: u32) -> u16 error[TrainError]:
+            catch Ports::free(attempt):
+                port: port
+                error _: raise TrainError.Group
+
+        # What every worker is told after its rank, each text ended by a zero.
+        def shared(options: TrainOptions&, port: u16) -> darray[darray[u8]] can[Memory.Allocate, Abort.Panic]:
+            texts: mutable darray[darray[u8]] =
+                numbers: u64[6] = [Program::number().u64(), port.u64(), f64_to_bits(options.penalty), options.processes.u64(), options.save_every.u64(), options.timeout.u64()]
+                [CommandLine::digits([], number) for number in numbers[:]]
+            texts <- texts.push([byte for byte in options.rows[:]])
+            texts <- texts.push([byte for byte in options.checkpoint[:]])
+            texts
+
+        def number_at(arguments: view[cstr], index: usize) -> u64 error[TrainError] can[Abort.Panic]:
+            catch CommandLine::number(arguments[index][:]):
+                number: number
+                error _: raise TrainError.Usage
+
+        def worked(arguments: view[cstr]) -> void error[TrainError] can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe.PointerCast, Thread.Sleep]:
+            raise TrainError.Usage if arguments.len != WorkerArguments
+            options = TrainOptions{
+                rows: arguments[9], checkpoint: arguments[10], penalty: f64_from_bits(try number_at(arguments, 5)),
+                processes: (try number_at(arguments, 6)).u32(), retries: 0, save_every: (try number_at(arguments, 7)).usize(),
+                timeout: (try number_at(arguments, 8)).u32(), resume: true, program: ""}
+            rank = (try number_at(arguments, 2)).u32()
+            raise TrainError.Usage if rank >= options.processes or options.save_every == 0 or options.timeout == 0
+            try trained(&options, rank, (try number_at(arguments, 3)).i32(), (try number_at(arguments, 4)).u16())
 
         def forgotten(options: TrainOptions&, shape: RowsHeader) -> void can[Memory.Allocate, Abort.Panic, Blocking.IO]:
             for rank in 0..<options.processes:
@@ -269,17 +281,16 @@ module RidgeTraining:
 
         # Whether every process did its part. False where one was lost.
         def attempted(options: TrainOptions&, cancelled: u32&?, attempt: u32) -> bool error[TrainError] can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe{PointerCast,PointerArithmetic}, Thread.Sleep]:
-            port = try free_port(attempt)
-            can Processes::Work with Worker(options, port):
-                can Processes::Demand with Requested(cancelled):
-                    catch Processes::together(options.processes):
-                        status:
-                            raise reason_of(status) if status != 0
-                            true
-                        error reason:
-                            raise TrainError.Withdrawn if reason == ProcessError.Cancelled
-                            raise TrainError.Processes if reason != ProcessError.Lost
-                            false
+            told: darray[darray[u8]] = shared(options, try free_port(attempt))
+            can Workers::Demand with Requested(cancelled):
+                catch Workers::together(options.processes, options.program, told[:]):
+                    status:
+                        raise reason_of(status) if status != 0
+                        true
+                    error reason:
+                        raise TrainError.Withdrawn if reason == WorkerError.Cancelled
+                        raise TrainError.Processes if reason != WorkerError.Lost
+                        false
 
         # Leave nothing of an earlier run but the parts that this one goes on from.
         def prepared(options: TrainOptions&) -> void error[TrainError] can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe.PointerCast]:
@@ -297,3 +308,9 @@ module RidgeTraining:
                 Losses.happened()
                 tidied(&options, try shape_of(options.rows))
             raise TrainError.Processes
+
+        # Do the part of one process, as `Workers::together` asks this program to. The answer is its exit status.
+        def worker_status(arguments: view[cstr]) -> i32 can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe.PointerCast, Thread.Sleep]:
+            catch worked(arguments):
+                _: 0
+                error reason: status_of(reason)

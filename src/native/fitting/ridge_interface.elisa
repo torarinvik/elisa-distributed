@@ -6,8 +6,9 @@ transport of `group.elisa` too, whose connections the fits in a group borrow.
 learner the rows of a file, as the program `ridge_train` does. The checkpoint
 it writes is Elisa Learn's, for `elisa_learn_ridge_load`. `lost` receives how
 often a process was lost and all went on from what they had kept. The processes
-begin as copies of the caller's, so call it while no other thread of the caller
-is inside a library that does not allow for `fork`.
+run the program `ridge_train` (`ridge_train.exe` on Windows), which must lie in
+the folder of the library, or of the program that holds the library's code. The
+environment variable ELISA_RIDGE_TRAIN names it where it lies elsewhere.
 
 `elisa_ridge_fit` merges learners that the processes of a group have taught
 their own rows. Each began with the same penalty and an equal share of it, from
@@ -78,6 +79,21 @@ module RidgeInterface:
                 can Cancellation with Flagged(cancelled):
                     Cancellation.requested()
 
+        static if ELISA_TARGET_OS_WINDOWS:
+            const ProgramName: sview = "ridge_train.exe"
+        static else:
+            const ProgramName: sview = "ridge_train"
+
+        # Where the program lies that the processes of `train` run.
+        def program() -> darray[u8] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            path: mutable darray[u8] = Program::variable("ELISA_RIDGE_TRAIN")
+            if path.count == 0:
+                path <-
+                    library: darray[u8] = Program::library_path()
+                    library[0:Drafts::name_start(library[:])].clone()
+                path <- path.extend(ProgramName)
+            path
+
         def training(reason: TrainError) -> i32:
             match reason:
                 TrainError.Usage: Shape
@@ -125,7 +141,7 @@ module RidgeInterface:
                 65: "the file of rows could not be read, or is not one"
                 66: "the learner refused the penalty or a row, such as one that is infinite or not a number"
                 67: "a checkpoint could not be read or written"
-                68: "processes could not be started, or were lost too often"
+                68: "processes could not be started, as where the program ridge_train is missing, or were lost too often"
                 70: "the processes were given different work, or one of them could not do its part"
                 71: "a process could not add its rows"
                 72: "neighbours could not merge their states"
@@ -135,8 +151,9 @@ module RidgeInterface:
                 _: "unknown status"
 
         def train(job: ElisaRidgeJob&, lost: mutable u32&, cancelled: u32&?) -> i32 can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe{PointerCast,PointerArithmetic}, Thread.Sleep]:
+            program: darray[u8] = program()
             can Losses with Counted():
-                catch RidgeTraining::run(TrainOptions{rows: job.rows, checkpoint: job.checkpoint, penalty: job.penalty, processes: job.processes, retries: job.retries, save_every: job.save_every.usize(), timeout: job.timeout, resume: job.resume != 0}, cancelled):
+                catch RidgeTraining::run(TrainOptions{rows: job.rows, checkpoint: job.checkpoint, penalty: job.penalty, processes: job.processes, retries: job.retries, save_every: job.save_every.usize(), timeout: job.timeout, resume: job.resume != 0, program: program[:].sview()}, cancelled):
                     count:
                         lost[0] <- count
                         Success

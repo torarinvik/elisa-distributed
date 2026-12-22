@@ -13,6 +13,9 @@ again from their parts, up to R times. Rows that cannot be used end the run at
 once. With --resume a new run starts from the
 parts an interrupted one left, which must have used the same rows.
 
+Each process is this program again, started as `ridge_train --worker` with its
+rank and its part of the job.
+
 The same arguments give the same bytes, however often processes were lost.
 """
 include "./fitting/ridge_training.elisa"
@@ -56,9 +59,9 @@ module RidgeTrain:
             return TrainOptions{..options, timeout: (try count_of(value, 1, 86400)).u32()} if CommandLine::named(name, "--timeout")
             raise TrainError.Usage
 
-        def options_of(arguments: view[cstr]) -> TrainOptions error[TrainError] can[Memory.Allocate, Abort.Panic]:
+        def options_of(arguments: view[cstr], program: sview) -> TrainOptions error[TrainError] can[Memory.Allocate, Abort.Panic]:
             raise TrainError.Usage if arguments.len < 3
-            base = TrainOptions{rows: arguments[1], checkpoint: arguments[2], penalty: 0.0, processes: 1, retries: 2, save_every: 65536, timeout: 3600, resume: false}
+            base = TrainOptions{rows: arguments[1], checkpoint: arguments[2], penalty: 0.0, processes: 1, retries: 2, save_every: 65536, timeout: 3600, resume: false, program: program}
             while index < arguments.len |index: mutable usize = 3, options: mutable TrainOptions = base| -> options:
                 if CommandLine::named(arguments[index], "--resume"):
                     options <- TrainOptions{..options, resume: true}
@@ -70,6 +73,7 @@ module RidgeTrain:
 
     public:
         def status_of(arguments: view[cstr]) -> i32 can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe{PointerCast,PointerArithmetic}, Thread.Sleep]:
+            return RidgeTraining::worker_status(arguments) if arguments.len > 1 and CommandLine::named(arguments[1], Workers::WorkerOption)
             can Losses with Announced():
                 catch run(arguments):
                     _:
@@ -79,10 +83,9 @@ module RidgeTrain:
 
     private:
         def run(arguments: view[cstr]) -> u32 error[TrainError] can[Losses, Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe{PointerCast,PointerArithmetic}, Thread.Sleep]:
-            try RidgeTraining::run(try options_of(arguments), null)
+            own: darray[u8] = Program::own_path()
+            try RidgeTraining::run(try options_of(arguments, own[:].sview()), null)
 
-def main(argc: i64, argv: mutable void&) -> i32 can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe{PointerCast,PointerArithmetic}, Thread.Sleep]:
-    arguments: darray[cstr] =
-        table = argv.cast[mutable cstr&&]
-        [table[index].cast[cstr] for index in 0..<argc.usize()]
+def main(argc: i64, argv: mutable void&) -> i32 can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe, Thread.Sleep]:
+    arguments: darray[cstr] = Program::arguments(argc, argv)
     RidgeTrain::status_of(arguments[:])

@@ -1,0 +1,39 @@
+"""Where the processes of one group on this machine can meet."""
+include "std:collections.elisa"
+include "std:elisacore_program.elisa"
+
+error PortError:
+    # Every port tried is in use.
+    Taken
+
+module Ports:
+    private:
+        # Below the ports systems hand to outgoing connections, so none takes the port before rank 0 does.
+        const FirstPort: u32 = 20000
+        const PortCount: u32 = 12768
+        const Tries: u32 = 100
+
+    public:
+        # A port that nothing on this machine uses now. ATTEMPT changes where the search begins.
+        def free(attempt: u32) -> u16 error[PortError]:
+            for step in 0..<Tries:
+                port = (FirstPort + (Program::number().u32() * 37 + attempt * 101 + step * 131) % PortCount).u16()
+                return port if Sockets::unused(port)
+            raise PortError.Taken
+
+        # How the paths of a group's Unix-domain sockets start: NAME and PORT, in the folder for temporary
+        # files. Empty where that folder's path is too long for a socket's, so that the group uses TCP.
+        def local_prefix(name: sview, port: u16) -> darray[u8] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            prefix: mutable darray[u8] = folder()
+            prefix.extend(name)
+            prefix <- CommandLine::digits(prefix, port.u64())
+            prefix if prefix.count <= Meeting::LONGEST_PREFIX else []
+
+    private:
+        static if ELISA_TARGET_OS_WINDOWS:
+            def folder() -> darray[u8] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+                Program::temporary_folder()
+        static else:
+            # Shorter than what TMPDIR names on macOS.
+            def folder() -> darray[u8] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+                [byte for byte in "/tmp/"]

@@ -11,6 +11,8 @@
 *.dll
 *.pdb
 /src/elisa_le_distributed/_launch
+/src/elisa_le_distributed/ridge_train
+*.exe
 *.dSYM/
 
 # Python bytecode and tool caches

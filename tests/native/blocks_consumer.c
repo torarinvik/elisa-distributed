@@ -1,19 +1,16 @@
 /* Processes that train one network over blocks on this machine's GPU, as C programs would: Elisa Learn's library makes
    the network, and its Metal library, in the folder given as the argument, holds it. */
-#include <dlfcn.h>
 #include <math.h>
-#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/wait.h>
-#include <unistd.h>
 
 #include "elisa_blocks.h"
+#include "members.h"
 #include "elisa_learn_networks.h"
 
 enum { MOST = 2, BATCH = 6, INPUTS = 3, HIDDEN = 8, OUTPUTS = 2, STEPS = 40, LENGTH = 5, BLOCKS = STEPS / LENGTH,
-       LAYERS = 2, COUNTS = 12, WORDS = 32 * LAYERS, LONG = 4000 };
+       LAYERS = 2, COUNTS = 12, WORDS = 32 * LAYERS, MANY = 4000 };
 
 #define REQUIRE(condition)                                                                  \
     do {                                                                                    \
@@ -23,7 +20,7 @@ enum { MOST = 2, BATCH = 6, INPUTS = 3, HIDDEN = 8, OUTPUTS = 2, STEPS = 40, LEN
         }                                                                                   \
     } while (0)
 
-static float inputs[LONG * BATCH * INPUTS], targets[LONG * BATCH * OUTPUTS];
+static float inputs[MANY * BATCH * INPUTS], targets[MANY * BATCH * OUTPUTS];
 static uint8_t message[512];
 static const char *folder;
 
@@ -48,16 +45,10 @@ static char *text_of(const char *name) {
     return text;
 }
 
-static void *metal(void) {
-    static void *library;
+static uintptr_t entry(const char *name) {
     char path[4096];
     snprintf(path, sizeof path, "%s/_metal.dylib", folder);
-    if (library == NULL) library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-    return library;
-}
-
-static uintptr_t entry(const char *name) {
-    uintptr_t address = (uintptr_t)dlsym(metal(), name);
+    uintptr_t address = function_of(path, name);
     REQUIRE(address != 0);
     return address;
 }
@@ -190,14 +181,14 @@ typedef struct {
 /* Asks a running call to stop once it has learned something. */
 static void *cancelling(void *given) {
     Request *request = given;
-    while (__atomic_load_n(&request->progress->steps, __ATOMIC_ACQUIRE) == 0) usleep(1000);
+    while (__atomic_load_n(&request->progress->steps, __ATOMIC_ACQUIRE) == 0) pause_for(1);
     __atomic_store_n(&request->cancelled, 1, __ATOMIC_RELEASE);
     return NULL;
 }
 
 /* A mistake, a request to stop and a loss that explodes end the call on both processes, which stay a group. */
 static void ended_together(uint32_t rank, int32_t *sockets, int32_t *ring) {
-    double losses[BLOCKS], *many = calloc(LONG, sizeof *many);
+    double losses[BLOCKS], *many = calloc(MANY, sizeof *many);
     Part part = placed(rank, MOST, sockets, ring);
     REQUIRE(trained(&part, 0, 0, losses, rank == 0 ? NAN : 0, NULL) == (rank == 0 ? 11 : 13));
     REQUIRE(rank == 0 || strstr((char *)message, "another process") != NULL);
@@ -205,12 +196,12 @@ static void ended_together(uint32_t rank, int32_t *sockets, int32_t *ring) {
     REQUIRE(part.progress.steps == 0);
     Request request = {.progress = &part.progress};
     pthread_t thread;
-    part.plan.steps = LONG;
+    part.plan.steps = MANY;
     if (rank == 1) REQUIRE(pthread_create(&thread, NULL, cancelling, &request) == 0);
     REQUIRE(many != NULL && trained(&part, 0, 0, many, 0, &request.cancelled) == 5);
     if (rank == 1) REQUIRE(pthread_join(thread, NULL) == 0);
     uint64_t steps = part.progress.steps, everyone[MOST], lengths[MOST] = {8, 8};
-    REQUIRE(steps > 0 && steps < LONG && steps % LENGTH == 0);
+    REQUIRE(steps > 0 && steps < MANY && steps % LENGTH == 0);
     REQUIRE(elisa_group_all_gather(rank, sockets, MOST, 20, (uint8_t *)&steps, 8, (uint8_t *)everyone, sizeof everyone, lengths,
                                    MOST, message, sizeof message) && everyone[0] == everyone[1]);
     part.plan.steps = STEPS;
@@ -221,21 +212,28 @@ static void ended_together(uint32_t rank, int32_t *sockets, int32_t *ring) {
     free(many);
 }
 
+static void *dying(void *unused) {
+    pause_for(1000);
+    ended_at_once();
+    return unused;
+}
+
 static void member(uint32_t rank, uint16_t port, const char *prefix, int lost) {
     int32_t sockets[MOST], ring[2];
     uint64_t places[MOST];
     const char *address = "127.0.0.1";
-    char path[128];
+    char path[1200];
     REQUIRE(elisa_group_connect(rank, (const uint8_t *)address, strlen(address), port, (const uint8_t *)prefix, strlen(prefix),
                                 20, sockets, MOST, ring, 2, places, MOST, message, sizeof message));
     snprintf(path, sizeof path, "%s.blocks", prefix);
     if (lost) {
         /* Rank 1 dies in the middle of a call, and rank 0 hears of it. */
-        double *many = calloc(LONG, sizeof *many);
+        pthread_t thread;
+        double *many = calloc(MANY, sizeof *many);
         Part part = placed(rank, MOST, sockets, ring);
-        part.plan.steps = LONG;
+        part.plan.steps = MANY;
         REQUIRE(elisa_group_barrier(rank, sockets, MOST, 20, message, sizeof message));
-        if (rank == 1) alarm(1);
+        if (rank == 1) REQUIRE(pthread_create(&thread, NULL, dying, NULL) == 0);
         for (;;) {
             int32_t status = trained(&part, 0, 0, many, 0, NULL);
             if (status == 0) continue;
@@ -246,52 +244,35 @@ static void member(uint32_t rank, uint16_t port, const char *prefix, int lost) {
     learned_together(rank, sockets, ring, 0, path);
     learned_together(rank, sockets, ring, 1, path);
     ended_together(rank, sockets, ring);
-    if (rank == 0) unlink(path);
+    if (rank == 0) file_removed(path);
     elisa_group_close(sockets, MOST);
     elisa_group_close(ring, 2);
 }
 
-/* Each process starts this program anew, for Metal does not work in a process that has only been forked. */
-static int group_of(const char *program, int lost) {
-    static int groups;
-    char port[16], prefix[64], place[16], how[16];
-    snprintf(port, sizeof port, "%d", 20000 + (getpid() + 13 + 17 * groups++) % 12000);
-    snprintf(how, sizeof how, "%d", lost);
-    int failed = 0;
-    snprintf(prefix, sizeof prefix, "/tmp/elisa-b-%d-%d", (int)getpid(), lost);
-    pid_t children[MOST];
-    for (uint32_t rank = 0; rank < MOST; rank++) {
-        children[rank] = fork();
-        if (children[rank] < 0) return 1;
-        if (children[rank] == 0) {
-            snprintf(place, sizeof place, "%u", rank);
-            execl(program, program, folder, place, port, prefix, how, (char *)NULL);
-            _exit(1);
-        }
-    }
-    for (int rank = 0; rank < MOST; rank++) {
-        int status = 0;
-        if (waitpid(children[rank], &status, 0) < 0) failed = 1;
-        /* The process that was to die did so by its alarm. */
-        if (lost && rank == 1 ? !WIFSIGNALED(status) : status != 0) failed = 1;
-    }
-    return failed;
-}
-
 int main(int count, char **arguments) {
     char path[4096];
-    if (count != 2 && count != 6) return 2;
-    folder = arguments[1];
+    if (count != 2 && count != 4) return 2;
+    folder = count == 2 ? arguments[1] : getenv("ELISA_TEST_BLOCKS");
+    if (folder == NULL) return 2;
     snprintf(path, sizeof path, "%s/_metal.dylib", folder);
     if (access(path, R_OK) != 0) {
         puts("blocks_consumer: skipped, for Elisa Learn's Metal library is not built here");
-        return 0;
+        return elisa_distributed_abi_version() != 1;
     }
     for (size_t index = 0; index < sizeof inputs / sizeof *inputs; index++) inputs[index] = (float)sin(0.7 * (double)index);
     for (size_t index = 0; index < sizeof targets / sizeof *targets; index++) targets[index] = (float)(0.5 * sin(0.3 * (double)index));
-    if (count == 6) {
-        member((uint32_t)atoi(arguments[2]), (uint16_t)atoi(arguments[3]), arguments[4], atoi(arguments[5]));
+    if (count == 4) {
+        char prefix[1100];
+        shared_prefix(prefix, sizeof prefix, "b", (unsigned)atoi(arguments[2]));
+        member((uint32_t)atoi(arguments[1]), (uint16_t)atoi(arguments[2]), prefix, atoi(arguments[3]));
         return 0;
     }
-    return elisa_distributed_abi_version() != 1 || group_of(arguments[0], 0) || group_of(arguments[0], 1);
+#ifndef _WIN32
+    this_program = arguments[0];
+#endif
+    if (elisa_distributed_abi_version() != 1) return 1;
+    snprintf(path, sizeof path, "ELISA_TEST_BLOCKS=%s", folder);
+    putenv(path);
+    /* In the second group the process of rank 1 dies in the middle. */
+    return failed_members(MOST, test_port(13), "0", -1) != 0 || failed_members(MOST, test_port(30), "1", 1) != 0;
 }

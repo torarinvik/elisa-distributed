@@ -11,9 +11,13 @@ module Drafts:
     private:
         const SuffixBytes: usize = 7
 
-        # Where the file's own name begins in its path.
-        def name_start(path: view[u8]) -> usize:
-            (start if byte != 47 else index + 1 for index, byte in path.enumerate() with start: usize = 0)
+        static if ELISA_TARGET_OS_WINDOWS:
+            # A slash of either kind, or the colon after a drive's letter.
+            def ends_folder(byte: u8) -> bool:
+                byte == 47 or byte == 92 or byte == 58
+        static else:
+            def ends_folder(byte: u8) -> bool:
+                byte == 47
 
         def folder_of(path: view[u8]) -> darray[u8] can[Abort.Panic, Memory.Allocate]:
             folder: darray[u8] = path[0:name_start(path)].clone()
@@ -29,6 +33,10 @@ module Drafts:
                 found.push(bytes) if drafted(bytes[:], name)
 
     public:
+        # Where the file's own name begins in its path.
+        def name_start(path: view[u8]) -> usize:
+            (start if not ends_folder(byte) else index + 1 for index, byte in path.enumerate() with start: usize = 0)
+
         # Remove the drafts of the file at PATH, which nobody may be writing now. A folder that cannot be read keeps them.
         def removed(path: view[u8]) -> void can[Abort.Panic, Memory{Allocate,Release}, Blocking.IO, Unsafe.PointerCast]:
             folder = folder_of(path)

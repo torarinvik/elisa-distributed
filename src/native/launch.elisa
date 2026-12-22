@@ -9,30 +9,24 @@ LOCAL_WORLD_SIZE, MASTER_ADDR and MASTER_PORT, and with --devices its device
 in ELISA_DEVICE. Once a process fails, the others are stopped and its status
 is returned. A launcher that is interrupted or terminated stops them first.
 With --with, PROGRAM runs, and receives COMMAND as its first argument.
+
+On Windows a process cannot be asked to stop, so it is ended at once; Ctrl-C
+reaches the processes themselves too. Whatever ends the launcher there ends its
+processes with it.
 """
 include "std:collections.elisa"
 include "./group.elisa"
 include "./command_line.elisa"
-include "./fitting/processes.elisa"
-
-@link_name("setenv")
-extern environment_set(name: u8&, value: u8&, replace: i32) -> i32
-@link_name("execvp")
-extern process_become(file: cstr, arguments: void&) -> i32 can[Blocking.IO]
-@link_name("sigaddset")
-extern signal_added(signals: mutable u64&, signal: i32) -> i32
-@link_name("sigismember")
-extern signal_held(signals: u64&, signal: i32) -> i32
-@link_name("sigprocmask")
-extern signals_masked(change: i32, signals: u64&, previous: mutable u64&) -> i32
-@link_name("sigpending")
-extern signals_pending(signals: mutable u64&) -> i32
+include "./ports.elisa"
+include "std:elisacore_processes.elisa"
 
 error LaunchError:
     Usage
     Help
     Port
     Start
+    # There is no such program as the command names.
+    Command
 
 struct LaunchOptions:
     processes: u32
@@ -46,40 +40,20 @@ struct LaunchOptions:
     # Where the command begins among the arguments.
     command: usize
 
-# A rank whose process failed, and the status it left. A status of zero says that none has.
-struct Failure:
-    rank: u32
-    status: i32
-
 module Launch:
     private:
-        const Interrupt: i32 = 2
-        const Kill: i32 = 9
-        const Terminate: i32 = 15
-        const WithoutWaiting: i32 = 1
         const NotFound: i32 = 127
-        const PollMicroseconds: u64 = 50000
-        # Five seconds for the others to stop once one has failed.
-        const StopPolls: u32 = 100
-        # Below the ports systems hand to outgoing connections, so none takes the port before rank 0 does.
-        const FirstPort: u32 = 20000
-        const Ports: u32 = 12768
-
-        static if ELISA_TARGET_OS_LINUX:
-            const Block: i32 = 0
-            const Restore: i32 = 2
-        static if ELISA_TARGET_OS_MACOS or ELISA_TARGET_OS_FREEBSD:
-            const Block: i32 = 1
-            const Restore: i32 = 3
-
-        # Large enough for the signal set of every supported system.
-        type Signals = u64[16]
+        # How long to wait for a process before looking for a request to stop.
+        const LookMilliseconds: u32 = 50
+        # How long the others may take to stop once one has failed.
+        const StopMilliseconds: u32 = 5000
 
         def explained(reason: LaunchError) -> sview:
             match reason:
                 LaunchError.Usage | LaunchError.Help: "usage: launch --processes N [--port PORT] [--devices A,B] [--gpu-per-process] [--with PROGRAM] COMMAND ARGUMENTS...\n"
                 LaunchError.Port: "launch: no free port was found; name one with --port\n"
                 LaunchError.Start: "launch: a process could not be started\n"
+                LaunchError.Command: "launch: the command was not found or may not be run\n"
 
         def count_of(text: sview, most: u64) -> u64 error[LaunchError] can[Abort.Panic]:
             catch CommandLine::count(text, 1, most):
@@ -149,160 +123,108 @@ module Launch:
             raise LaunchError.Usage if read.processes == 0 or read.command >= arguments.len
             read
 
-        def free_port() -> u16 error[LaunchError] can[Unsafe.PointerCast]:
-            for step in 0..<100.u32():
-                port = (FirstPort + (process_own().u32() * 37 + step * 131) % Ports).u16()
-                catch Sockets::listening(Sockets::network_endpoint(0, port)):
-                    listener:
-                        Sockets::release(listener)
-                        return port
-                    error _:
-                        pass
-            raise LaunchError.Port
+        # One of the environment's variables that tell a process its place, whose value it owns.
+        struct Variable:
+            name: sview
+            value: darray[u8]
 
-        def set_text(name: u8&, value: sview) -> void can[Memory.Allocate, Abort.Panic]:
-            text: mutable darray[u8] = [byte for byte in value]
-            text <- text.push(0)
-            _ = environment_set(name, &text[0], 1)
+        def number(name: sview, value: u64) -> Variable can[Memory.Allocate, Abort.Panic]:
+            Variable{name: name, value: CommandLine::digits([], value)}
 
-        def set_number(name: u8&, value: u64) -> void can[Memory.Allocate, Abort.Panic]:
-            text: mutable darray[u8] = CommandLine::digits([], value)
-            text <- text.push(0)
-            _ = environment_set(name, &text[0], 1)
+        def text(name: sview, value: sview) -> Variable can[Memory.Allocate, Abort.Panic]:
+            Variable{name: name, value: [byte for byte in value]}
 
-        def placed(options: LaunchOptions, port: u16, rank: u32) -> void can[Memory.Allocate, Abort.Panic]:
-            set_number("RANK", rank.u64())
-            set_number("LOCAL_RANK", rank.u64())
-            set_number("WORLD_SIZE", options.processes.u64())
-            set_number("LOCAL_WORLD_SIZE", options.processes.u64())
-            set_text("MASTER_ADDR", "127.0.0.1")
-            set_number("MASTER_PORT", port.u64())
+        # What the process of RANK finds in its environment.
+        def place(options: LaunchOptions, port: u16, rank: u32) -> darray[Variable] can[Memory.Allocate, Abort.Panic]:
+            variables: mutable darray[Variable] = [
+                number("RANK", rank.u64()), number("LOCAL_RANK", rank.u64()), number("WORLD_SIZE", options.processes.u64()),
+                number("LOCAL_WORLD_SIZE", options.processes.u64()), text("MASTER_ADDR", "127.0.0.1"), number("MASTER_PORT", port.u64())]
             if options.gpu_per_process:
-                set_number("CUDA_VISIBLE_DEVICES", rank.u64())
-                set_number("HIP_VISIBLE_DEVICES", rank.u64())
+                variables <- variables.push(number("CUDA_VISIBLE_DEVICES", rank.u64()))
+                variables <- variables.push(number("HIP_VISIBLE_DEVICES", rank.u64()))
             if options.devices.len > 0:
-                set_text("ELISA_DEVICE", device_at(options.devices, rank.usize() % device_count(options.devices)))
+                variables <- variables.push(text("ELISA_DEVICE", device_at(options.devices, rank.usize() % device_count(options.devices))))
+            variables
 
-        # In the new process: take the rank's place and become the command. Returns only when that fails.
-        def became(options: LaunchOptions, port: u16, rank: u32, table: cstr&, signals: Signals) -> i32 can[Memory.Allocate, Abort.Panic, Blocking.IO, Unsafe{PointerCast,PointerArithmetic}]:
-            placed(options, port, rank)
-            _ =
-                unused: mutable Signals = []
-                signals_masked(Restore, &signals[0], &unused[0])
-            _ = process_become(table[options.command], (&table[options.command]).cast[void&])
-            CommandLine::said("launch: cannot run ")
-            CommandLine::said(table[options.command][:])
-            CommandLine::said("\n")
-            NotFound
+        def exit_status(end: ProcessEnd) -> i32:
+            match end:
+                ProcessEnd.Exited(status): status
+                ProcessEnd.Signalled(signal): 128 + signal
 
-        # The signal that asked the launcher to stop, or zero. It waits for this question, as it is blocked.
-        def asked_to_stop() -> i32:
-            pending: mutable Signals = []
-            _ = signals_pending(&pending[0])
-            return Interrupt if signal_held(&pending[0], Interrupt) == 1
-            Terminate if signal_held(&pending[0], Terminate) == 1 else 0
-
-        def exit_status(status: i32) -> i32:
-            (status >> 8) & 255 if (status & 127) == 0 else 128 + (status & 127)
-
-        # Note which workers have ended. The answer is the first that failed.
-        def looked(workers: mutable view[i32]) -> Failure can[Blocking.IO]:
-            for rank, worker in workers.enumerate() |workers, failed: mutable Failure = Failure{rank: 0, status: 0}| -> failed:
-                continue if worker == 0
-                status: mutable i32 = 0
-                continue if process_wait(worker, &status, WithoutWaiting) != worker
-                workers[rank] <- 0
-                failed <- Failure{rank: rank.u32(), status: exit_status(status)} if failed.status == 0
-
-        def signalled(workers: view[i32], signal: i32) -> void:
-            for worker in workers:
-                if worker != 0:
-                    _ = process_signal(worker, signal)
-
-        # Ask the workers to stop, and end those that have not after a while.
-        def stopped(workers: mutable view[i32]) -> void can[Blocking.IO, Thread.Sleep]:
-            signalled(workers, Terminate)
-            for _ in 0..<StopPolls |workers|:
-                _ = looked(workers)
-                return if not any worker in workers where worker != 0
-                Platform::paused(PollMicroseconds)
-            signalled(workers, Kill)
-            for worker in workers:
-                if worker != 0:
-                    status: mutable i32 = 0
-                    _ = process_wait(worker, &status, 0)
-
-        def failure_told(failed: Failure) -> void can[Memory.Allocate, Abort.Panic, Blocking.IO]:
+        def failure_told(rank: usize, status: i32) -> void can[Memory.Allocate, Abort.Panic, Blocking.IO]:
             CommandLine::said("launch: rank ")
-            CommandLine::said_number(failed.rank.u64())
+            CommandLine::said_number(rank.u64())
             CommandLine::said(" exited with status ")
-            CommandLine::said_number(failed.status.u64())
+            CommandLine::said_number(status.u32().u64())
             CommandLine::said("; stopping the other processes\n")
 
-        def waited(workers: mutable view[i32]) -> i32 can[Memory.Allocate, Abort.Panic, Blocking.IO, Thread.Sleep]:
-            while true |workers|:
-                _ = |workers|
-                    signal = asked_to_stop()
-                    if signal != 0:
-                        stopped(workers)
-                        return 128 + signal
-                _ = |workers|
-                    failed = looked(workers)
-                    if failed.status != 0:
-                        failure_told(failed)
-                        stopped(workers)
-                        return failed.status
-                return 0 if not any worker in workers where worker != 0
-                Platform::paused(PollMicroseconds)
+        # The status of the first process that failed, or of a request to stop, or nought once all have succeeded.
+        def waited(workers: mutable view[Child]) -> i32 can[Global, Memory.Allocate, Abort.Panic, Blocking.IO, Thread.Sleep]:
+            while ChildProcesses::any_running(workers) |workers|:
+                _ =
+                    request = StopRequests::asked() can Global
+                    return 128 + request.i32() if request != StopRequest.None
+                if ChildProcesses::first_ended(workers, LookMilliseconds) is found:
+                    status = exit_status(found.end)
+                    if status != 0:
+                        failure_told(found.index, status)
+                        return status
+            0
 
-        # Keep requests to stop waiting until `asked_to_stop` looks for them. The answer is what was blocked before.
-        def requests_held() -> Signals:
-            previous: mutable Signals = []
-            _ = |previous|
-                blocked: mutable Signals = []
-                _ = signal_added(&blocked[0], Interrupt)
-                _ = signal_added(&blocked[0], Terminate)
-                _ = signals_masked(Block, &blocked[0], &previous[0])
-            previous
+        # The program and its arguments, after the program that runs it where there is one.
+        def command_of(options: LaunchOptions, arguments: view[cstr]) -> darray[sview] can[Memory.Allocate, Abort.Panic]:
+            command: mutable darray[sview] = [argument[:] for argument in arguments[options.command:arguments.len]]
+            return command if options.program == 0
+            whole: mutable darray[sview] = [arguments[options.program][:]]
+            whole <- whole.extend(command[:])
+            whole
 
-        # One process per rank, zero where a request to stop came first. Requests are held before the first
-        # process starts, so none is left running.
-        def started(options: LaunchOptions, table: cstr&) -> darray[i32] error[LaunchError] can[Memory.Allocate, Abort.Panic, Blocking.IO, Unsafe{PointerCast,PointerArithmetic}, Thread.Sleep]:
-            port = options.port if options.port != 0 else try free_port()
-            previous = requests_held()
-            for rank in 0..<options.processes |workers: mutable darray[i32] = [0 for _ in 0..<options.processes.usize()]| -> workers:
-                break if asked_to_stop() != 0
-                process = process_fork()
-                process_leave(became(options, port, rank, table, previous)) if process == 0
-                if process < 0:
-                    stopped(workers[:])
-                    raise LaunchError.Start
-                workers[rank.usize()] <- process
+        def started(group: ChildGroup[Held]&, command: view[sview], variables: darray[Variable], requests: StopHandling) -> Child error[LaunchError] can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO]:
+            changes: darray[EnvironmentChange] = [EnvironmentChange{name: variable.name, value: variable.value[:].sview()} for variable in variables]
+            wanted = ProcessCommand{arguments: command, changes: changes[:], output: "", errors: "", requests: requests}
+            catch ChildProcesses::start(group, &wanted):
+                child: child
+                error reason: raise (LaunchError.Command if reason == ProcessError.NotFound else LaunchError.Start)
 
-        # Put the program that runs the command right before it, where the last of the launcher's options was.
-        def prepared(options: LaunchOptions, addresses: mutable uintptr&) -> LaunchOptions can[Unsafe.PointerArithmetic]:
-            return options if options.program == 0
-            addresses[options.command - 1] <- addresses[options.program]
-            LaunchOptions{..options, command: options.command - 1}
+        # One process per rank. A request to stop that comes meanwhile is held, and `waited` finds it.
+        def run(group: ChildGroup[Held]&, options: LaunchOptions, arguments: view[cstr], port: u16, workers: mutable view[Child]) -> i32 error[LaunchError] can[Global, Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Thread.Sleep]:
+            _ = |workers|
+                requests = StopRequests::held() can Global
+                command: darray[sview] = command_of(options, arguments)
+                for rank in 0..<workers.len |workers|:
+                    workers[rank] <- try started(group, command[:], place(options, port, rank.u32()), requests)
+            waited(workers) can Global
 
-        def launched(arguments: view[cstr], table: mutable cstr&) -> i32 error[LaunchError] can[Memory.Allocate, Abort.Panic, Blocking.IO, Unsafe{PointerCast,PointerArithmetic}, Thread.Sleep]:
-            workers: mutable darray[i32] = |table|
-                options = prepared(try options_of(arguments), (&table[0]).cast[mutable uintptr&])
-                try started(options, table)
-            waited(workers[:])
+        def launched(arguments: view[cstr]) -> i32 error[LaunchError] can[Global, Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe.PointerCast, Thread.Sleep]:
+            options = try options_of(arguments)
+            port: u16 =
+                if options.port != 0:
+                    options.port
+                else:
+                    catch Ports::free(0):
+                        port: port
+                        error _: raise LaunchError.Port
+            workers: mutable darray[Child] = [Child{number: 0, handle: 0} for _ in 0..<options.processes.usize()]
+            catch ChildProcesses::group():
+                group:
+                    defer block:
+                        ChildProcesses::stop(workers[:], StopMilliseconds)
+                        ChildProcesses::close(move group)
+                    (try run(&group, options, arguments, port, workers[:])) can Global
+                error _: raise LaunchError.Start
 
     public:
-        def status_of(arguments: view[cstr], table: mutable cstr&) -> i32 can[Memory.Allocate, Abort.Panic, Blocking.IO, Unsafe{PointerCast,PointerArithmetic}, Thread.Sleep]:
-            catch launched(arguments, table):
+        def status_of(arguments: view[cstr]) -> i32 can[Global, Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe.PointerCast, Thread.Sleep]:
+            catch (launched(arguments) can Global):
                 status: status
                 error reason:
                     CommandLine::said(explained(reason))
                     when reason:
                         LaunchError.Help -> 0
                         LaunchError.Usage -> 2
+                        LaunchError.Command -> NotFound
                         _ -> 1
 
-def main(argc: i64, argv: mutable void&) -> i32 can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe{PointerCast,PointerArithmetic}, Thread.Sleep]:
-    table = argv.cast[mutable cstr&]
-    arguments: darray[cstr] = [table[index] for index in 0..<argc.usize()]
-    Launch::status_of(arguments[:], table)
+def main(argc: i64, argv: mutable void&) -> i32 can[Global, Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe, Thread.Sleep]:
+    arguments: darray[cstr] = Program::arguments(argc, argv)
+    Launch::status_of(arguments[:]) can Global

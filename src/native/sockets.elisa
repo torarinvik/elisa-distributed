@@ -57,6 +57,12 @@ module Sockets:
             raise after_closing[Faults::Fault](created, listen_fault(endpoint)) if not bound_to(created, endpoint)
             created
 
+        # Whether a process could listen on `port` of every IPv4 address of this machine now.
+        def unused(port: u16) -> bool:
+            return false if not Platform::sockets_started()
+            probe: i32 = Platform::socket_opened()
+            after_closing[bool](probe, probe >= 0 and Platform::address_reused(probe) and Platform::bound(probe, network_endpoint(0, port).network) and Platform::free_to_listen(probe))
+
         # The port `listener` listens on, which the system picked where it was asked for port zero.
         def port_of(listener: i32) -> u16 error[Faults::Fault]:
             found: i32 =
