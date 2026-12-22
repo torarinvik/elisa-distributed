@@ -14,7 +14,7 @@
 #include <sys/stat.h>
 #endif
 
-enum { WIDTH = 256, OUTPUTS = 2, ROWS = 24000, PROCESSES = 3, INTERRUPTED = 130 };
+enum { WIDTH = 256, OUTPUTS = 2, ROWS = 24000, PROCESSES = 3, MACHINES = 3, INTERRUPTED = 130 };
 
 #define ODD_ARGUMENT "two wørds \"quoted\" \\"
 
@@ -335,6 +335,27 @@ static int alike(const char *one, const char *other) {
     return same;
 }
 
+/* Three trainers that meet at 127.0.0.1 as machines would, each with a checkpoint of its own, of which rank 0 writes its. */
+static void machines_checked(const char *trainer, const char *rows, const char *whole) {
+    char checkpoints[MACHINES][1400], errors[MACHINES][1400], ranks[MACHINES][2] = {"0", "1", "2"}, port[8];
+    Running running[MACHINES];
+    snprintf(port, sizeof port, "%u", (unsigned)test_port(200));
+    for (int rank = 0; rank < MACHINES; rank++) {
+        char name[32];
+        snprintf(name, sizeof name, "machine-%d", rank);
+        path_of(checkpoints[rank], name);
+        snprintf(name, sizeof name, "machine-errors-%d", rank);
+        path_of(errors[rank], name);
+        const char *training[] = {trainer, rows, checkpoints[rank], "--penalty", "0.5", "--save-every", "1024", "--machines", "3", "--rank",
+                                  ranks[rank], "--address", "127.0.0.1", "--port", port, "--timeout", "20", NULL};
+        running[rank] = begun(training, errors[rank]);
+    }
+    for (int rank = 0; rank < MACHINES; rank++) REQUIRE(status_of(running[rank].member) == 0);
+    REQUIRE(alike("machine-0", whole));
+    file_removed(checkpoints[0]);
+    for (int rank = 0; rank < MACHINES; rank++) file_removed(errors[rank]);
+}
+
 static void trainer_checked(const char *trainer, const char *library) {
     char rows[1400], whole[1400], lossy[1400], again[1400], errors[1400];
     path_of(rows, "rows ✓");
@@ -381,6 +402,13 @@ static void trainer_checked(const char *trainer, const char *library) {
     training[11] = "--resume";
     REQUIRE(run(training) == 0 && alike("again", "whole"));
     passed("an interrupted fit leaves no process and resumes");
+
+    static char secret[] = "ELISA_GROUP_SECRET=known to three trainers", nothing[] = "ELISA_GROUP_SECRET=";
+    machines_checked(trainer, rows, "whole");
+    REQUIRE(putenv(secret) == 0);
+    machines_checked(trainer, rows, "whole");
+    REQUIRE(putenv(nothing) == 0);
+    passed("trainers that meet over TCP learn as one, with and without a secret");
 
     /* The library finds the program beside itself, and hears why it refused its work. */
     int32_t (*train)(const ElisaRidgeJob *, uint32_t *, const uint32_t *) =
