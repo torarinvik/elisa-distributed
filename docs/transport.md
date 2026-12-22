@@ -42,8 +42,9 @@ it with `ctypes`.
    picks, or at a Unix-domain socket's path when every process runs on one
    machine (see [Processes of one machine](#processes-of-one-machine)).
 2. Rank 0 listens on the group's port: on every address of its machine if the
-   group has a secret or the caller asked for it, and otherwise only at the
-   group's address.
+   caller asked for it, or if the group has a secret and its address is not
+   written as one that starts with 127, and otherwise only at the group's
+   address.
 3. Every other process looks up rank 0's address, if it is a name, and
    connects, retrying every 100 ms until it gets through or the timeout
    passes. It looks the name up again every 5 seconds, since a machine that

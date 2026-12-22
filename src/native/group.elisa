@@ -49,8 +49,9 @@ module Group:
         processes that know it can join. Where it is empty, anyone who can
         reach the group's port can. Each process then listens only at the
         address through which it reaches the group, rank 0 at `address`. With a
-        secret, or where `everywhere` is not nought, each listens at every
-        address of its machine.
+        secret each listens at every address of its machine, unless `address`
+        is one that starts with 127, which no other machine can reach. Where
+        `everywhere` is not nought it does so in any case.
 
         Each stage ends within `timeout` seconds: finding rank 0, waiting for
         all others, connecting to the neighbours, and later each message. A
@@ -72,7 +73,7 @@ module Group:
             for position in 0..<ring.len |ring|:
                 ring[position] <- -1
             can Sockets::Interruption with Wanted(cancelled):
-                catch met(rank, address, port, local, secret, everywhere != 0 or secret.len > 0, timeout, sockets, ring, places):
+                catch met(rank, address, port, local, secret, everywhere != 0 or (secret.len > 0 and not within_machine(address)), timeout, sockets, ring, places):
                     value: SUCCEEDED
                     error fault: Messages::failure(message, fault)
 
@@ -245,6 +246,11 @@ module Group:
             deadline: u64 = Sockets::moment_after(timeout)
             point: Meeting::Point = try (own_point(address, port, local, everywhere, deadline) if rank == 0 else reached_point(address, Meeting::point(0, port, local, everywhere), deadline, timeout, sockets))
             try Rendezvous::joined(rank, Rendezvous::Invitation{point: point, secret: secret, deadline: deadline, timeout: timeout}, sockets, ring, places)
+
+        # Whether `address` is written as one that only this machine can reach. A name may stand for another on every machine.
+        def within_machine(address: view[u8]) -> bool:
+            written: Address::Parsed = Address::parsed(address)
+            written.valid and Meeting::is_loopback(written.host)
 
         # Where rank 0 listens. It needs no address to listen at all of its machine's.
         def own_point(address: view[u8], port: u16, local: view[u8], everywhere: bool, deadline: u64) -> Meeting::Point error[Faults::Fault] can[Sockets::Interruption, Unsafe.PointerCast, Thread.Sleep]:

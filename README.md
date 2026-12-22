@@ -529,7 +529,10 @@ Set `ELISA_GROUP_SECRET` to the same text of at least 16 bytes on every
 machine, or pass `secret=` to `ProcessGroup`. Make it long and random, for
 example with `openssl rand -hex 32`. Every process then proves that it knows
 the secret before it takes part, and never sends the secret itself. Rank 0
-turns others away and goes on waiting for the right ones.
+turns others away and goes on waiting for the right ones. Each process then
+listens on every address of its machine, unless `MASTER_ADDR` is written as
+127.0.0.1 or another address that starts with 127, which only one machine can
+use.
 
 Without a secret, anyone who can reach the port can join. Each process then
 listens only at the address through which it reaches the group, rank 0 at
