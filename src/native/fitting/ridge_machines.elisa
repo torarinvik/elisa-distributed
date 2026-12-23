@@ -81,6 +81,8 @@ module RidgeMachines:
                     # A merge that ended early leaves this machine's learner with parts of others.
                     try RidgeTraining::resumed(learner, (&own.name[0]).cast[cstr], (own.last - own.first).u64())
                 return attempt if try attempted(learner, options, place, shape, cancelled, message)
+                # Who has nobody left to bring the others up again does not try again.
+                raise TrainError.Withdrawn if Starter::gone(Starter::named())
                 Losses.happened(message[0:(index if byte == 0 and end == message.len else end for index, byte in message.enumerate() with end: usize = message.len)])
                 Platform::paused(Pause)
             raise TrainError.Group

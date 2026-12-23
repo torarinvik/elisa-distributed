@@ -6,8 +6,10 @@ Starts several processes of one command on this machine, as one group:
 
 Each process finds its place in RANK, WORLD_SIZE, LOCAL_RANK,
 LOCAL_WORLD_SIZE, MASTER_ADDR and MASTER_PORT, and with --devices its device
-in ELISA_DEVICE. Once a process fails, the others are stopped and its status
-is returned. A launcher that is interrupted or terminated stops them first.
+in ELISA_DEVICE. ELISA_GROUP_PARENT holds the launcher's own number, so that
+a process that waits for the group gives up once the launcher was killed.
+Once a process fails, the others are stopped and its status is returned. A
+launcher that is interrupted or terminated stops them first.
 With --with, PROGRAM runs, and receives COMMAND as its first argument.
 
 On Windows a process cannot be asked to stop, so it is ended at once; Ctrl-C
@@ -138,7 +140,8 @@ module Launch:
         def place(options: LaunchOptions, port: u16, rank: u32) -> darray[Variable] can[Memory.Allocate, Abort.Panic]:
             variables: mutable darray[Variable] = [
                 number("RANK", rank.u64()), number("LOCAL_RANK", rank.u64()), number("WORLD_SIZE", options.processes.u64()),
-                number("LOCAL_WORLD_SIZE", options.processes.u64()), text("MASTER_ADDR", "127.0.0.1"), number("MASTER_PORT", port.u64())]
+                number("LOCAL_WORLD_SIZE", options.processes.u64()), text("MASTER_ADDR", "127.0.0.1"), number("MASTER_PORT", port.u64()),
+                number(Starter::VARIABLE, Program::number().u64())]
             if options.gpu_per_process:
                 variables <- variables.push(number("CUDA_VISIBLE_DEVICES", rank.u64()))
                 variables <- variables.push(number("HIP_VISIBLE_DEVICES", rank.u64()))

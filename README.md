@@ -461,10 +461,21 @@ Every process reads its place from these environment variables:
 | `LOCAL_RANK` | This process's rank among those on its machine. |
 | `MASTER_ADDR` | The host name or IPv4 address of rank 0's machine. |
 | `MASTER_PORT` | The port rank 0 listens on; 29500 when unset. |
+| `ELISA_GROUP_PARENT` | The process number of the program that started this one, if any, which the launcher sets. |
 
 They are the variables PyTorch's launchers use. Without `RANK` and
 `WORLD_SIZE`, a process forms a group of its own, so a distributed script
 also runs as a plain script.
+
+A process that waits for its group gives up within about a second once the
+program that `ELISA_GROUP_PARENT` names has gone, however it went. Leave the
+variable unset where that program runs in another container, whose process
+numbers mean nothing here. Where a shell or another wrapper stays between the
+two, the process knows the starter by its number alone. It then waits until
+its timeout if the number is still taken: by a killed starter whose own parent
+has not asked how it ended, or by a later process that got the same number.
+While the system looks up a host name nobody is asked. On Windows the system
+ends the processes together with the launcher.
 
 ### On one machine
 

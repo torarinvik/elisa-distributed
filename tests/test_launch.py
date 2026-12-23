@@ -17,6 +17,26 @@ REPORT = ("import json, os, sys; "
           "open(os.path.join(sys.argv[1], os.environ['RANK']), 'w').write(json.dumps({n: os.environ[n] for n in names}))")
 
 
+# Rank 0 waits for a group that rank 1 never joins, by itself or, as a wrapper's process, one step further down.
+WAITING = ("import os, subprocess, sys, time\n"
+           "from elisa_le_distributed import ProcessGroup\n"
+           "if sys.argv[1] == 'wrapped' and os.environ['RANK'] == '0':\n"
+           "    sys.exit(subprocess.call([sys.executable, '-c', sys.argv[2], 'plain', '']))\n"
+           "print(os.environ['RANK'], os.getpid(), flush=True)\n"
+           "time.sleep(60) if os.environ['RANK'] == '1' else ProcessGroup.from_environment(timeout=60)\n")
+
+
+def ends_within(process: int, seconds: float) -> bool:
+    """Whether `process` has gone before so many seconds have passed."""
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        try:
+            os.kill(process, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(.02)
+    return False
+
 
 class LaunchTest(unittest.TestCase):
     def test_every_process_learns_its_place(self) -> None:
@@ -53,6 +73,24 @@ class LaunchTest(unittest.TestCase):
         for process in processes:
             with self.assertRaises(ProcessLookupError, msg=f"process {process} still runs"):
                 os.kill(process, 0)
+
+    @unittest.skipIf(sys.platform == "win32", "Windows ends the processes with their launcher")
+    def test_who_waits_for_the_group_ends_with_a_killed_launcher(self) -> None:
+        for way in ("plain", "wrapped"):
+            with self.subTest(way), started(2, "-c", WAITING, way, WAITING) as launcher:
+                assert launcher.stdout is not None
+                processes = dict(map(int, launcher.stdout.readline().split()) for _ in range(2))
+                # Long enough to be waiting for rank 1. A process that is not yet notices as well.
+                time.sleep(.5)
+                launcher.kill()
+                launcher.wait(TIMEOUT)
+                ended = ends_within(processes[0], 5)
+                for process in processes.values():
+                    try:
+                        os.kill(process, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                self.assertTrue(ended, "rank 0 still waits for the group")
 
     def test_a_module_runs_with_its_own_options(self) -> None:
         finished = launched(2, "-m", "json.tool", "--help")

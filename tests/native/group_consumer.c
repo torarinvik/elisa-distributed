@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "elisa_group.h"
 #include "members.h"
@@ -152,6 +153,54 @@ static int groups_over_tcp(uint16_t port) {
     return 0;
 }
 
+#ifndef _WIN32
+/* Whether a member that no other joins gives up soon where STARTER is named as the process that started it. */
+static int given_up_by(uint32_t rank, uint16_t port, int starter) {
+    uint8_t message[256] = {0};
+    int32_t sockets[MEMBERS], ring[2];
+    uint64_t places[MEMBERS];
+    char number[16];
+    const char *address = "127.0.0.1";
+    struct timespec begun, ended;
+    snprintf(number, sizeof number, "%d", starter);
+    setenv("ELISA_GROUP_PARENT", number, 1);
+    clock_gettime(CLOCK_MONOTONIC, &begun);
+    int joined = elisa_group_connect(rank, (const uint8_t *)address, strlen(address), port, NULL, 0, 20, sockets, MEMBERS, ring, 2,
+                                     places, MEMBERS, message, sizeof message);
+    clock_gettime(CLOCK_MONOTONIC, &ended);
+    elisa_group_close(sockets, MEMBERS);
+    elisa_group_close(ring, 2);
+    return !joined && ended.tv_sec - begun.tv_sec < 3 && strstr((char *)message, "given up") != NULL;
+}
+
+/* Members whose starter has gone before they look, and members whose starter lives but is not the process right above them. */
+static int groups_with_starters(uint16_t port) {
+    const char *open[MEMBERS] = {"", "", ""};
+    Joiner members[MEMBERS];
+    pid_t gone = fork();
+    if (gone == 0) _exit(0);
+    if (gone < 0 || waitpid(gone, NULL, 0) != gone) return 1;
+    if (!given_up_by(0, port, gone) || !given_up_by(1, port, gone)) {
+        fprintf(stderr, "a member waited for a group whose starter has gone\n");
+        return 1;
+    }
+    char number[16];
+    snprintf(number, sizeof number, "%d", number_of_this_process());
+    const char *living[] = {number, "", "no number"};
+    for (int index = 0; index < 3; index++) {
+        setenv("ELISA_GROUP_PARENT", living[index], 1);
+        if (joined_with((uint16_t)(port + 1 + index), open, MEMBERS, 20, 0, members) != MEMBERS) {
+            fprintf(stderr, "starter '%s': %s\n", living[index], (char *)members[0].message);
+            return 1;
+        }
+    }
+    unsetenv("ELISA_GROUP_PARENT");
+    return 0;
+}
+#else
+static int groups_with_starters(uint16_t port) { return (void)port, 0; }
+#endif
+
 int main(int count, char **arguments) {
     uint16_t port = test_port(0);
     if (count == 3) {
@@ -165,5 +214,6 @@ int main(int count, char **arguments) {
     this_program = arguments[0];
 #endif
     if (elisa_distributed_abi_version() != 1 || elisa_group_protocol_version() == 0) return 1;
-    return failed_members(MEMBERS, port, "", -1) != 0 || groups_of_threads(port) || groups_over_tcp(test_port(100));
+    return failed_members(MEMBERS, port, "", -1) != 0 || groups_of_threads(port) || groups_over_tcp(test_port(100)) ||
+           groups_with_starters(test_port(300));
 }

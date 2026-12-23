@@ -18,6 +18,7 @@ include "./hosts.elisa"
 include "./faults.elisa"
 include "./memory.elisa"
 include "./sockets.elisa"
+include "./starter.elisa"
 include "./meeting.elisa"
 include "./exchange.elisa"
 include "./address.elisa"
@@ -55,10 +56,12 @@ module Group:
         Each stage ends within `timeout` seconds: finding rank 0, waiting for
         all others, connecting to the neighbours, and later each message. A
         caller that no longer wants the group stores a nonzero value where
-        `cancelled` points, from any thread, unless that is null. On failure the
-        caller closes whatever `sockets` and `ring` hold.
+        `cancelled` points, from any thread, unless that is null. Nor is the
+        group wanted once the program that started this process has gone, where
+        the environment names it as `Starter` says. On failure the caller closes
+        whatever `sockets` and `ring` hold.
         """
-        def join(rank: u32, address: view[u8], port: u16, local: view[u8], secret: view[u8], everywhere: u32, timeout: u32, cancelled: u32&?, sockets: mutable view[i32], ring: mutable view[i32], places: mutable view[u64], message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Thread.Sleep, Abort.Panic]:
+        def join(rank: u32, address: view[u8], port: u16, local: view[u8], secret: view[u8], everywhere: u32, timeout: u32, cancelled: u32&?, sockets: mutable view[i32], ring: mutable view[i32], places: mutable view[u64], message: mutable view[u8]) -> i32 can[Memory.Allocate, Unsafe.PointerCast, Thread.Sleep, Abort.Panic]:
             return Messages::refusal(message, "a group has at least one process, and this process's rank must be below its size") if sockets.len == 0 or rank.usize() >= sockets.len
             return Messages::refusal(message, "the ring needs room for two connections, and rank 0 room for one ring port per process") if ring.len != Rendezvous::RING_LINKS or places.len != sockets.len
             return Messages::refusal(message, "the port of rank 0 must not be zero") if port == 0
@@ -71,13 +74,13 @@ module Group:
                 sockets[position] <- -1
             for position in 0..<ring.len |ring|:
                 ring[position] <- -1
-            can Sockets::Interruption with Wanted(cancelled):
+            can Sockets::Interruption with Wanted(cancelled, Starter::named()):
                 catch met(rank, address, port, local, secret, everywhere != 0 or (secret.len > 0 and not within_machine(address)), timeout, sockets, ring, places):
                     value: SUCCEEDED
                     error fault: Messages::failure(message, fault)
 
         # As `join`, for a group without a secret whose processes listen only where the group needs them to.
-        def connect(rank: u32, address: view[u8], port: u16, local: view[u8], timeout: u32, sockets: mutable view[i32], ring: mutable view[i32], places: mutable view[u64], message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Thread.Sleep, Abort.Panic]:
+        def connect(rank: u32, address: view[u8], port: u16, local: view[u8], timeout: u32, sockets: mutable view[i32], ring: mutable view[i32], places: mutable view[u64], message: mutable view[u8]) -> i32 can[Memory.Allocate, Unsafe.PointerCast, Thread.Sleep, Abort.Panic]:
             join(rank, address, port, local, address[0:0], 0, timeout, null, sockets, ring, places, message)
 
         # Closes every socket `sockets` holds and marks it closed.
@@ -233,8 +236,9 @@ module Group:
         const SUCCEEDED: i32 = 1
 
         # Whoever wants the group may store a nonzero value where `cancelled` points once it no longer does.
-        handler static Wanted(cancelled: u32&?) for Sockets::Interruption:
+        handler static Wanted(cancelled: u32&?, starter: Starter::Origin) for Sockets::Interruption:
             def requested() -> bool:
+                return true if Starter::gone(starter)
                 place: u32& = get cancelled else return false
                 (load[u32](place.cast[AtomicSlot[u32]&], MemoryOrder.Acquire) != 0) can Atomics.Load, Unsafe.PointerCast
 

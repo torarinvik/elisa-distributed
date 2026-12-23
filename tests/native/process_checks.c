@@ -183,12 +183,54 @@ static int child_of(int number, int place) {
 
 static void killed(int number) { kill(number, SIGKILL); }
 
-static int gone(int number) {
-    for (int tries = 0; tries < 500; tries++) {
+static int gone_within(int number, int milliseconds) {
+    for (int waited = 0; waited <= milliseconds; waited += 10) {
         if (kill(number, 0) != 0 && errno == ESRCH) return 1;
         pause_for(10);
     }
     return 0;
+}
+
+static int gone(int number) { return gone_within(number, 5000); }
+
+/* The rank of the trainer's worker NUMBER and the port at which it meets the others, from its arguments. */
+static int seated(int number, int *rank, int *port) {
+    char command[64], line[8192] = "";
+    snprintf(command, sizeof command, "ps -ww -o args= -p %d", number);
+    FILE *listed = popen(command, "r");
+    REQUIRE(listed != NULL);
+    int read = fgets(line, sizeof line, listed) != NULL;
+    pclose(listed);
+    const char *place = strstr(line, "--worker ");
+    return read && place != NULL && sscanf(place, "--worker %d %*d %d", rank, port) == 2;
+}
+
+/* A worker that waits for others who never come ends soon after the command that started it was killed. */
+static void lonely_worker_checked(const char *const *training, const char *errors) {
+    Running running = begun(training, errors);
+    int workers[PROCESSES] = {0}, port = 0;
+    for (int tries = 0; tries < 500 && (workers[0] == 0 || workers[1] == 0 || workers[2] == 0); tries++) {
+        for (int place = 0; place < PROCESSES; place++) {
+            int rank = 0, number = child_of(running.number, place);
+            if (number == 0 || !seated(number, &rank, &port) || workers[rank] != 0) continue;
+            workers[rank] = number;
+            if (rank != 0) kill(number, SIGSTOP);
+        }
+    }
+    char meeting[64];
+    snprintf(meeting, sizeof meeting, "/tmp/elisa-ridge-%d-star", port);
+    int waits = 0;
+    for (int tries = 0; tries < 3000 && !waits; tries++) {
+        waits = access(meeting, F_OK) == 0;
+        pause_for(10);
+    }
+    killed(running.number);
+    status_of(running.member);
+    int ended = workers[0] != 0 && gone_within(workers[0], 2000);
+    for (int rank = 0; rank < PROCESSES; rank++)
+        if (workers[rank] != 0) killed(workers[rank]);
+    REQUIRE(waits && ended && gone(workers[1]) && gone(workers[2]));
+    passed("a worker that waits for the others ends with the command");
 }
 
 static void interrupted(Running program) { kill(program.number, SIGINT); }
@@ -356,6 +398,16 @@ static void machines_checked(const char *trainer, const char *rows, const char *
     for (int rank = 0; rank < MACHINES; rank++) file_removed(errors[rank]);
 }
 
+/* Whether rank 0 of the trainers has kept a part of its work for CHECKPOINT, whose name says what it is a part of. */
+static int part_kept(const char *checkpoint) {
+    char name[128], byte[2];
+    double penalty = 0.5;
+    uint64_t bits;
+    memcpy(&bits, &penalty, sizeof bits);
+    snprintf(name, sizeof name, "%s.part-0-%d-%d-%d-%d-%llu", checkpoint, PROCESSES, WIDTH, OUTPUTS, ROWS, (unsigned long long)bits);
+    return contents(name, byte, sizeof byte) > 0;
+}
+
 static void trainer_checked(const char *trainer, const char *library) {
     char rows[1400], whole[1400], lossy[1400], again[1400], errors[1400];
     path_of(rows, "rows ✓");
@@ -387,18 +439,23 @@ static void trainer_checked(const char *trainer, const char *library) {
     passed("killed workers do not change a byte");
 
     training[2] = again;
-    running = begun(training, errors);
-    int worker = 0;
-    for (int tries = 0; tries < 500 && worker == 0; tries++) {
-        worker = child_of(running.number, 0);
-        pause_for(5);
+#ifndef _WIN32
+    lonely_worker_checked(training, errors);
+#endif
+    /* Killed once the first worker has kept a part of its work. A fit that ends sooner than that is started again. */
+    int interrupted_midway = 0;
+    for (int tries = 0; tries < 20 && !interrupted_midway; tries++) {
+        removed("again");
+        running = begun(training, errors);
+        char byte[2];
+        for (int looks = 0; looks < 6000 && !part_kept("again") && contents("again", byte, sizeof byte) == 0; looks++) pause_for(5);
+        int worker = child_of(running.number, 0);
+        killed(running.number);
+        status_of(running.member);
+        REQUIRE(worker == 0 || gone(worker));
+        interrupted_midway = worker != 0 && contents("again", byte, sizeof byte) == 0;
     }
-    pause_for(100);
-    killed(running.number);
-    status_of(running.member);
-    REQUIRE(worker != 0 && gone(worker));
-    char byte[2];
-    REQUIRE(contents("again", byte, sizeof byte) == 0);
+    REQUIRE(interrupted_midway);
     training[11] = "--resume";
     REQUIRE(run(training) == 0 && alike("again", "whole"));
     passed("an interrupted fit leaves no process and resumes");

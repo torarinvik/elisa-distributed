@@ -1,6 +1,7 @@
 """Worker processes on this machine: start one program per rank, and wait until all have ended."""
 include "std:elisacore_processes.elisa"
 include "../command_line.elisa"
+include "../starter.elisa"
 
 error WorkerError:
     # The program is missing, or the system would not start another process.
@@ -39,8 +40,9 @@ module Workers:
             arguments: mutable darray[sview] = [program, WorkerOption, place[:].sview()]
             for text in shared |arguments|:
                 arguments <- arguments.push(text[:].sview())
-            unchanged: darray[EnvironmentChange] = []
-            wanted = ProcessCommand{arguments: arguments[:], changes: unchanged[:], output: "", errors: "", requests: StopRequests::usual()}
+            own: darray[u8] = CommandLine::digits([], Program::number().u64())
+            changes: EnvironmentChange[1] = [EnvironmentChange{name: Starter::VARIABLE, value: own[:].sview()}]
+            wanted = ProcessCommand{arguments: arguments[:], changes: changes[:], output: "", errors: "", requests: StopRequests::usual()}
             catch ChildProcesses::start(group, &wanted):
                 child: child
                 error _: raise WorkerError.Start

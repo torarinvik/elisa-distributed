@@ -1,0 +1,65 @@
+"""
+The program that started this process as one of several, and whether it is
+still there. It hands its own number down in the environment, so that a
+process which waits for others can tell that nobody will bring them any more.
+
+The starter need not be this process's parent: a shell or another wrapper may
+run between them. Such a process finds the starter by its number alone, so it
+does not notice while the number still belongs to someone: to the starter,
+until its own parent has asked how it ended, or to a later process that was
+given the same number. A direct child notices in any case, unless the starter
+went before it first looked and left it to another process than number 1.
+
+On Windows the system ends whatever a starter has started together with it, so
+nobody needs to ask there.
+"""
+include "std:collections.elisa"
+include "std:elisacore_program.elisa"
+include "./command_line.elisa"
+
+static if not ELISA_TARGET_OS_WINDOWS:
+    @link_name("getppid")
+    extern starter_parent() -> i32
+    @link_name("kill")
+    extern starter_signalled(number: i32, signal: i32) -> i32
+
+module Starter:
+    public:
+        # Holds the starter's number.
+        const VARIABLE: sview = "ELISA_GROUP_PARENT"
+
+        # The starter's number, or 0 where nobody named one, and whether it was this process's parent when that was looked up.
+        struct Origin:
+            number: i32
+            direct: bool
+
+        # The starter that the environment names.
+        def named() -> Origin can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            written: darray[u8] = Program::variable("ELISA_GROUP_PARENT")
+            catch CommandLine::count(written[:].sview(), 1, LARGEST_NUMBER):
+                number: origin_of(number.i32())
+                error _: origin_of(0)
+
+        static if ELISA_TARGET_OS_WINDOWS:
+            def gone(_: Origin) -> bool:
+                false
+        static else:
+            # Whether the starter has ended, be it before anybody asked. False where nobody named one.
+            def gone(starter: Origin) -> bool:
+                parent = starter_parent()
+                return false if starter.number == 0 or parent == starter.number
+                # A process whose parent has ended is left to process 1, or to another that takes in such processes.
+                starter.direct or parent == 1 or (starter_signalled(starter.number, 0) != 0 and SystemErrors::last_error() == NO_SUCH_PROCESS)
+
+    private:
+        static if ELISA_TARGET_OS_WINDOWS:
+            def origin_of(number: i32) -> Origin:
+                Origin{number: number, direct: false}
+        static else:
+            def origin_of(number: i32) -> Origin:
+                Origin{number: number, direct: starter_parent() == number}
+
+        # As many digits as `CommandLine::count` reads, which is more than any system's numbers have.
+        const LARGEST_NUMBER: u64 = 999999999
+        # ESRCH, the same on macOS, Linux and FreeBSD.
+        const NO_SUCH_PROCESS: i32 = 3
