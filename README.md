@@ -662,7 +662,7 @@ and talk, and what the transport does not do.
 | macOS | ARM64 | Tested: the whole test suite passes, over Unix-domain sockets and TCP, on the CPU and on Metal. Also tested in groups with Linux machines. |
 | macOS | x86-64 | Built by `make cross`; not run. |
 | Linux | ARM64 | The native libraries are tested in containers and virtual machines, with `make test-machines`; the Python library is not run. |
-| Linux | x86-64 | The native libraries are tested in an emulated virtual machine, in groups with ARM64 Linux and macOS; the Python library is not run. |
+| Linux | x86-64 | Tested on Ubuntu 24.04: the whole test suite passes, on the CPU and on CUDA. The native libraries are also tested in an emulated virtual machine, in groups with ARM64 Linux and macOS. |
 | FreeBSD | x86-64, ARM64 | Built by `make cross`; not run. |
 | Windows | ARM64 | The C tests pass on Windows 11: the transport with and without a secret, the launcher, populations, ridge training and training one network on the processor. Groups met over the loopback address alone. The Python package is not tested. |
 | Windows | x86-64 | The same, under the emulation of Windows 11 on ARM64; not run on an x86-64 processor. |
@@ -670,21 +670,22 @@ and talk, and what the transport does not do.
 
 | Device | State |
 | --- | --- |
-| CPU | Tested on an ARM64 Mac, alone and beside a Metal process in one group. |
+| CPU | Tested on an ARM64 Mac and an x86-64 Linux machine, alone and beside a Metal or CUDA process in one group. |
 | Metal | Tested: the core library's suite, and groups of Metal processes and of CPU and Metal processes. |
-| CUDA | The core library's `make cross` builds its kernels and its host library for Linux on x86-64 and ARM64; not run. |
+| CUDA | Tested on one GeForce RTX 4090 in the x86-64 Linux machine: the core library's suite, and groups of processes that share the card and of CPU and CUDA processes. Several cards are not tested. |
 | ROCm | The core library's `make cross` builds its kernels and its host library for Linux on x86-64 and ARM64; not run. |
 
-Only an ARM64 Mac with an Apple GPU was at hand. Windows 11 ran in a virtual
-machine on it, and the Linux machines were containers and virtual machines on it,
-each with its own network address, so groups of separate computers, real networks
-between them, and every other system and device are untested. The transport's code
-for each system differs
+An ARM64 Mac with an Apple GPU and a rented x86-64 Linux machine with an NVIDIA
+GPU were at hand, never in one group. Windows 11 and the machines of
+`make test-machines` were containers and virtual machines on the Mac, each with
+its own network address, so groups of separate computers, real networks between
+them, and every other system and device are untested. The transport's code for
+each system differs
 in a few numbers and in Windows' socket calls, all in
 `src/native/platform.elisa` and `src/native/system_errors.elisa`, so a
 failure on an untested system will most likely show there. The transport
-sees only bytes in host memory, whatever the device, so a CUDA or ROCm
-process joins a group as a CPU or Metal process does.
+sees only bytes in host memory, whatever the device, so a ROCm process
+joins a group as the others do.
 
 ## Test
 
@@ -707,7 +708,7 @@ kills and replaces machines. `make test` runs every other test:
 - `tests/population/` trains one population in a single process and the
   same population on 1, 2 and 3 processes, then compares losses, histories,
   chosen epochs, predictions and saved files byte for byte. One test runs a
-  group whose processes train on different devices, the CPU and Metal.
+  group whose processes train on different devices, the CPU and a GPU.
 - `tests/data_parallel/` trains one network on 1, 2 and 4 processes and
   checks every block's loss against one process trained on the whole
   batch, checks that repeated runs give the same bits, and resumes a saved

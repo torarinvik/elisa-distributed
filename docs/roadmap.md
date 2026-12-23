@@ -62,12 +62,13 @@ cannot talk to each other directly.
 
 ## Next: test the untested platforms
 
-`make test-machines` runs the native libraries on Linux, in containers, and the
-C tests have run on Windows 11. The FreeBSD builds of the transport are
+The whole test suite passes on x86-64 Linux, on the CPU and on one NVIDIA GPU.
+`make test-machines` runs the native libraries on ARM64 Linux, in containers, and
+the C tests have run on Windows 11. The FreeBSD builds of the transport are
 cross-compiled on every change but have not run yet; the README's
 [Platforms](../README.md#platforms) section lists each platform's state. The next
-steps are the whole test suite on Linux, the Python package on Windows, and
-groups of separate computers on a real network.
+steps are the Python package on Windows, several GPUs in one machine, and groups
+of separate computers on a real network.
 
 ## Later: local updates
 
