@@ -65,4 +65,4 @@ module Faults:
             SecretMissing
             SecretUnexpected
             # The system gave no random bytes to tell connections apart by.
-            NoRandomness(number: i32)
+            NoRandomness

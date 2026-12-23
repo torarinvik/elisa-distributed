@@ -390,7 +390,6 @@ further ones as shared libraries.
 | `address.elisa` | Reading a dotted IPv4 address. |
 | `hosts.elisa` | Looking up a machine's name. |
 | `authentication.elisa` | The proofs that a process knows the group's secret. |
-| `randomness.elisa` | Random bytes from the system. |
 | `refusals.elisa` | Why rank 0 turns a process away, as it is sent. |
 | `liveness.elisa` | Noticing a machine that is gone, and delivering the last message on closing. |
 | `faults.elisa` | The error set of everything that can go wrong. |

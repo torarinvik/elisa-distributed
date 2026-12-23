@@ -48,7 +48,7 @@ module Messages:
                 Faults::Fault.WrongSecret(peer): append(message, with_peer(message, start, peer), " does not know the group's secret")
                 Faults::Fault.SecretMissing: append(message, start, "one process was given no secret, while the other has the group's; give every process the same")
                 Faults::Fault.SecretUnexpected: append(message, start, "one process was given a secret, while the other has none; give every process the same")
-                Faults::Fault.NoRandomness(number): with_system(message, append(message, start, "the system gave no random bytes"), number)
+                Faults::Fault.NoRandomness: append(message, start, "the system gave no random bytes")
 
         # "only F of the E other processes connected ...".
         def arrivals(message: mutable view[u8], start: usize, expected: u64, found: u64) -> usize:

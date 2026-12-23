@@ -11,7 +11,7 @@ NATIVE_SOURCES := $(filter-out src/native/ridge.elisa src/native/ridge_train.eli
 # Python loads the transport with ctypes: a .dylib on macOS, a .dll on Windows and a .so elsewhere.
 ifeq ($(OS),Windows_NT)
   EXTENSION := .dll
-  SYSTEM_LIBRARIES := -lws2_32
+  SYSTEM_LIBRARIES := -lws2_32 -lbcrypt
   EXECUTABLE := .exe
 else ifeq ($(shell uname -s),Darwin)
   EXTENSION := .dylib

@@ -58,7 +58,7 @@ module Refusals:
                 Faults::Fault.WrongGroupSize(_, _): false
                 Faults::Fault.RankOutOfRange(_, _): false
                 Faults::Fault.WrongVersion(_, _): proven
-                Faults::Fault.NoRandomness(_): false
+                Faults::Fault.NoRandomness: false
                 Faults::Fault.Withdrawn: false
                 _: true
 
