@@ -1,10 +1,13 @@
 """One network trained by every process of a group, each on its share of every batch."""
+from __future__ import annotations
+
 from array import array
 import hashlib
 import json
 from operator import index
 import os
 from pathlib import Path
+from typing import TYPE_CHECKING, Final
 
 from elisa_learn import MultilayerGLE, available_devices
 from elisa_learn._layers import _sequence_buffer
@@ -14,12 +17,28 @@ from . import _shared_blocks
 from ._group import GroupError
 from ._shards import shard_bounds
 
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable, Mapping, Sequence
+    from typing import Literal, SupportsIndex
+
+    from elisa_learn import BlockPause
+    from typing_extensions import Self, TypeGuard, Unpack
+
+    from ._group import ProcessGroup
+    from ._types import (BatchArray, BlockSettings, Checkpoint, EvaluationSettings, FilePath, Frame, Frames, LayerState,
+                         NetworkOptions, Packed)
+
+    # What the library takes for a call: how it trains, the packed inputs and targets, and the number of steps.
+    Prepared = tuple[tuple[_shared_blocks._Rule, _shared_blocks._Curvature, int], Packed, Packed, int]
+
 # The parts of a layer's checkpoint that hold one row per sample of the batch, and what each row is as wide as.
-_PER_SAMPLE = {"soma": "outputs", "error_state": "outputs", "rates": "outputs", "errors": "outputs",
-               "error_slope": "outputs", "feedback": "inputs"}
+_PER_SAMPLE: Final[dict[Literal["soma", "error_state", "rates", "errors", "error_slope", "feedback"],
+                        Literal["inputs", "outputs"]]] = {
+    "soma": "outputs", "error_state": "outputs", "rates": "outputs", "errors": "outputs", "error_slope": "outputs",
+    "feedback": "inputs"}
 
 
-def samples_of(batch, size, rank):
+def samples_of(batch: SupportsIndex, size: SupportsIndex, rank: SupportsIndex) -> range:
     """The samples of every batch that process `rank` of `size` trains on, as a range of their positions: a run of
     neighbouring samples, the first `batch % size` processes taking one more."""
     batch, size = index(batch), index(size)
@@ -29,38 +48,45 @@ def samples_of(batch, size, rank):
     return shard_bounds(batch, size, rank)
 
 
-def _rows_of(checkpoint, samples):
+def _rows_of(checkpoint: Checkpoint, samples: range) -> Checkpoint:
     """`checkpoint`, of a network for a whole batch, cut down to the samples `samples` of that batch."""
-    layers = []
+    layers: list[LayerState] = []
     for layer in checkpoint["layers"]:
-        part = dict(layer, batch=len(samples))
+        part: LayerState = {**layer, "batch": len(samples)}
         for name, width in _PER_SAMPLE.items():
-            if layer.get(name):
-                part[name] = list(layer[name][samples.start * layer[width]:samples.stop * layer[width]])
+            if rows := layer.get(name):
+                part[name] = list(rows[samples.start * layer[width]:samples.stop * layer[width]])
         layers.append(part)
-    return dict(checkpoint, layers=layers)
+    return {**checkpoint, "layers": layers}
 
 
-def _joined(checkpoints):
+def _joined(checkpoints: Sequence[Checkpoint]) -> Checkpoint:
     """One checkpoint of the whole batch from the checkpoints of its shares, given in the order of their samples."""
-    layers = []
+    layers: list[LayerState] = []
     for position, layer in enumerate(checkpoints[0]["layers"]):
         parts = [checkpoint["layers"][position] for checkpoint in checkpoints]
-        whole = dict(layer, batch=sum(part["batch"] for part in parts))
+        whole: LayerState = {**layer, "batch": sum(part["batch"] for part in parts)}
         for name in _PER_SAMPLE:
             if layer.get(name):
-                whole[name] = [value for part in parts for value in part[name]]
+                whole[name] = [value for part in parts
+                               for value in part[name]]  # type: ignore[typeddict-item]  # each share has what the first has
         layers.append(whole)
-    return dict(checkpoints[0], layers=layers)
+    return {**checkpoints[0], "layers": layers}
 
 
-def _chosen(device):
+def _chosen(device: str) -> str:
     """The device a name picks: for "auto" the first GPU that can train here, or else the processor."""
     return next((name for name in available_devices() if name != "cpu"), "cpu") if device == "auto" else device
 
 
-def _fingerprint(checkpoint):
+def _fingerprint(checkpoint: Checkpoint) -> str:
     return hashlib.sha256(json.dumps(checkpoint, sort_keys=True).encode()).hexdigest()
+
+
+def _is_batch_array(values: Frames) -> TypeGuard[BatchArray]:
+    """Whether `values` is one array of frames that can be cut along its samples, which a memoryview cannot."""
+    shape = getattr(values, "shape", None)
+    return shape is not None and len(shape) == 3 and not isinstance(values, memoryview)
 
 
 class DataParallelNetwork:
@@ -89,7 +115,8 @@ class DataParallelNetwork:
     threads.
     """
 
-    def __init__(self, network, *, group, device=None, threads=1):
+    def __init__(self, network: MultilayerGLE, *, group: ProcessGroup, device: str | None = None,
+                 threads: int = 1) -> None:
         """Train `network`, a MultilayerGLE whose batch is the whole batch, on every process of `group`. Every
         process passes the same network, for example one built from the same seed, and trains its share of it on
         `device`, the network's own by default."""
@@ -110,56 +137,61 @@ class DataParallelNetwork:
                              f"chose the processor")
         self._local = MultilayerGLE.from_state_dict(_rows_of(checkpoint, self._samples),
                                                     device=device)
-        self._shared = _shared_blocks.SharedBlocks(group, self._local, self._batch, self._samples, threads)
+        self._shared = _shared_blocks.SharedBlocks(
+            group, self._local, self._batch,  # type: ignore[arg-type]  # Learn's stub declares the network anew
+            self._samples, threads)
 
     @classmethod
-    def from_widths(cls, batch, widths, *, group, seed=0, device="cpu", threads=1, **options):
+    def from_widths(cls, batch: SupportsIndex, widths: Iterable[SupportsIndex], *, group: ProcessGroup, seed: int = 0,
+                    device: str = "cpu", threads: int = 1, **options: Unpack[NetworkOptions]) -> Self:
         """A network built as `MultilayerGLE.from_widths(batch, widths, seed=seed, **options)` builds it, for a
         whole batch of `batch` samples, trained on `device` with up to `threads` threads."""
         return cls(MultilayerGLE.from_widths(batch, widths, seed=seed, **options), group=group, device=device,
                    threads=threads)
 
     @classmethod
-    def from_state_dict(cls, checkpoint, *, group, device="cpu", threads=1):
+    def from_state_dict(cls, checkpoint: Checkpoint, *, group: ProcessGroup, device: str = "cpu",
+                        threads: int = 1) -> Self:
         """The network a whole-batch checkpoint holds, as `MultilayerGLE.state_dict` or `state_dict` gives it.
         The batch it was saved with is the whole batch, however many processes share it now."""
         return cls(MultilayerGLE.from_state_dict(checkpoint), group=group, device=device, threads=threads)
 
     @classmethod
-    def load(cls, path, *, group, device="cpu", threads=1):
+    def load(cls, path: FilePath, *, group: ProcessGroup, device: str = "cpu", threads: int = 1) -> Self:
         """The network a file that `save` or `MultilayerGLE.save` wrote holds. Rank 0 reads it and sends it to the
         others, so only rank 0 needs to see the file."""
         text = Path(path).read_bytes() if group.is_root else None
         return cls.from_state_dict(json.loads(group.broadcast_bytes(text)), group=group, device=device, threads=threads)
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return (f"DataParallelNetwork(batch={self._batch}, samples={self._samples.start}..{self._samples.stop - 1}, "
                 f"rank={self._group.rank}, device={self.device!r})")
 
     @property
-    def group(self):
+    def group(self) -> ProcessGroup:
         return self._group
 
     @property
-    def local(self):
+    def local(self) -> MultilayerGLE:
         """This process's share of the network: a MultilayerGLE for its samples alone."""
         return self._local
 
     @property
-    def samples(self):
+    def samples(self) -> range:
         """The positions, in every batch, of the samples this process trains on."""
         return self._samples
 
     @property
-    def batch(self):
+    def batch(self) -> int:
         """How many samples a whole batch holds."""
         return self._batch
 
     @property
-    def device(self):
+    def device(self) -> str:
         return self._local.device
 
-    def train_blocks(self, inputs, targets, *, before_step=None, cancelled=None, **settings):
+    def train_blocks(self, inputs: Frames, targets: Frames, *, before_step: Callable[[BlockPause], None] | None = None,
+                     cancelled: Cancellation | None = None, **settings: Unpack[BlockSettings]) -> float:
         """Train with exact credit over blocks, as `MultilayerGLE.train_blocks` does, and return the whole batch's
         loss.
 
@@ -190,12 +222,12 @@ class DataParallelNetwork:
         ways = _shared_blocks.ways(self._group, way)
         if _shared_blocks.UNABLE in ways:
             raise self._unable(way, ways, before_step, mistake)
-        if _shared_blocks.PYTHON not in ways:
+        if prepared is not None and _shared_blocks.PYTHON not in ways:
             return self._shared.train(*prepared, cancelled=Cancellation() if cancelled is None else cancelled)
         if cancelled is not None:
             raise ValueError("cancelled needs the library to take the blocks on every process")
 
-        def paused(pause):
+        def paused(pause: BlockPause) -> None:
             self._exchanged(pause)
             if before_step is not None:
                 before_step(pause)
@@ -206,7 +238,8 @@ class DataParallelNetwork:
                                         first_sample=self._samples.start, whole_batch=self._batch,
                                         before_step=hook, **settings)
 
-    def _prepared(self, inputs, targets, settings):
+    def _prepared(self, inputs: Frames, targets: Frames, settings: Mapping[str, object]
+                  ) -> tuple[Prepared | None, Exception | None]:
         """What the library takes for a call, or None, and the mistake that kept this process from it, or None. What
         the library takes is how, both kinds of frames and the number of steps."""
         if not _shared_blocks.available():
@@ -221,7 +254,8 @@ class DataParallelNetwork:
             return None, mistake
         return (None if how is None else (how, frames[0], wanted[0], frames[1])), None
 
-    def _unable(self, way, ways, before_step, mistake):
+    def _unable(self, way: bytes, ways: list[bytes], before_step: Callable[[BlockPause], None] | None,
+                mistake: Exception | None) -> Exception:
         """Why a process on the processor cannot take a call, for this process to raise."""
         if way != _shared_blocks.UNABLE:
             ranks = [rank for rank, found in enumerate(ways) if found == _shared_blocks.UNABLE]
@@ -230,15 +264,16 @@ class DataParallelNetwork:
             return ValueError("before_step pauses the blocks of a GPU; the processor's run in the library")
         return mistake or TypeError("train_blocks was given settings that it does not know, or lacks some that it needs")
 
-    def _frames(self, values, name):
+    def _frames(self, values: Frames, name: Literal["inputs", "targets"]
+                ) -> tuple[Packed, int, int]:
         """`values` packed, how many frames they are and how many samples each has: the whole batch's or this
         process's."""
-        layers = self._local._layers
+        layers = self._local._layers  # type: ignore[attr-defined]  # not in Learn's stub
         width = layers[0].inputs if name == "inputs" else layers[-1].outputs
         shape = getattr(values, "shape", None)
         if shape is None or len(shape) != 3:
-            values = list(values)
-            samples = len(values[0]) if values else 0
+            steps: list[Frame] = list(values)  # type: ignore[arg-type]  # numbers of a flat memoryview have no len()
+            values, samples = steps, len(steps[0]) if steps else 0
         else:
             samples = shape[1]
         if samples not in (self._batch, len(self._samples)):
@@ -246,54 +281,54 @@ class DataParallelNetwork:
         packed = _sequence_buffer(values, samples, width, name, borrow=True)
         return packed, len(packed) // (samples * width), samples
 
-    def evaluate(self, inputs, targets, **settings):
+    def evaluate(self, inputs: Frames, targets: Frames, **settings: Unpack[EvaluationSettings]) -> float:
         """The whole batch's loss with learning off, as `MultilayerGLE.evaluate` gives it."""
         loss = self._local.evaluate(self._share(inputs, "inputs"), self._share(targets, "targets"), **settings)
         return self._group.all_reduce_sum([loss * len(self._samples)])[0] / self._batch
 
-    def reset_state(self):
+    def reset_state(self) -> None:
         """Start a new trajectory on every sample, keeping the parameters."""
         self._local.reset_state()
 
-    def set_eta_scale(self, layer, scale):
+    def set_eta_scale(self, layer: SupportsIndex, scale: float) -> None:
         """Scale layer `layer`'s learning rate from now on, as `MultilayerGLE.set_eta_scale` does; every process
         must scale alike."""
         self._local.set_eta_scale(layer, scale)
 
-    def state_dict(self):
+    def state_dict(self) -> Checkpoint:
         """The whole network's checkpoint, as `MultilayerGLE.state_dict` gives it for the whole batch, with every
         sample's state in batch order, on every process."""
         return _joined(self._group.all_gather_objects(self._local.state_dict()))
 
-    def network(self, *, device="cpu"):
+    def network(self, *, device: str = "cpu") -> MultilayerGLE:
         """The whole network as one MultilayerGLE for the whole batch, on every process."""
         return MultilayerGLE.from_state_dict(self.state_dict(), device=device)
 
-    def save(self, path):
+    def save(self, path: FilePath) -> None:
         """Write the whole network's checkpoint to `path` as `MultilayerGLE.save` writes it, so that either class
         loads the file, on any number of processes. Rank 0 writes it, replacing the file only once it is complete;
         every process returns once it is written."""
         gathered = self._group.gather_objects(self._local.state_dict())
-        if self._group.is_root:
+        if gathered is not None:
             target = Path(path)
             partial = target.with_name(target.name + ".partial")
             partial.write_text(json.dumps(_joined(gathered), allow_nan=False))
             os.replace(partial, target)
         self._group.barrier()
 
-    def checkpoint(self, path):
+    def checkpoint(self, path: FilePath) -> None:
         """Write everything the training carries from call to call to `path`: with the network its moments, its
         curvature and what the calibrated boundary has learned. Rank 0 writes the file, and every process returns
         once it is there. A C program can go on from it with `elisa_blocks_resume`."""
         self._shared.save(path)
 
-    def resume(self, path):
+    def resume(self, path: FilePath) -> None:
         """Go on from a file that `checkpoint` wrote for a network of these layers and this batch, on any number of
         processes. Only rank 0 needs to see the file. With as many processes as before, training gives the same bits
         as if it had not stopped, unless the curvature needed more than the device's precision."""
         self._shared.resume(path)
 
-    def _exchanged(self, pause):
+    def _exchanged(self, pause: BlockPause) -> None:
         """Make the block paused as `pause` hold the whole batch's sums in place of this process's.
 
         Each process's gradient and loss are means over its own samples, so
@@ -313,20 +348,20 @@ class DataParallelNetwork:
             pause.set_calibration(calibration)
         pause.losses = [loss]
 
-    def _share(self, values, name):
+    def _share(self, values: Frames, name: Literal["inputs", "targets"]) -> Frames:
         """This process's samples of every frame of `values`, which holds frames of the whole batch or of this
         process's samples alone."""
         if self._group.size == 1:
             return values
         start, stop = self._samples.start, self._samples.stop
-        shape = getattr(values, "shape", None)
-        if shape is not None and len(shape) == 3 and not isinstance(values, memoryview):
-            if shape[1] == self._batch:
+        if _is_batch_array(values):
+            if values.shape[1] == self._batch:
                 return values[:, start:stop].copy()
-            if shape[1] == len(self._samples):
+            if values.shape[1] == len(self._samples):
                 return values
         else:
-            frames = values.tolist() if isinstance(values, memoryview) else list(values)
+            frames: list[Frame] = (values.tolist()  # type: ignore[assignment]  # nested, as the view has three dimensions
+                                   if isinstance(values, memoryview) else list(values))
             if all(len(frame) == self._batch for frame in frames):
                 return [frame[start:stop] for frame in frames]
             if all(len(frame) == len(self._samples) for frame in frames):

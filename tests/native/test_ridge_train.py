@@ -1,5 +1,7 @@
 """The native trainer: agreement with Python's fit, lost workers, interruption and refusal. Run `make test-native`."""
 
+from __future__ import annotations
+
 import os
 import signal
 import struct
@@ -38,7 +40,7 @@ def write_rows(path: Path, width: int, outputs: int, rows: int) -> None:
             file.write(cycle[row % len(cycle)])
 
 
-def read_rows(path: Path) -> tuple[int, int, int, array, array]:
+def read_rows(path: Path) -> tuple[int, int, int, array[float], array[float]]:
     data = path.read_bytes()
     width, outputs, rows = struct.unpack_from("<3Q", data, 8)
     values = array("d", data[32:])
@@ -57,7 +59,7 @@ def python_worker(path: str, output: str) -> None:
         first = group.rank * share + min(group.rank, extra)
         last = first + share + (group.rank < extra)
 
-        def teach(upper: array, targets: array) -> None:
+        def teach(upper: array[float], targets: array[float]) -> None:
             if last > first:
                 _ridge.update(upper, targets, width, features[first * width:last * width],
                               responses[first * outputs:last * outputs])

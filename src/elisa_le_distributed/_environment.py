@@ -4,9 +4,10 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Final
 
 # The port rank 0 listens on when the environment names none, the one PyTorch's launchers use too.
-DEFAULT_PORT = 29500
+DEFAULT_PORT: Final = 29500
 
 
 @dataclass(frozen=True)
@@ -20,7 +21,7 @@ class Placement:
     port: int
 
 
-def placement_from_environment(environment=None):
+def placement_from_environment(environment: Mapping[str, str] | None = None) -> Placement:
     """The placement that RANK, WORLD_SIZE, LOCAL_RANK, MASTER_ADDR and MASTER_PORT describe.
 
     These are the variables `python -m elisa_le_distributed.launch`, PyTorch's
@@ -47,7 +48,7 @@ def placement_from_environment(environment=None):
                      port=_number(environment, "MASTER_PORT", DEFAULT_PORT))
 
 
-def device_from_environment(default="cpu", environment=None):
+def device_from_environment(default: str = "cpu", environment: Mapping[str, str] | None = None) -> str:
     """The device this process trains on: the one ELISA_DEVICE names, which `launch --devices` sets for each
     process, or `default` where it is unset. A group's processes may each train on a device of their own."""
     environment = os.environ if environment is None else environment
@@ -64,9 +65,9 @@ def listens_everywhere(environment: Mapping[str, str] | None = None) -> bool:
     return bool(_number(os.environ if environment is None else environment, "ELISA_GROUP_EVERYWHERE", 0))
 
 
-def _number(environment, name, default=None):
-    """The whole number the variable `name` holds, or `default` where it is unset."""
-    if name not in environment:
+def _number(environment: Mapping[str, str], name: str, default: int | None = None) -> int:
+    """The whole number the variable `name` holds, or `default` where it is unset. Without a default it must be set."""
+    if default is not None and name not in environment:
         return default
     try:
         return int(environment[name])

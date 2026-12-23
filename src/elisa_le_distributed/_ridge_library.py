@@ -17,13 +17,16 @@ from ctypes import (
     create_string_buffer,
 )
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Final
 
 from ._group import _MESSAGE_BYTES, GroupError
 from ._transport import VIEW, checked, library_path
 
 if TYPE_CHECKING:
+    from ctypes import CDLL, Array, c_char
+
     from ._group import ProcessGroup
+    from ._types import FilePath
 
 PROBE: Final = CFUNCTYPE(c_int32)
 # What a probe answers where it cannot tell whether to withdraw.
@@ -51,7 +54,7 @@ class Place(Structure):
 
 
 @lru_cache(maxsize=1)
-def _library() -> Any:
+def _library() -> CDLL:
     try:
         library = checked(library_path("_ridge_fit"), "make ridge")
     except OSError as error:
@@ -71,7 +74,7 @@ def _library() -> Any:
     return library
 
 
-def begin(group: ProcessGroup, upper: array, targets: array, width: int, identity: bytes, probe: int | None
+def begin(group: ProcessGroup, upper: array[float], targets: array[float], width: int, identity: bytes, probe: int | None
           ) -> tuple[int, int]:
     """The status, and whether any process may withdraw. The arrays end as this process's share of the prior."""
     watched, message = c_uint32(), create_string_buffer(_MESSAGE_BYTES)
@@ -81,8 +84,8 @@ def begin(group: ProcessGroup, upper: array, targets: array, width: int, identit
     return _joined(group, status, message), watched.value
 
 
-def finish(group: ProcessGroup, upper: array, targets: array, weights: array, width: int, done: bool, route: int,
-           probe: int | None, watched: int, clock: int) -> tuple[int, list[int]]:
+def finish(group: ProcessGroup, upper: array[float], targets: array[float], weights: array[float], width: int, done: bool,
+           route: int, probe: int | None, watched: int, clock: int) -> tuple[int, list[int]]:
     """The status and the merges' times. Rank 0's arrays end as the whole, solved."""
     message = create_string_buffer(_MESSAGE_BYTES)
     times = (c_uint64 * _library().elisa_ridge_times(group.size))()
@@ -92,21 +95,21 @@ def finish(group: ProcessGroup, upper: array, targets: array, weights: array, wi
     return _joined(group, status, message), list(times)
 
 
-def _joined(group: ProcessGroup, status: int, message: Any) -> int:
+def _joined(group: ProcessGroup, status: int, message: Array[c_char]) -> int:
     if status == PARTED:
         raise GroupError(group._described(message))
     return status
 
 
-def train(rows: str | os.PathLike[str], checkpoint: str | os.PathLike[str], penalty: float, processes: int, save_every: int, retries: int, timeout: int,
-          resume: bool, cancelled: Any) -> tuple[int, int]:
+def train(rows: FilePath, checkpoint: FilePath, penalty: float, processes: int, save_every: int, retries: int, timeout: int,
+          resume: bool, cancelled: object) -> tuple[int, int]:
     """The status, and how often a process was lost."""
     lost = c_uint32()
     job = Job(os.fsencode(rows), os.fsencode(checkpoint), penalty, save_every, processes, retries, timeout, resume)
     return _library().elisa_ridge_train(byref(job), byref(lost), cancelled), lost.value
 
 
-def train_across(job: Job, place: Place, cancelled: Any) -> tuple[int, int, str]:
+def train_across(job: Job, place: Place, cancelled: object) -> tuple[int, int, str]:
     """The status, how often the machines lost each other or could not meet, and why they last did."""
     lost, message = c_uint32(), create_string_buffer(_MESSAGE_BYTES)
     status = _library().elisa_ridge_train_across(byref(job), byref(place), byref(lost), cancelled, message, _MESSAGE_BYTES)

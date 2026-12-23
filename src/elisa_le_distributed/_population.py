@@ -1,9 +1,12 @@
 """A population of independent networks shared out among the processes of a group."""
+from __future__ import annotations
+
 from array import array
 import json
 from operator import index
 import os
 from pathlib import Path
+from typing import TYPE_CHECKING, TypeVar, overload
 
 from elisa_learn import DeviceChunk, GLEPopulation, MultilayerGLE, PopulationFitting
 from elisa_learn._workflow import _fit_history
@@ -11,8 +14,26 @@ from elisa_learn._workflow import _fit_history
 from ._shards import shard_bounds
 from ._shared_fit import taken_together
 
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable, Mapping, Sequence
+    from typing import SupportsIndex
 
-def _doubles(data):
+    from elisa_learn import FitHistory
+    from elisa_learn.networks._dense_network import Fitted
+    from typing_extensions import Buffer, Self, Unpack
+
+    from ._group import ProcessGroup
+    from ._types import (Checkpoint, EvaluationSettings, FilePath, FitSettings, NetworkOptions, PopulationBlockSettings,
+                         PopulationFrames, PopulationMetrics, PopulationSequences, SequenceSettings,
+                         TrainingSettings)
+
+    # Every network's inputs and targets.
+    Lessons = tuple[PopulationFrames, PopulationFrames]
+
+_Entry = TypeVar("_Entry")
+
+
+def _doubles(data: bytes) -> array[float]:
     values = array("d")
     values.frombytes(data)
     return values
@@ -41,7 +62,8 @@ class DistributedPopulation(PopulationFitting):
     them exchange something.
     """
 
-    def __init__(self, networks, *, group, count, device="cpu"):
+    def __init__(self, networks: Iterable[MultilayerGLE], *, group: ProcessGroup, count: SupportsIndex,
+                 device: str = "cpu") -> None:
         """`networks` are the CPU MultilayerGLEs of this process: those `shard_bounds(count, group.size,
         group.rank)` names of a population of `count`. Every process of `group` constructs its share
         together."""
@@ -56,20 +78,21 @@ class DistributedPopulation(PopulationFitting):
             raise ValueError("every process must build its share of one population, with the same number of networks, "
                              f"batch size and layer widths; the processes described {described}")
 
-    def _adopt(self, local, group, owned, count):
+    def _adopt(self, local: GLEPopulation, group: ProcessGroup, owned: range, count: int) -> None:
         """Take `local`, this process's networks `owned` of a population of `count`, as this population's share."""
         self._local, self._group, self._networks, self._count = local, group, owned, count
-        self._shape = local._shape
+        self._shape: tuple[tuple[int, int, int], ...] = local._shape  # type: ignore[attr-defined]  # not in Learn's stub
 
     @classmethod
-    def _of(cls, local, group, count):
+    def _of(cls, local: GLEPopulation, group: ProcessGroup, count: int) -> Self:
         """A population whose share on this process is `local`, whose shape the processes have agreed on already."""
         population = cls.__new__(cls)
         population._adopt(local, group, shard_bounds(count, group.size, group.rank), count)
         return population
 
     @classmethod
-    def from_widths(cls, count, batch, widths, *, group, seed=0, device="cpu", **options):
+    def from_widths(cls, count: SupportsIndex, batch: SupportsIndex, widths: Iterable[SupportsIndex], *,
+                    group: ProcessGroup, seed: int = 0, device: str = "cpu", **options: Unpack[NetworkOptions]) -> Self:
         """`count` networks built as `GLEPopulation.from_widths` builds them, network `n` from seed
         `seed + n * layers` on, each process building only its own."""
         count, widths = index(count), list(widths)
@@ -79,7 +102,7 @@ class DistributedPopulation(PopulationFitting):
                     for network in owned), group=group, count=count, device=device)
 
     @classmethod
-    def from_state_dicts(cls, checkpoints, *, group, device="cpu"):
+    def from_state_dicts(cls, checkpoints: Iterable[Checkpoint], *, group: ProcessGroup, device: str = "cpu") -> Self:
         """A population from every network's checkpoint, as `GLEPopulation.state_dicts` gives them; each process
         takes its own."""
         checkpoints = list(checkpoints)
@@ -88,7 +111,7 @@ class DistributedPopulation(PopulationFitting):
                    count=len(checkpoints), device=device)
 
     @classmethod
-    def load(cls, path, *, group, device="cpu"):
+    def load(cls, path: FilePath, *, group: ProcessGroup, device: str = "cpu") -> Self:
         """A population from a file that `save` or `GLEPopulation.save` wrote. Rank 0 reads it and sends it to the
         others, so only rank 0 needs to see the file."""
         text = Path(path).read_bytes() if group.is_root else None
@@ -97,49 +120,52 @@ class DistributedPopulation(PopulationFitting):
             raise ValueError(f"{path} does not hold a population that GLEPopulation.save wrote")
         return cls.from_state_dicts(saved["networks"], group=group, device=device)
 
-    def __len__(self):
+    def __len__(self) -> int:
         return self._count
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         widths = (self._shape[0][1], *(outputs for _, _, outputs in self._shape))
         return (f"DistributedPopulation(networks={self._count}, batch={self._shape[0][0]}, widths={widths}, "
                 f"rank={self._group.rank}, owned={self._networks.start}..{self._networks.stop - 1}, "
                 f"device={self.device!r})")
 
     @property
-    def group(self):
+    def group(self) -> ProcessGroup:
         return self._group
 
     @property
-    def local(self):
+    def local(self) -> GLEPopulation:
         """This process's networks, as the GLEPopulation that trains them."""
         return self._local
 
     @property
-    def networks(self):
+    def networks(self) -> range:
         """The positions, in the whole population, of the networks this process trains."""
         return self._networks
 
     @property
-    def device(self):
+    def device(self) -> str:
         return self._local.device
 
     @property
-    def device_metrics(self):
+    def device_metrics(self) -> PopulationMetrics | None:
         """This process's GPU time and device memory for its last chunk, or None on the CPU."""
         return self._local.device_metrics
 
-    def train(self, inputs, targets, **settings):
+    def train(self, inputs: PopulationFrames | DeviceChunk, targets: PopulationFrames | DeviceChunk,
+              **settings: Unpack[TrainingSettings]) -> tuple[float, ...]:
         """Train every network on its own chunk and return every network's loss, as `GLEPopulation.train` does."""
         return self._gathered(self._local.train(self._own(inputs, "inputs"), self._own(targets, "targets"), **settings))
 
-    def train_blocks(self, inputs, targets, **settings):
+    def train_blocks(self, inputs: PopulationFrames, targets: PopulationFrames,
+                     **settings: Unpack[PopulationBlockSettings]) -> tuple[float, ...]:
         """Train every network with exact credit over blocks and return every network's loss, as
         `GLEPopulation.train_blocks` does, on a GPU."""
         return self._gathered(self._local.train_blocks(self._own(inputs, "inputs"), self._own(targets, "targets"),
                                                        **settings))
 
-    def train_sequences(self, inputs, targets, **settings):
+    def train_sequences(self, inputs: PopulationSequences, targets: PopulationSequences,
+                        **settings: Unpack[SequenceSettings]) -> tuple[tuple[float, ...], ...]:
         """Train every network on its own sequences and return, for each sequence, every network's loss, as
         `GLEPopulation.train_sequences` does, on a GPU."""
         local = self._local.train_sequences(self._own(inputs, "inputs"), self._own(targets, "targets"), **settings)
@@ -149,22 +175,24 @@ class DistributedPopulation(PopulationFitting):
         return tuple(tuple(loss for part, width in zip(parts, widths) for loss in part[turn * width:(turn + 1) * width])
                      for turn in range(len(local)))
 
-    def to_device(self, inputs, targets):
+    def to_device(self, inputs: PopulationFrames, targets: PopulationFrames) -> tuple[DeviceChunk, DeviceChunk]:
         """This process's networks' inputs and targets kept on its device, as `GLEPopulation.to_device` keeps them,
         for `train`."""
         return self._local.to_device(self._own(inputs, "inputs"), self._own(targets, "targets"))
 
-    def evaluate(self, inputs, targets, **settings):
+    def evaluate(self, inputs: PopulationFrames, targets: PopulationFrames,
+                 **settings: Unpack[EvaluationSettings]) -> tuple[float, ...]:
         """Every network's loss with learning off, as `GLEPopulation.evaluate` gives it."""
         return self._gathered(self._local.evaluate(self._own(inputs, "inputs"), self._own(targets, "targets"),
                                                    **settings))
 
-    def predict(self, inputs, **settings):
+    def predict(self, inputs: PopulationFrames, **settings: Unpack[EvaluationSettings]) -> list[memoryview]:
         """The output rates of this process's networks, one view per network, as `GLEPopulation.predict` gives
         them. They stay on this process: rates are large, and a score needs only its own networks'."""
         return self._local.predict(self._own(inputs, "inputs"), **settings)
 
-    def fit(self, inputs, targets, *, verbose=False, **options):
+    def fit(self, inputs: PopulationFrames, targets: PopulationFrames, *, verbose: bool = False,
+            **options: Unpack[FitSettings]) -> FitHistory[tuple[float, ...]]:
         """Train every network for several passes, as `GLEPopulation.fit` does, and return every network's losses.
 
         Every process takes the same decisions, since they all see every
@@ -175,23 +203,24 @@ class DistributedPopulation(PopulationFitting):
         share them. A `callback` sees every network's losses and must decide
         alike on every process.
         """
-        return super().fit(inputs, targets, verbose=verbose, **options)
+        return super().fit(inputs, targets, verbose=verbose,
+                           **options)  # type: ignore[arg-type]  # `score` is called with this population alone
 
-    def reset_state(self):
+    def reset_state(self) -> None:
         """Start a new trajectory on every network, keeping the weights and biases."""
         self._local.reset_state()
 
-    def set_eta_scale(self, layer, scale):
+    def set_eta_scale(self, layer: SupportsIndex, scale: float) -> None:
         """Scale layer `layer`'s learning rate in every network from now on, as `GLEPopulation.set_eta_scale`
         does."""
         self._local.set_eta_scale(layer, scale)
 
-    def copy(self, *, device=None):
+    def copy(self, *, device: str | None = None) -> Self:
         """An independent population with the same parameters and state, shared out alike, on `device` or this
         one's."""
         return type(self)._of(self._local.copy(device=device), self._group, self._count)
 
-    def network(self, position, *, device="cpu"):
+    def network(self, position: SupportsIndex, *, device: str = "cpu") -> MultilayerGLE:
         """Network `position` of the whole population, as a MultilayerGLE on every process. The process that trains
         it sends it to the others."""
         position = range(self._count)[position]
@@ -201,22 +230,22 @@ class DistributedPopulation(PopulationFitting):
                       if self._group.rank == owner else None)
         return MultilayerGLE.from_state_dict(self._group.broadcast_object(checkpoint, root=owner), device=device)
 
-    def state_dicts(self):
+    def state_dicts(self) -> list[Checkpoint]:
         """The checkpoints of this process's networks, those `networks` names, as `GLEPopulation.state_dicts` gives
         them. `save` gathers every network's."""
         return self._local.state_dicts()
 
-    def load_state_dicts(self, checkpoints):
+    def load_state_dicts(self, checkpoints: Iterable[Checkpoint]) -> None:
         """Take checkpoints of networks shaped like these: one for every network of the population, or one for
         each of this process's networks."""
         self._local.load_state_dicts(self._own(list(checkpoints), "checkpoints"))
 
-    def save(self, path):
+    def save(self, path: FilePath) -> None:
         """Write every network's checkpoint to `path` as `GLEPopulation.save` writes them, so either class loads
         the file. Rank 0 writes it, replacing the file only once it is complete; every process returns once it
         is written."""
         gathered = self._group.gather_objects(self._local.state_dicts())
-        if self._group.is_root:
+        if gathered is not None:
             target = Path(path)
             partial = target.with_name(target.name + ".partial")
             networks = [checkpoint for part in gathered for checkpoint in part]
@@ -224,31 +253,34 @@ class DistributedPopulation(PopulationFitting):
             os.replace(partial, target)
         self._group.barrier()
 
-    def _sequences(self, inputs, targets):
+    def _sequences(self, inputs: PopulationFrames, targets: PopulationFrames) -> tuple[list[Buffer], list[Buffer], int]:
         """This process's networks' packed inputs and targets and how many frames they hold, for `fit`."""
-        return self._local._sequences(self._own(inputs, "inputs"), self._own(targets, "targets"))
+        return self._local._sequences(  # type: ignore[attr-defined]  # not in Learn's stub
+            self._own(inputs, "inputs"), self._own(targets, "targets"))
 
-    def _native_fit(self, lessons, *rest, **plan):
+    def _native_fit(self, lessons: Lessons, sequences: tuple[list[Buffer], list[Buffer]], steps: int, epochs: int,
+                    schedule: Callable[[int], float] | None, timing: tuple[float, float, float, float],
+                    validation: Lessons | None, settings: Mapping[str, object], **plan: float
+                    ) -> FitHistory[tuple[float, ...]] | None:
         """The history of every pass, taken in one native call on each process, or None where Python has to take
         them on all."""
-        *settled, validation, settings = rest
-
-        def prepared():
+        def prepared() -> Callable[..., Fitted[tuple[float, ...]]] | None:
             if type(self) is not DistributedPopulation or not {"train", "evaluate"}.isdisjoint(vars(self)):
                 return None
             own = [self._own(values, name) for values, name in zip(lessons, ("inputs", "targets"))]
             held = validation and tuple(self._own(values, name) for values, name in zip(validation, ("inputs", "targets")))
-            return self._local._prepared_fit(own, *settled, held, settings, **plan)
+            return self._local._prepared_fit(  # type: ignore[attr-defined]  # not in Learn's stub
+                own, sequences, steps, epochs, schedule, timing, held, settings, **plan)
 
         fitted = taken_together(self._group, self._count, prepared)
-        return None if fitted is None else _fit_history(fitted)
+        return None if fitted is None else _fit_history(fitted)  # type: ignore[return-value]  # the stub declares it anew
 
-    def _report(self, line):
+    def _report(self, line: str) -> None:
         """Print on rank 0 alone."""
         if self._group.is_root:
             print(line)
 
-    def _scores(self, score):
+    def _scores(self, score: Callable[[DistributedPopulation], Iterable[float]]) -> tuple[float, ...]:
         """Every network's score, from what `score` gives this process's networks."""
         local = tuple(map(float, score(self)))
         if len(local) != len(self._networks):
@@ -256,22 +288,31 @@ class DistributedPopulation(PopulationFitting):
                              f"networks, not {len(local)}")
         return self._gathered(local)
 
-    def _gathered(self, values):
+    def _gathered(self, values: Iterable[float]) -> tuple[float, ...]:
         """Every process's `values`, one per network of its own, as one tuple in the order of the whole
         population."""
         parts = self._group.all_gather_bytes(array("d", values).tobytes())
         return tuple(value for part in parts for value in _doubles(part))
 
-    def _own(self, values, name):
+    @overload
+    def _own(self, values: list[_Entry], name: str) -> Sequence[_Entry]: ...
+    @overload
+    def _own(self, values: Iterable[_Entry] | Buffer, name: str) -> Sequence[_Entry] | memoryview: ...
+    @overload
+    def _own(self, values: Iterable[_Entry] | Buffer | DeviceChunk, name: str
+             ) -> Sequence[_Entry] | memoryview | DeviceChunk: ...
+    def _own(self, values: Iterable[_Entry] | Buffer | DeviceChunk, name: str
+             ) -> Sequence[_Entry] | memoryview | DeviceChunk:
         """This process's share of `values`, which hold one entry per network of the population or one per network
         of this process."""
         if isinstance(values, DeviceChunk):
             return values
         try:
-            entries = memoryview(values)
+            entries = memoryview(values)  # type: ignore[arg-type]  # a TypeError says that it is no buffer
         except TypeError:
-            entries = values if isinstance(values, (list, tuple)) else list(values)
-        count = entries.shape[0] if isinstance(entries, memoryview) and entries.ndim else len(entries)
+            entries = (values if isinstance(values, (list, tuple))
+                       else list(values))  # type: ignore[arg-type]  # what is no buffer is iterable
+        count = len(entries)
         if count == self._count:
             return entries[self._networks.start:self._networks.stop]
         if count == len(self._networks):

@@ -45,7 +45,7 @@ def message(connection: socket.socket) -> tuple[int, bytes]:
     return operation, exactly(connection, length)
 
 
-def exactly(connection, count):
+def exactly(connection: socket.socket, count: int) -> bytes:
     """`count` bytes from `connection`, however many receives that takes; fewer where it closes first.
 
     A process that closes a connection before reading all that arrived on it
@@ -63,7 +63,7 @@ def exactly(connection, count):
     return received
 
 
-def reached(port, seconds=5):
+def reached(port: int, seconds: float = 5) -> socket.socket:
     """A connection to `port` on this machine, tried until a process listens there."""
     deadline = time.monotonic() + seconds
     while True:
@@ -75,30 +75,30 @@ def reached(port, seconds=5):
             time.sleep(.05)
 
 
-def over_tcp(rank, size, port, secret=None, timeout=5):
+def over_tcp(rank: int, size: int, port: int, secret: str | None = None, timeout: float = 5) -> ProcessGroup:
     """The process of rank `rank` of a group of `size` that meets over TCP, as the plain sockets standing in for
     the other side do."""
     return ProcessGroup(rank, size, port=port, timeout=timeout, unix_sockets=False, secret=secret)
 
 
-def greeting(operation, version, payload=b""):
+def greeting(operation: int, version: int, payload: bytes = b"") -> bytes:
     return HEADER.pack(MAGIC, operation, VERSION.size + len(payload)) + VERSION.pack(version) + payload
 
 
 class ProtocolTest(unittest.TestCase):
-    def test_the_transport_speaks_version_three(self):
+    def test_the_transport_speaks_version_three(self) -> None:
         self.assertEqual(protocol_version(), 3)
 
-    def test_a_library_of_another_version_is_refused(self):
+    def test_a_library_of_another_version_is_refused(self) -> None:
         path = _transport.library_path("_transport")
         self.assertIsNotNone(_transport.checked(path, "make"))
         with mock.patch.object(_transport, "_ABI_VERSION", 0), self.assertRaisesRegex(RuntimeError, "build it again"):
             _transport.checked(path, "make")
 
-    def test_rank_zero_greets_first_and_turns_away_another_version(self):
+    def test_rank_zero_greets_first_and_turns_away_another_version(self) -> None:
         port = free_port()
 
-        def newcomer():
+        def newcomer() -> tuple[bytes, bytes]:
             with reached(port) as connection:
                 welcome = exactly(connection, HEADER.size + VERSION.size + WELCOME.size)
                 connection.sendall(greeting(HELLO_OPERATION, 99, HELLO.pack(1, 2, 0, 0, NONCE)))
@@ -113,10 +113,10 @@ class ProtocolTest(unittest.TestCase):
         self.assertEqual(VERSION.unpack_from(welcome, HEADER.size), (protocol_version(),))
         self.assertEqual(after, b"", "rank 0 closes the connection of a process it turned away")
 
-    def test_a_newcomer_greets_with_its_rank_and_turns_away_another_version_of_rank_zero(self):
+    def test_a_newcomer_greets_with_its_rank_and_turns_away_another_version_of_rank_zero(self) -> None:
         port = free_port()
 
-        def fake_rank_zero():
+        def fake_rank_zero() -> bytes:
             with socket.create_server(("127.0.0.1", port)) as listener:
                 listener.settimeout(5)
                 connection, _ = listener.accept()
@@ -137,13 +137,13 @@ class ProtocolTest(unittest.TestCase):
         self.assertRegex(str(outcomes[1]), r"a process speaks version 2 of the transport's protocol while this "
                                            r"process speaks version 3")
 
-    def test_rank_zero_and_a_newcomer_prove_that_they_know_the_secret(self):
+    def test_rank_zero_and_a_newcomer_prove_that_they_know_the_secret(self) -> None:
         """A process that answers with a proof under another secret, or repeats an old one, is refused."""
         for known in (SECRET, "a different secret altogether"):
             with self.subTest(known=known):
                 port = free_port()
 
-                def newcomer():
+                def newcomer() -> tuple[int, int, bytes, bytes]:
                     with reached(port) as connection:
                         _, welcome = message(connection)
                         secured, nonce = WELCOME.unpack_from(welcome, VERSION.size)
@@ -164,10 +164,10 @@ class ProtocolTest(unittest.TestCase):
                     self.assertRegex(str(outcomes[0]), "only 0 of the 1 other processes .* turned another away: "
                                                        "a process that connected does not know the group's secret")
 
-    def test_a_newcomer_turns_away_a_rank_zero_that_does_not_know_the_secret(self):
+    def test_a_newcomer_turns_away_a_rank_zero_that_does_not_know_the_secret(self) -> None:
         port = free_port()
 
-        def fake_rank_zero():
+        def fake_rank_zero() -> None:
             with socket.create_server(("127.0.0.1", port)) as listener:
                 listener.settimeout(5)
                 connection, _ = listener.accept()
@@ -181,18 +181,18 @@ class ProtocolTest(unittest.TestCase):
         outcomes = in_threads(2, lambda rank: fake_rank_zero() if rank == 0 else over_tcp(1, 2, port, SECRET))
         self.assertRegex(str(outcomes[1]), "rank 0 does not know the group's secret")
 
-    def test_strangers_do_not_keep_the_group_from_forming(self):
+    def test_strangers_do_not_keep_the_group_from_forming(self) -> None:
         """One speaks another protocol, one says nothing and one closes at once, as a check of the port does."""
         port = free_port()
 
-        def strangers_first():
+        def strangers_first() -> tuple[float, ...]:
             with reached(port) as speaking, reached(port) as silent, reached(port):
                 speaking.sendall(b"GET / HTTP/1.1\r\nHost: example\r\n\r\n")
                 silent.settimeout(5)
                 with over_tcp(1, 2, port) as group:
                     return group.all_reduce_sum([1.0])
 
-        def host():
+        def host() -> tuple[float, ...]:
             with over_tcp(0, 2, port) as group:
                 return group.all_reduce_sum([2.0])
 

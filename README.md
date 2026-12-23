@@ -688,7 +688,8 @@ process joins a group as a CPU or Metal process does.
 
 ## Test
 
-`make check` needs no compiler: it runs `ruff` and fails when Python gains
+`make check` needs no compiler: it runs `ruff`, which also refuses a Python
+function without complete type annotations, and fails when Python gains
 loops beyond those listed in `tests/python_loops.txt`, since recurring work
 belongs in Elisa, or when the C interface loses or changes what
 `tests/published_interface.txt` lists. `make test-machines` gives every process a machine of its
@@ -722,7 +723,7 @@ the core library has a backend for one.
 
 | Path | What it holds |
 | --- | --- |
-| `src/elisa_le_distributed/` | The Python library: process group, distributed population, launcher. |
+| `src/elisa_le_distributed/` | The Python library: process group, distributed population, launcher. Its `py.typed` tells type checkers to read its annotations; `make ridge` also writes the types of the ridge module. |
 | `src/native/` | The transport, the launcher and the ridge trainer, in Elisa. `group.elisa`, `launch.elisa` and `ridge_train.elisa` are their entry files. `fitting/` holds the fits of populations and ridge models, and `blocks/` the training of one network. |
 | `examples/` | Scripts to run through the launcher. |
 | `benchmarks/` | Timings of the transport, run through the launcher. |

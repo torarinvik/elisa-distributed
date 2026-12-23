@@ -16,7 +16,7 @@ BENCHMARK = REPOSITORY / "benchmarks" / "all_reduce.py"
 
 
 class BenchmarkTest(unittest.TestCase):
-    def test_the_ring_sums_64_megabytes_over_four_processes_faster_than_the_star(self):
+    def test_the_ring_sums_64_megabytes_over_four_processes_faster_than_the_star(self) -> None:
         finished = launched(4, BENCHMARK, "--megabytes", 64)
         self.assertEqual(finished.returncode, 0, finished.stderr)
         lines = [json.loads(line) for line in finished.stdout.splitlines()]

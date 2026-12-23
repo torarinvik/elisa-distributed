@@ -42,22 +42,24 @@ build/transport.o: $(NATIVE_SOURCES)
 test: all ridge population blocks
 	PYTHONPATH="src:$(CORE)/src$${PYTHONPATH:+:$$PYTHONPATH}" "$(PYTHON)" -m unittest discover -s tests -v
 
-# What needs no compiler: ruff on the code, that no Python file loops more than its entry in
-# tests/python_loops.txt, and that the C interface still has what tests/published_interface.txt lists.
+# What needs no compiler: ruff on the code, which also finds functions without complete type annotations, that no
+# Python file loops more than its entry in tests/python_loops.txt, and that the C interface still has what
+# tests/published_interface.txt lists.
 RUFF ?= ruff
 
 .PHONY: check
 check:
-	$(RUFF) check --select E4,E7,E9,F .
+	$(RUFF) check --select E4,E7,E9,F,ANN .
 	"$(PYTHON)" tests/test_python_loops.py
 	"$(PYTHON)" tests/test_published_interface.py
 
 .PHONY: clean
 clean:
-	rm -rf build src/elisa_le_distributed/_transport.dylib src/elisa_le_distributed/_transport.so src/elisa_le_distributed/_transport.dll $(LAUNCHER) $(RIDGE_WORKER) $(RIDGE_MODULE) $(POPULATION) $(BLOCKS) $(RIDGE_LIBRARY)
+	rm -rf build src/elisa_le_distributed/_transport.dylib src/elisa_le_distributed/_transport.so src/elisa_le_distributed/_transport.dll $(LAUNCHER) $(RIDGE_WORKER) $(RIDGE_MODULE) $(RIDGE_STUB) $(POPULATION) $(BLOCKS) $(RIDGE_LIBRARY)
 
 # The C header of the transport, and a trainer that needs neither Python nor any other program.
-FITTING_SOURCES := src/native/ridge_train.elisa $(wildcard src/native/fitting/*.elisa) $(NATIVE_SOURCES) $(CORE)/src/checkpoints/files.elisa $(wildcard $(CORE)/src/estimation/ridge_*.elisa) $(CORE)/src/estimation/square_root_ridge.elisa $(CORE)/src/estimation/linear.elisa
+FITTING_SOURCES := src/native/ridge_train.elisa $(wildcard src/native/fitting/*.elisa) $(NATIVE_SOURCES) $(CORE)/src/checkpoints/files.elisa $(wildcard $(CORE)/src/estimation/ridge_*.elisa) $(CORE)/src/estimation/square_root_ridge.elisa $(CORE)/src/estimation/linear.elisa \
+	$(CORE)/src/control/cancellation.elisa $(CORE)/src/interface/flag.elisa
 # Lists the libraries a program needs.
 LINKED := $(if $(filter Darwin,$(shell uname -s 2>/dev/null)),otool -L,ldd)
 
@@ -123,6 +125,7 @@ test-without-python:
 
 # Optional Learn-backed reduction for independently accumulated ridge states.
 RIDGE_MODULE := src/elisa_le_distributed/_ridge$(if $(filter Windows_NT,$(OS)),.pyd,.so)
+RIDGE_STUB := src/elisa_le_distributed/_ridge.pyi
 RIDGE_LIBRARY := src/elisa_le_distributed/_ridge_fit$(EXTENSION)
 .PHONY: ridge ridge-library
 ridge: $(RIDGE_MODULE) ridge-library
@@ -169,7 +172,7 @@ build/elisa_population.h: $(POPULATION_SOURCES)
 BLOCKS := src/elisa_le_distributed/_blocks$(EXTENSION)
 BLOCK_SOURCES := $(wildcard src/native/blocks/*.elisa) $(NATIVE_SOURCES) $(wildcard $(CORE)/src/*.elisa $(CORE)/src/networks/*.elisa $(CORE)/src/matrices/*.elisa) \
 	$(wildcard $(CORE)/src/gpu/*.elisa $(CORE)/src/gpu/blocks/*.elisa $(CORE)/src/gpu/newton/*.elisa) $(CORE)/src/checkpoints/files.elisa \
-	$(CORE)/src/control/cancellation.elisa $(CORE)/src/interface/flag.elisa
+	$(CORE)/src/control/cancellation.elisa $(CORE)/src/interface/flag.elisa $(CORE)/src/objectives/grouping.elisa
 .PHONY: blocks
 blocks: $(BLOCKS) build/elisa_blocks.h
 
@@ -253,6 +256,7 @@ learn_estimation := $(subst $(space),\$(space),$(CORE))/src/estimation
 $(RIDGE_MODULE): src/native/ridge.elisa src/native/fitting/ridge_tree.elisa src/native/training.elisa $(learn_estimation)/square_root_ridge.elisa $(learn_estimation)/linear.elisa
 	mkdir -p build
 	PYTHON_BIN="$(PYTHON)" "$(ELISAC)" -I "$(CORE)/src" -Wnever-leak=strict -fstrict-fp -O2 -emit pymodule-so -o "build/$(@F)" "$<"
+	cp "build/$(notdir $(RIDGE_STUB))" "$(RIDGE_STUB)"
 	cp "build/$(@F)" "$@"
 
 include cross.mk

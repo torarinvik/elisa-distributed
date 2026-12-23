@@ -8,6 +8,7 @@ from array import array
 from collections.abc import Callable
 from ctypes import c_void_p, cast
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Final
 
 from elisa_learn._library_binding import Cancellation, flag
 
@@ -15,6 +16,9 @@ from . import _ridge  # noqa: F401 - `_ridge.update` adds rows in a callback
 from . import _ridge_library as _native
 from ._environment import DEFAULT_PORT
 from ._group import GroupError, ProcessGroup
+
+if TYPE_CHECKING:
+    from ._types import FilePath
 
 
 @dataclass(frozen=True)
@@ -31,9 +35,9 @@ class RidgePlan:
 
 @dataclass(frozen=True)
 class RidgeFit:
-    upper: array
-    targets: array
-    weights: array
+    upper: array[float]
+    targets: array[float]
+    weights: array[float]
     reduction_cpu_ns: int | None = None
     pair_cpu_ns: tuple[int, ...] = ()
     tree_cpu_ns: tuple[tuple[int, ...], ...] = ()
@@ -47,7 +51,7 @@ class ReductionCancelled(ReductionError):
     """At least one participant withdrew before the final vote."""
 
 
-def train(rows: str | os.PathLike[str], checkpoint: str | os.PathLike[str], *, penalty: float, processes: int = 1,
+def train(rows: FilePath, checkpoint: FilePath, *, penalty: float, processes: int = 1,
           save_every: int = 65536, retries: int = 2, timeout: int = 3600, resume: bool = False,
           cancelled: Cancellation | None = None) -> int:
     """Teach a ridge learner the rows of a file with processes of its own on this machine, as `build/ridge_train` does.
@@ -77,7 +81,7 @@ def train(rows: str | os.PathLike[str], checkpoint: str | os.PathLike[str], *, p
     return lost[0]
 
 
-def train_across(rows: str | os.PathLike[str], checkpoint: str | os.PathLike[str], *, penalty: float, rank: int, machines: int,
+def train_across(rows: FilePath, checkpoint: FilePath, *, penalty: float, rank: int, machines: int,
                  address: str, port: int = DEFAULT_PORT, secret: str | None = None, listen_everywhere: bool = False,
                  own_rows: bool = False, save_every: int = 65536, retries: int = 2, timeout: int = 3600, resume: bool = False,
                  cancelled: Cancellation | None = None) -> int:
@@ -114,12 +118,17 @@ def train_across(rows: str | os.PathLike[str], checkpoint: str | os.PathLike[str
     return outcome[0]
 
 
+def _stays() -> bool:
+    """The probe of a process that never withdraws."""
+    return False
+
+
 class _Probe:
     """The caller's probe as a function of C, which keeps the error that it raised."""
 
     def __init__(self, cancelled: Callable[[], bool] | None) -> None:
         self.error: Exception | None = None
-        self._cancelled = cancelled
+        self._cancelled = _stays if cancelled is None else cancelled
         self._function = _native.PROBE(self._answer)
         self.address = None if cancelled is None else cast(self._function, c_void_p).value
 
@@ -134,8 +143,8 @@ class _Probe:
         return int(stop)
 
 
-def _identity(group: ProcessGroup, plan: RidgePlan, shard: int, upper: array, targets: array, route: tuple[bool, bool]
-              ) -> bytes:
+def _identity(group: ProcessGroup, plan: RidgePlan, shard: int, upper: array[float], targets: array[float],
+              route: tuple[bool, bool]) -> bytes:
     """What must be the same on every rank apart from the prior, or nothing where this rank cannot take part."""
     try:
         if any(type(n) is not int or n <= 0 for n in (plan.width, plan.outputs)):
@@ -154,8 +163,8 @@ def _identity(group: ProcessGroup, plan: RidgePlan, shard: int, upper: array, ta
         return b""
 
 
-def fit(group: ProcessGroup, plan: RidgePlan, shard: int, upper: array, targets: array,
-        accumulate: Callable[[array, array], None], *, measure_cpu: bool = False, paired: bool = False,
+def fit(group: ProcessGroup, plan: RidgePlan, shard: int, upper: array[float], targets: array[float],
+        accumulate: Callable[[array[float], array[float]], None], *, measure_cpu: bool = False, paired: bool = False,
         tree: bool = False, cancelled: Callable[[], bool] | None = None) -> RidgeFit | None:
     """Fit one shard per rank, returning a private candidate only on rank zero.
 
@@ -169,7 +178,7 @@ def fit(group: ProcessGroup, plan: RidgePlan, shard: int, upper: array, targets:
     """
     route = bool(paired), bool(tree)
     identity = _identity(group, plan, shard, upper, targets, route)
-    state = [array("d")] * 2 if not identity else [upper[:], targets[:]]
+    state = (upper[:], targets[:]) if identity else (array("d"), array("d"))
     probe = _Probe(cancelled)
     status, watched = _native.begin(group, *state, plan.width if identity else 0, identity, probe.address)
     _checked(status, probe.error)
@@ -180,7 +189,7 @@ def fit(group: ProcessGroup, plan: RidgePlan, shard: int, upper: array, targets:
             raise ValueError("accumulator resized its state")
     except Exception as failure:  # noqa: BLE001 - every rank must receive the failure before returning
         error = failure
-        state = [upper[:], targets[:]]
+        state = upper[:], targets[:]
     weights = array("d", bytes(8 * len(targets)))
     clock = time.CLOCK_THREAD_CPUTIME_ID if measure_cpu else -1
     status, times = _native.finish(group, *state, weights, plan.width, error is None, _native.ROUTES[route], probe.address,
@@ -204,7 +213,7 @@ def _checked(status: int, cause: Exception | None) -> None:
 
 
 # What each status of the library says.
-_REFUSALS = {
+_REFUSALS: Final = {
     70: "invalid shard assignment or incompatible ridge plans or priors",
     71: "shard accumulation failed",
     72: "pair reduction failed",
