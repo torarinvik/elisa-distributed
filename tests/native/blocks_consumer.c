@@ -36,10 +36,10 @@ typedef struct {
 #define TIMES .dt = 0.1, .tau_m = 0.4, .tau_r = 0.3, .forgetting = 0.99, .whiten_cut = 0.1
 #define CURVED .decay = 0.95, .damping_floor = 0.01, .step_bound = 0.005
 static Case cases[] = {
-    {{TIMES, .eta = 0.05, .weight_decay = 0.01}, {0}, 0},
-    {{TIMES, .eta = 0.05, .momentum = 0.5, .calibrated = 1}, {0}, 1},
-    {{TIMES, .eta = 0.02, .momentum = 0.8, .nesterov = 1, .whiten = 0.5, .whiten_band = 0.15}, {0}, 1},
-    {{TIMES, .eta = 0.003, .momentum = 0.8, .second_decay = 0.99, .epsilon = 1e-8, .adam = 1, .calibrated = 1}, {0}, 2},
+    {{TIMES, .eta = 0.05, .weight_decay = 0.01}, {.kind = 0}, 0},
+    {{TIMES, .eta = 0.05, .momentum = 0.5, .calibrated = 1}, {.kind = 0}, 1},
+    {{TIMES, .eta = 0.02, .momentum = 0.8, .nesterov = 1, .whiten = 0.5, .whiten_band = 0.15}, {.kind = 0}, 1},
+    {{TIMES, .eta = 0.003, .momentum = 0.8, .second_decay = 0.99, .epsilon = 1e-8, .adam = 1, .calibrated = 1}, {.kind = 0}, 2},
     {{TIMES, .eta = 0.5, .calibrated = 1}, {CURVED, .kind = 1, .trust = 1, .probe_every = 2, .invert_every = 1}, 0},
     {{TIMES, .eta = 0.5}, {CURVED, .kind = 1, .probe_every = 1, .invert_every = 2, .rows = 3, .seed = 7}, 0},
     {{TIMES, .eta = 0.5, .calibrated = 1}, {CURVED, .kind = 2, .trust = 1, .probe_every = 1, .invert_every = 1}, 0},
