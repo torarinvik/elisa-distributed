@@ -1,5 +1,5 @@
 /* Processes that train one network over blocks, as C programs would. Elisa Learn's library makes the network, and holds
-   it on the processor. Where its Metal library lies in the folder given as the argument, the GPU trains it too. */
+   it on the processor. Where a library of its for GPUs lies in the folder given as the argument, the GPU trains it too. */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,7 +13,7 @@ enum { MOST = 4, BATCH = 6, INPUTS = 3, HIDDEN = 8, OUTPUTS = 2, STEPS = 40, LEN
        LAYERS = 2, COUNTS = 12, WORDS = 32 * LAYERS, MANY = 4000,
        PROGRESS = 8 };
 /* What holds every process's network. */
-enum { PROCESSOR, METAL };
+enum { PROCESSOR, GPU };
 
 #define REQUIRE(condition)                                                                  \
     do {                                                                                    \
@@ -26,6 +26,18 @@ enum { PROCESSOR, METAL };
 static float inputs[MANY * BATCH * INPUTS], targets[MANY * BATCH * OUTPUTS];
 static uint8_t message[512];
 static const char *folder;
+
+/* What Elisa Learn builds for each kind of GPU: the library, and the kernels that train and that learn in blocks. */
+typedef struct {
+    const char *name, *library, *training, *blocks;
+} Backend;
+static const Backend backends[] = {
+    {"Metal", "_metal.dylib", "_metal_sources/training_kernels.metal", "_metal_sources/block_kernels.metal"},
+    {"CUDA", "_cuda.so", "_cuda_kernels.ptx", "_cuda_block_kernels.ptx"},
+    {"ROCm", "_rocm.so", "_rocm_kernels.hsaco", "_rocm_block_kernels.hsaco"},
+};
+/* The one that is built here, or NULL. */
+static const Backend *backend;
 
 typedef struct {
     ElisaBlockRule rule;
@@ -54,12 +66,12 @@ typedef struct {
     ElisaBlockProgress progress;
     uint32_t layers[WORDS];
     uint64_t moments;
-    int metal;
+    int gpu;
 } Part;
 
 static char *text_of(const char *name) {
     char path[4096];
-    snprintf(path, sizeof path, "%s/_metal_sources/%s", folder, name);
+    snprintf(path, sizeof path, "%s/%s", folder, name);
     FILE *file = fopen(path, "rb");
     REQUIRE(file != NULL && fseek(file, 0, SEEK_END) == 0);
     long size = ftell(file);
@@ -69,18 +81,24 @@ static char *text_of(const char *name) {
     return text;
 }
 
-static uintptr_t entry(const char *name) {
+/* A function of the GPU's library, or 0 where it has none of that name. */
+static uintptr_t offered(const char *name) {
     char path[4096];
-    snprintf(path, sizeof path, "%s/_metal.dylib", folder);
-    uintptr_t address = function_of(path, name);
+    snprintf(path, sizeof path, "%s/%s", folder, backend->library);
+    return function_of(path, name);
+}
+
+static uintptr_t entry(const char *name) {
+    uintptr_t address = offered(name);
     REQUIRE(address != 0);
     return address;
 }
 
-static uintptr_t kernels(void) {
+/* Metal compiles the kernels once, for all trainers of a process. */
+static uintptr_t compiled_kernels(void) {
     static uintptr_t compiled;
     if (compiled != 0) return compiled;
-    char *training = text_of("training_kernels.metal"), *blocks = text_of("block_kernels.metal");
+    char *training = text_of(backend->training), *blocks = text_of(backend->blocks);
     compiled = ((uintptr_t(*)(const char *, uint8_t *, size_t))entry("elisa_gpu_compile"))(training, message, sizeof message);
     REQUIRE(compiled != 0);
     REQUIRE(((int32_t(*)(uintptr_t, const char *, uint8_t *, size_t))entry("elisa_gpu_compile_blocks"))(
@@ -88,6 +106,22 @@ static uintptr_t kernels(void) {
     free(training);
     free(blocks);
     return compiled;
+}
+
+/* A trainer of STATE on the GPU. CUDA and ROCm load the kernels into each. */
+static uintptr_t gpu_trainer(const float *state, size_t numbers) {
+    if (offered("elisa_gpu_compile") != 0)
+        return ((uintptr_t(*)(uintptr_t, const float *, size_t, uint8_t *, size_t))entry("elisa_gpu_create_compiled"))(
+            compiled_kernels(), state, numbers, message, sizeof message);
+    char *training = text_of(backend->training), *blocks = text_of(backend->blocks);
+    uintptr_t trainer = ((uintptr_t(*)(const char *, const float *, size_t, uint8_t *, size_t))entry("elisa_gpu_create"))(
+        training, state, numbers, message, sizeof message);
+    REQUIRE(trainer != 0);
+    REQUIRE(((int32_t(*)(uintptr_t, const char *, uint8_t *, size_t))entry("elisa_gpu_load_blocks"))(
+        trainer, blocks, message, sizeof message));
+    free(training);
+    free(blocks);
+    return trainer;
 }
 
 static void described(uint64_t *counts, uint64_t moments, float **cells, size_t *size) {
@@ -99,8 +133,8 @@ static void described(uint64_t *counts, uint64_t moments, float **cells, size_t 
 }
 
 /* A trainer of STATE on the processor, or on the GPU. */
-static ElisaBlockDevice device_of(int metal, const float *state, size_t numbers) {
-    if (!metal)
+static ElisaBlockDevice device_of(int gpu, const float *state, size_t numbers) {
+    if (!gpu)
         return (ElisaBlockDevice){
             .trainer = elisa_learn_processor_create(state, numbers, 1, message, sizeof message),
             .run_blocks = (uintptr_t)elisa_learn_processor_run_blocks, .read_blocks = (uintptr_t)elisa_learn_processor_read_blocks,
@@ -110,8 +144,7 @@ static ElisaBlockDevice device_of(int metal, const float *state, size_t numbers)
             .write_curvature = (uintptr_t)elisa_learn_processor_write_curvature,
             .invert_curvature = (uintptr_t)elisa_learn_processor_invert_curvature};
     return (ElisaBlockDevice){
-        .trainer = ((uintptr_t(*)(uintptr_t, const float *, size_t, uint8_t *, size_t))entry("elisa_gpu_create_compiled"))(
-            kernels(), state, numbers, message, sizeof message),
+        .trainer = gpu_trainer(state, numbers),
         .run_blocks = entry("elisa_gpu_run_blocks"), .read_blocks = entry("elisa_gpu_read_blocks"),
         .write_blocks = entry("elisa_gpu_write_blocks"), .read_state = entry("elisa_gpu_read"),
         .write_state = entry("elisa_gpu_write"), .newton = entry("elisa_gpu_newton"),
@@ -125,7 +158,7 @@ static Part placed(int device, uint64_t moments, uint32_t rank, uint32_t size, i
     const uint32_t first = rank * least + (rank < more ? rank : more), samples = least + (rank < more);
     Part part = {.plan = {.steps = STEPS, .length = LENGTH, .batch = BATCH, .first_sample = first, .samples = samples},
                  .seat = {.sockets = sockets, .size = size, .ring = ring, .rank = rank, .timeout = 20},
-                 .progress = {.damping = 0.1}, .moments = moments, .metal = device == METAL};
+                 .progress = {.damping = 0.1}, .moments = moments, .gpu = device == GPU};
     uint64_t counts[COUNTS];
     float *cells;
     size_t cell_count;
@@ -134,7 +167,7 @@ static Part placed(int device, uint64_t moments, uint32_t rank, uint32_t size, i
     float *state = calloc(numbers, sizeof *state);
     REQUIRE(state != NULL && elisa_blocks_share(counts, COUNTS, cells, cell_count, first, samples, part.layers, WORDS, state,
                                                 numbers) == 0);
-    part.device = device_of(part.metal, state, numbers);
+    part.device = device_of(part.gpu, state, numbers);
     REQUIRE(part.device.trainer != 0);
     free(state);
     free(cells);
@@ -142,7 +175,7 @@ static Part placed(int device, uint64_t moments, uint32_t rank, uint32_t size, i
 }
 
 static void removed(Part *part) {
-    if (part->metal)
+    if (part->gpu)
         ((void (*)(uintptr_t))entry("elisa_gpu_destroy"))(part->device.trainer);
     else
         elisa_learn_processor_destroy(part->device.trainer);
@@ -240,8 +273,8 @@ static void learned_together(int device, const Case *given, uint32_t rank, uint3
     free(cells);
     free(other_cells);
     /* One process alone goes on from the file of all, on either device. */
-    for (int metal = 0; metal <= device; metal++) {
-        Part alone = placed(metal, given->moments, 0, 1, none, ring);
+    for (int holder = PROCESSOR; holder <= device; holder++) {
+        Part alone = placed(holder, given->moments, 0, 1, none, ring);
         REQUIRE(elisa_blocks_resume(&alone.device, alone.layers, WORDS, &alone.plan, &alone.progress, path, &alone.seat, message,
                                     sizeof message) == 0);
         REQUIRE(trained(&alone, given, STEPS, whole, 0, NULL) == 0);
@@ -364,6 +397,10 @@ int main(int count, char **arguments) {
     if (count != 2 && count != 6) return 2;
     folder = count == 2 ? arguments[1] : getenv("ELISA_TEST_BLOCKS");
     if (folder == NULL || elisa_distributed_abi_version() != 1) return 2;
+    for (size_t place = 0; place < sizeof backends / sizeof *backends && backend == NULL; place++) {
+        snprintf(path, sizeof path, "%s/%s", folder, backends[place].library);
+        if (access(path, R_OK) == 0) backend = &backends[place];
+    }
     for (size_t index = 0; index < sizeof inputs / sizeof *inputs; index++) inputs[index] = (float)sin(0.7 * (double)index);
     for (size_t index = 0; index < sizeof targets / sizeof *targets; index++) targets[index] = (float)(0.5 * sin(0.3 * (double)index));
     if (count == 6) {
@@ -382,12 +419,11 @@ int main(int count, char **arguments) {
     refused(ring);
     int failed = failed_groups(PROCESSOR, 13);
     puts("blocks_consumer: trained on the processor");
-    snprintf(path, sizeof path, "%s/_metal.dylib", folder);
-    if (access(path, R_OK) != 0) {
-        puts("blocks_consumer: Metal is skipped, for Elisa Learn's Metal library is not built here");
+    if (backend == NULL) {
+        puts("blocks_consumer: the GPU is skipped, for Elisa Learn has no library for one built here");
         return failed != 0;
     }
-    failed += failed_groups(METAL, 30);
-    puts("blocks_consumer: trained on Metal");
+    failed += failed_groups(GPU, 30);
+    printf("blocks_consumer: trained on %s\n", backend->name);
     return failed != 0;
 }

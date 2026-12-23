@@ -18,9 +18,9 @@ class ExampleTest(unittest.TestCase):
     def test_every_process_count_prints_what_one_process_prints(self) -> None:
         self.assert_prints_as_one_process("cpu", (2, 3))
 
-    @unittest.skipUnless(block_device() == "metal", "needs the core library's Metal backend")
-    def test_two_processes_on_metal_print_what_one_process_prints_on_metal(self) -> None:
-        self.assert_prints_as_one_process("metal", (2,))
+    @unittest.skipUnless(block_device(), "needs a GPU: build the core library's Metal, CUDA or ROCm backend")
+    def test_two_processes_on_a_gpu_print_what_one_process_prints_on_it(self) -> None:
+        self.assert_prints_as_one_process(str(block_device()), (2,))
 
     def assert_prints_as_one_process(self, device: str, process_counts: tuple[int, ...]) -> None:
         alone = subprocess.run([sys.executable, str(SINGLE_PROCESS_EXAMPLE), "--device", device], env=environment(),
