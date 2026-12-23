@@ -7,6 +7,12 @@
 - Do not commit temporary scripts or temporary documentation.
 - All documentation should strive to be as easy to understand as possible for people that are unfamiliar with the codebase and domain
 
+## Native computation
+
+- Everything is native Elisa, including what runs once or seldom, such as launching, configuration and command line tools. Python only calls this through the public API and its bindings, which hold no algorithm, no loop over the work and no state of their own. Python under `src` that does more is unfinished work: replace it, and do not add to it.
+- Elisa comes first. Design every interface for Elisa callers, with Elisa's types, enums, error unions, views, generics and effects. The C interface wraps it, and the Python API is a convenience on top for people who do not use Elisa. What C or Python needs never changes the shape of the Elisa code. Code that handles Python objects stays in the binding layer.
+- Do not copy a habit of Python, such as its random draws, its rounding or the equality of `1` and `True`, unless it is right for Elisa too. Comparing with an earlier Python version tests a port and does not define the result.
+
 * Use expression based style that can be enforced by the compiler such as loop expressions and block expressions, first use comprehensions like array comprehensions(or any other collection comprehension eg. dict comprehension) or fold comprehension if it evaluates to a single value. When they aren't flexible enough use expression based loops that return a value for both while loops and for loops. If none of them makes sense because of practical reasons a loop that returns void is fine, but you should have a good reason to do so.
 
 * An expression based loop declares its accumulators in its header and yields them either as a single value or tuple, instead of a mutable locals declared before the loop and returned after it; a fixed array starts as `[]`, zero-filled:
