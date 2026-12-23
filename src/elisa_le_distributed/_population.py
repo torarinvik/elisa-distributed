@@ -6,7 +6,7 @@ import json
 from operator import index
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING, TypeVar, overload
+from typing import TYPE_CHECKING, Any, TypeVar, overload
 
 from elisa_learn import DeviceChunk, GLEPopulation, MultilayerGLE, PopulationFitting
 from elisa_learn._workflow import _fit_history
@@ -15,7 +15,7 @@ from ._shards import shard_bounds
 from ._shared_fit import taken_together
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Sequence
     from typing import SupportsIndex
 
     from elisa_learn import FitHistory
@@ -23,9 +23,9 @@ if TYPE_CHECKING:
     from typing_extensions import Buffer, Self, Unpack
 
     from ._group import ProcessGroup
-    from ._types import (Checkpoint, EvaluationSettings, FilePath, FitSettings, NetworkOptions, PopulationBlockSettings,
-                         PopulationFrames, PopulationMetrics, PopulationSequences, SequenceSettings,
-                         TrainingSettings)
+    from ._types import (Checkpoint, EvaluationSettings, FilePath, FitSettings, LayerShape, NetworkOptions,
+                         ObservedPlan, Packed, PopulationBlockSettings, PopulationFrames, PopulationMetrics,
+                         PopulationSequences, PopulationStep, SequenceSettings, TrainingSettings)
 
     # Every network's inputs and targets.
     Lessons = tuple[PopulationFrames, PopulationFrames]
@@ -81,7 +81,7 @@ class DistributedPopulation(PopulationFitting):
     def _adopt(self, local: GLEPopulation, group: ProcessGroup, owned: range, count: int) -> None:
         """Take `local`, this process's networks `owned` of a population of `count`, as this population's share."""
         self._local, self._group, self._networks, self._count = local, group, owned, count
-        self._shape: tuple[tuple[int, int, int], ...] = local._shape  # type: ignore[attr-defined]  # not in Learn's stub
+        self._shape: Sequence[LayerShape] = local._shape
 
     @classmethod
     def _of(cls, local: GLEPopulation, group: ProcessGroup, count: int) -> Self:
@@ -186,7 +186,7 @@ class DistributedPopulation(PopulationFitting):
         return self._gathered(self._local.evaluate(self._own(inputs, "inputs"), self._own(targets, "targets"),
                                                    **settings))
 
-    def predict(self, inputs: PopulationFrames, **settings: Unpack[EvaluationSettings]) -> list[memoryview]:
+    def predict(self, inputs: PopulationFrames, **settings: Unpack[EvaluationSettings]) -> list[memoryview[float]]:
         """The output rates of this process's networks, one view per network, as `GLEPopulation.predict` gives
         them. They stay on this process: rates are large, and a score needs only its own networks'."""
         return self._local.predict(self._own(inputs, "inputs"), **settings)
@@ -253,27 +253,26 @@ class DistributedPopulation(PopulationFitting):
             os.replace(partial, target)
         self._group.barrier()
 
-    def _sequences(self, inputs: PopulationFrames, targets: PopulationFrames) -> tuple[list[Buffer], list[Buffer], int]:
+    def _sequences(self, inputs: PopulationFrames, targets: PopulationFrames) -> tuple[list[Packed], list[Packed], int]:
         """This process's networks' packed inputs and targets and how many frames they hold, for `fit`."""
-        return self._local._sequences(  # type: ignore[attr-defined]  # not in Learn's stub
-            self._own(inputs, "inputs"), self._own(targets, "targets"))
+        return self._local._sequences(self._own(inputs, "inputs"), self._own(targets, "targets"))
 
-    def _native_fit(self, lessons: Lessons, sequences: tuple[list[Buffer], list[Buffer]], steps: int, epochs: int,
-                    schedule: Callable[[int], float] | None, timing: tuple[float, float, float, float],
-                    validation: Lessons | None, settings: Mapping[str, object], **plan: float
+    def _native_fit(self, lessons: Lessons, sequences: tuple[Sequence[Packed], Sequence[Packed]], steps: int,
+                    epochs: int, schedule: Callable[[int], float] | None, timing: tuple[float, float, float, float],
+                    validation: Lessons | None, settings: PopulationStep, **plan: Unpack[ObservedPlan]
                     ) -> FitHistory[tuple[float, ...]] | None:
         """The history of every pass, taken in one native call on each process, or None where Python has to take
         them on all."""
         def prepared() -> Callable[..., Fitted[tuple[float, ...]]] | None:
             if type(self) is not DistributedPopulation or not {"train", "evaluate"}.isdisjoint(vars(self)):
                 return None
-            own = [self._own(values, name) for values, name in zip(lessons, ("inputs", "targets"))]
-            held = validation and tuple(self._own(values, name) for values, name in zip(validation, ("inputs", "targets")))
-            return self._local._prepared_fit(  # type: ignore[attr-defined]  # not in Learn's stub
-                own, sequences, steps, epochs, schedule, timing, held, settings, **plan)
+            own = self._own(lessons[0], "inputs"), self._own(lessons[1], "targets")
+            held = (None if validation is None
+                    else (self._own(validation[0], "inputs"), self._own(validation[1], "targets")))
+            return self._local._prepared_fit(own, sequences, steps, epochs, schedule, timing, held, settings, **plan)
 
         fitted = taken_together(self._group, self._count, prepared)
-        return None if fitted is None else _fit_history(fitted)  # type: ignore[return-value]  # the stub declares it anew
+        return None if fitted is None else _fit_history(fitted)
 
     def _report(self, line: str) -> None:
         """Print on rank 0 alone."""
@@ -297,12 +296,12 @@ class DistributedPopulation(PopulationFitting):
     @overload
     def _own(self, values: list[_Entry], name: str) -> Sequence[_Entry]: ...
     @overload
-    def _own(self, values: Iterable[_Entry] | Buffer, name: str) -> Sequence[_Entry] | memoryview: ...
+    def _own(self, values: Iterable[_Entry] | Buffer, name: str) -> Sequence[_Entry] | memoryview[Any]: ...
     @overload
     def _own(self, values: Iterable[_Entry] | Buffer | DeviceChunk, name: str
-             ) -> Sequence[_Entry] | memoryview | DeviceChunk: ...
+             ) -> Sequence[_Entry] | memoryview[Any] | DeviceChunk: ...
     def _own(self, values: Iterable[_Entry] | Buffer | DeviceChunk, name: str
-             ) -> Sequence[_Entry] | memoryview | DeviceChunk:
+             ) -> Sequence[_Entry] | memoryview[Any] | DeviceChunk:
         """This process's share of `values`, which hold one entry per network of the population or one per network
         of this process."""
         if isinstance(values, DeviceChunk):

@@ -242,8 +242,9 @@ class SharedBlocks:
         every = _probe_interval(chosen["probe_every"])
         learner = self._model._block_learner
         started = learner.curvatures is not None
-        if (not isinstance(preconditioner := learner.preconditioner(newton, self._trainer), DevicePreconditioner)
-                or every >= _LARGEST_COUNT):
+        if (not isinstance(preconditioner := learner.preconditioner(
+                newton, self._trainer),  # type: ignore[arg-type]  # it reads these alone
+                DevicePreconditioner) or every >= _LARGEST_COUNT):
             return None
         if not started and self._resumed is not None:
             _note_curvature(preconditioner, self._resumed)

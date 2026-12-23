@@ -138,8 +138,7 @@ class DataParallelNetwork:
         self._local = MultilayerGLE.from_state_dict(_rows_of(checkpoint, self._samples),
                                                     device=device)
         self._shared = _shared_blocks.SharedBlocks(
-            group, self._local, self._batch,  # type: ignore[arg-type]  # Learn's stub declares the network anew
-            self._samples, threads)
+            group, self._local, self._batch, self._samples, threads)
 
     @classmethod
     def from_widths(cls, batch: SupportsIndex, widths: Iterable[SupportsIndex], *, group: ProcessGroup, seed: int = 0,
@@ -268,7 +267,7 @@ class DataParallelNetwork:
                 ) -> tuple[Packed, int, int]:
         """`values` packed, how many frames they are and how many samples each has: the whole batch's or this
         process's."""
-        layers = self._local._layers  # type: ignore[attr-defined]  # not in Learn's stub
+        layers = self._local._layers
         width = layers[0].inputs if name == "inputs" else layers[-1].outputs
         shape = getattr(values, "shape", None)
         if shape is None or len(shape) != 3:

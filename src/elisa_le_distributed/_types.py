@@ -5,7 +5,7 @@ methods give them, which `tests/test_types.py` compares.
 """
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Literal, Protocol, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict
 
 if TYPE_CHECKING:
     import os
@@ -15,10 +15,9 @@ if TYPE_CHECKING:
     from typing import SupportsIndex, Union
 
     from elisa_learn import BlockPause, HeldOutScore
-    # Elisa Learn names these three in its stub alone.
-    from elisa_learn import _Checkpoint as Checkpoint  # noqa: F401 - for the modules of this package
-    from elisa_learn import _LayerState as LayerState  # noqa: F401
-    from elisa_learn import _PopulationMetrics as PopulationMetrics  # noqa: F401
+    # What Elisa Learn names, for the modules of this package.
+    from elisa_learn._types import (  # noqa: F401
+        Checkpoint, LayerShape, LayerState, ObservedPlan, PopulationMetrics, PopulationStep)
     from typing_extensions import Buffer
 
     from ._population import DistributedPopulation
@@ -30,7 +29,7 @@ if TYPE_CHECKING:
     Packed = Union[array[float], memoryview[float]]
     # One step of a batch, sample by sample, and the steps of a call.
     Frame = Union[Sequence[Sequence[float]], "FrameBuffer"]
-    Frames = Union[Iterable[Frame], memoryview]
+    Frames = Union[Iterable[Frame], memoryview[Any]]
     # What Elisa Learn takes for one step, for the steps of one network, for every network and for its sequences.
     Matrix = Union[Iterable[float], Sequence[Sequence[float]], Buffer]
     NetworkFrames = Union[Iterable[Matrix], Buffer]

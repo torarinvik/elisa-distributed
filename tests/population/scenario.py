@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from elisa_le_distributed._types import Dynamics, NetworkOptions
 
     # Every network's frames and targets.
-    Lessons = tuple[list[memoryview], list[memoryview]]
+    Lessons = tuple[list[memoryview[float]], list[memoryview[float]]]
 
 COUNT = 5
 BATCH = 8
