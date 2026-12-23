@@ -34,10 +34,10 @@ COMPILER_STAMP := build/compiler
 .PHONY: look-at-compiler
 $(COMPILER_STAMP): look-at-compiler
 	@mkdir -p build
-	@if scripts/compiler_identity.sh "$(ELISAC)" > "$@.new"; then \
-		if cmp -s "$@.new" "$@"; then rm -f "$@.new"; else mv -f "$@.new" "$@"; fi; \
+	@new="$@.$$$$"; if scripts/compiler_identity.sh "$(ELISAC)" > "$$new"; then \
+		if cmp -s "$$new" "$@"; then rm -f "$$new"; else mv -f "$$new" "$@"; fi; \
 	else \
-		rm -f "$@.new"; [ -f "$@" ] || touch -t 197001020000 "$@"; \
+		rm -f "$$new"; [ -f "$@" ] || touch -t 197001020000 "$@"; \
 	fi
 
 $(LAUNCHER): src/native/launch.elisa $(NATIVE_SOURCES) $(COMPILER_STAMP)
@@ -96,23 +96,27 @@ build/elisa_group.h: $(NATIVE_SOURCES) $(COMPILER_STAMP)
 build/group_consumer: tests/native/group_consumer.c tests/native/members.h build/transport.o build/elisa_group.h
 	$(CC) -Wall -Wextra -Werror -O2 -Ibuild -o "$@" "$<" build/transport.o -lpthread
 
-# Ridge fits by a program that takes its learners from Elisa Learn's library.
-build/ridge_consumer: tests/native/ridge_consumer.c tests/native/members.h build/ridge_train build/ridge_fit.o build/elisa_ridge.h
+# Elisa Learn's library, built by one make however many programs take it, and copied here when it changed.
+.PHONY: learn-library
+learn-library:
 	$(MAKE) -C "$(CORE)" library
-	$(CC) -Wall -Wextra -Werror -O2 -Ibuild -I"$(CORE)/build" -o "$@" "$<" build/ridge_fit.o "$(CORE)/build/libelisa_learn.a" \
+build/libelisa_learn.a: learn-library
+	@cmp -s "$(CORE)/$@" "$@" || cp "$(CORE)/$@" "$@"
+
+# Ridge fits by a program that takes its learners from Elisa Learn's library.
+build/ridge_consumer: tests/native/ridge_consumer.c tests/native/members.h build/ridge_train build/ridge_fit.o build/elisa_ridge.h build/libelisa_learn.a
+	$(CC) -Wall -Wextra -Werror -O2 -Ibuild -I"$(CORE)/build" -o "$@" "$<" build/ridge_fit.o build/libelisa_learn.a \
 		-lm -lpthread $(if $(filter Darwin,$(shell uname -s 2>/dev/null)),-framework Accelerate)
 
 # A fit shared out among processes, by a program that takes its networks from Elisa Learn's library.
-build/population_consumer: tests/native/population_consumer.c tests/native/members.h build/population.o build/elisa_population.h
-	$(MAKE) -C "$(CORE)" library
-	$(CC) -Wall -Wextra -Werror -O2 -Ibuild -I"$(CORE)/build" -o "$@" "$<" build/population.o "$(CORE)/build/libelisa_learn.a" \
+build/population_consumer: tests/native/population_consumer.c tests/native/members.h build/population.o build/elisa_population.h build/libelisa_learn.a
+	$(CC) -Wall -Wextra -Werror -O2 -Ibuild -I"$(CORE)/build" -o "$@" "$<" build/population.o build/libelisa_learn.a \
 		-lm -lpthread $(if $(filter Darwin,$(shell uname -s 2>/dev/null)),-framework Accelerate)
 
 # One network shared by processes that hold their parts on the processor, and on this machine's GPU where Elisa Learn's
 # library for it is built.
-build/blocks_consumer: tests/native/blocks_consumer.c tests/native/members.h build/blocks.o build/elisa_blocks.h
-	$(MAKE) -C "$(CORE)" library
-	$(CC) -Wall -Wextra -Werror -O2 -Ibuild -I"$(CORE)/build" -o "$@" "$<" build/blocks.o "$(CORE)/build/libelisa_learn.a" \
+build/blocks_consumer: tests/native/blocks_consumer.c tests/native/members.h build/blocks.o build/elisa_blocks.h build/libelisa_learn.a
+	$(CC) -Wall -Wextra -Werror -O2 -Ibuild -I"$(CORE)/build" -o "$@" "$<" build/blocks.o build/libelisa_learn.a \
 		-lm -lpthread $(if $(filter Darwin,$(shell uname -s 2>/dev/null)),-framework Accelerate)
 
 # The launcher and the trainer when their processes fail, are killed or are asked to stop.
