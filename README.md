@@ -688,7 +688,8 @@ process joins a group as a CPU or Metal process does.
 
 ## Test
 
-`make check` needs no compiler: it runs `ruff` and fails when Python gains
+`make check` needs no compiler: it runs `ruff`, which also refuses a Python
+function without complete type annotations, and fails when Python gains
 loops beyond those listed in `tests/python_loops.txt`, since recurring work
 belongs in Elisa. `make test-machines` gives every process a machine of its
 own: a container with its own address, on a network that no other computer

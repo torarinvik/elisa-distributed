@@ -19,7 +19,7 @@ REPORT = ("import json, os, sys; "
 
 
 class LaunchTest(unittest.TestCase):
-    def test_every_process_learns_its_place(self):
+    def test_every_process_learns_its_place(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             finished = launched(3, "-c", REPORT, folder)
             self.assertEqual(finished.returncode, 0, finished.stderr)
@@ -28,7 +28,7 @@ class LaunchTest(unittest.TestCase):
         self.assertEqual({(place["WORLD_SIZE"], place["MASTER_ADDR"], place["MASTER_PORT"]) for place in places},
                          {("3", "127.0.0.1", places[0]["MASTER_PORT"])})
 
-    def test_each_process_is_handed_its_device_in_turn(self):
+    def test_each_process_is_handed_its_device_in_turn(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             report = ("import os, sys; "
                       "open(os.path.join(sys.argv[1], os.environ['RANK']), 'w').write(os.environ['ELISA_DEVICE'])")
@@ -36,7 +36,7 @@ class LaunchTest(unittest.TestCase):
             self.assertEqual(finished.returncode, 0, finished.stderr)
             self.assertEqual([(Path(folder) / str(rank)).read_text() for rank in range(3)], ["cpu", "metal", "cpu"])
 
-    def test_a_failure_stops_the_others_and_gives_its_status(self):
+    def test_a_failure_stops_the_others_and_gives_its_status(self) -> None:
         beginning = time.monotonic()
         finished = launched(2, "-c", "import os, sys, time; time.sleep(60) if os.environ['RANK'] == '1' else sys.exit(3)")
         self.assertEqual(finished.returncode, 3)
@@ -44,8 +44,9 @@ class LaunchTest(unittest.TestCase):
         self.assertLess(time.monotonic() - beginning, 30)
 
     @unittest.skipIf(sys.platform == "win32", "Windows ends a process at once, with no signal it could catch")
-    def test_a_terminated_launcher_stops_its_processes_first(self):
+    def test_a_terminated_launcher_stops_its_processes_first(self) -> None:
         with started(2, "-c", "import os, time; print(os.getpid(), flush=True); time.sleep(60)") as launcher:
+            assert launcher.stdout is not None
             processes = [int(launcher.stdout.readline()) for _ in range(2)]
             launcher.terminate()
             self.assertEqual(launcher.wait(TIMEOUT), 128 + signal.SIGTERM)
@@ -53,12 +54,12 @@ class LaunchTest(unittest.TestCase):
             with self.assertRaises(ProcessLookupError, msg=f"process {process} still runs"):
                 os.kill(process, 0)
 
-    def test_a_module_runs_with_its_own_options(self):
+    def test_a_module_runs_with_its_own_options(self) -> None:
         finished = launched(2, "-m", "json.tool", "--help")
         self.assertEqual(finished.returncode, 0, finished.stderr)
         self.assertEqual(finished.stdout.count(f"usage: {Path(sys.executable).name} -m json.tool"), 2)
 
-    def test_wrong_options_say_how_to_use_it(self):
+    def test_wrong_options_say_how_to_use_it(self) -> None:
         for options in (("--processes", "0"), ("--processes", "2", "--devices", "cpu,,metal"), ("--port", "20000")):
             with subprocess.Popen([sys.executable, "-m", "elisa_le_distributed.launch", *options, "script.py"],
                                   env=environment(), stderr=subprocess.PIPE, text=True) as launcher:
@@ -67,13 +68,13 @@ class LaunchTest(unittest.TestCase):
             self.assertIn("usage: launch --processes N", errors)
 
     @unittest.skipIf(sys.platform == "win32", "Windows has no signals to die from")
-    def test_a_killed_process_counts_as_failed(self):
+    def test_a_killed_process_counts_as_failed(self) -> None:
         finished = launched(2, "-c", "import os, time; time.sleep(60) if os.environ['RANK'] == '0' else os.kill(os.getpid(), 9)")
         self.assertEqual(finished.returncode, 128 + signal.SIGKILL)
         self.assertIn("rank 1 exited with status 137", finished.stderr)
 
     @unittest.skipIf(sys.platform == "win32", "Windows ends a process at once, with no signal it could ignore")
-    def test_a_process_that_will_not_stop_is_ended(self):
+    def test_a_process_that_will_not_stop_is_ended(self) -> None:
         ignoring = "import os, signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(1); "
         beginning = time.monotonic()
         finished = launched(2, "-c", ignoring + "time.sleep(60) if os.environ['RANK'] == '1' else sys.exit(4)")

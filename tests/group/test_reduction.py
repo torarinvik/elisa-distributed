@@ -1,5 +1,7 @@
 """Real process groups, independent rows and rank-consistent rejection."""
 
+from __future__ import annotations
+
 import os
 import sys
 import time
@@ -22,14 +24,19 @@ from group.test_collectives import collectively
 PLAN = RidgePlan(2, 1, "encoder-a", "output-a", "v1", "batch-a")
 
 
-def prior():
+def prior() -> tuple[array[float], array[float]]:
     return array("d", [2, 1, 3]), array("d", [1, -1])
 
 
-def worker(*, lose_worker=False):
+def unwanted(upper: array[float], targets: array[float]) -> None:
+    """An accumulator that no rank may reach."""
+    raise AssertionError("a fit that was refused accumulated rows")
+
+
+def worker(*, lose_worker: bool = False) -> None:
     with ProcessGroup.from_environment(timeout=TIMEOUT) as group:
         # Uneven shards, including an empty rank. The prior is nontrivial.
-        def add(upper, targets):
+        def add(upper: array[float], targets: array[float]) -> None:
             if group.rank:
                 _ridge.update(upper, targets, 2, array("d", [1, group.rank]) * group.rank,
                               array("d", [2]) * group.rank)
@@ -44,7 +51,7 @@ def worker(*, lose_worker=False):
         if group.size == 3:
             votes = 0
 
-            def withdraw():
+            def withdraw() -> bool:
                 nonlocal votes
                 votes += 1
                 return votes == 5
@@ -58,18 +65,17 @@ def worker(*, lose_worker=False):
         candidate = fit(group, PLAN, group.rank, *prior(), add, measure_cpu=timed)
         paired = fit(group, PLAN, group.rank, *prior(), add, paired=True)
         tree = fit(group, PLAN, group.rank, *prior(), add, tree=True, measure_cpu=timed)
-        if group.is_root:
-            unittest.TestCase().assertEqual(candidate.upper, tree.upper)
-            unittest.TestCase().assertEqual(candidate.targets, tree.targets)
-            unittest.TestCase().assertEqual(candidate.weights, tree.weights)
-            unittest.TestCase().assertEqual(sum(map(len, tree.tree_cpu_ns)), group.size - 1)
-            unittest.TestCase().assertEqual(candidate.upper, paired.upper)
-            unittest.TestCase().assertEqual(candidate.targets, paired.targets)
-            unittest.TestCase().assertEqual(candidate.weights, paired.weights)
         if not group.is_root:
-            assert candidate is None
+            assert candidate is None and paired is None and tree is None
             return
+        assert candidate is not None and paired is not None and tree is not None
+        for other in (tree, paired):
+            unittest.TestCase().assertEqual(candidate.upper, other.upper)
+            unittest.TestCase().assertEqual(candidate.targets, other.targets)
+            unittest.TestCase().assertEqual(candidate.weights, other.weights)
+        unittest.TestCase().assertEqual(sum(map(len, tree.tree_cpu_ns)), group.size - 1)
         if timed:
+            assert candidate.reduction_cpu_ns is not None
             unittest.TestCase().assertGreaterEqual(candidate.reduction_cpu_ns, 0)
         upper, targets = prior()
         for rank in range(1, group.size):
@@ -84,13 +90,13 @@ def worker(*, lose_worker=False):
 
 
 class ReductionTest(unittest.TestCase):
-    def test_process_tree(self):
+    def test_process_tree(self) -> None:
         for count in (1, 2, 3, 4, 5):
             with self.subTest(count=count):
                 result = launched(count, "-c", "from group.test_reduction import worker; worker()")
                 self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_new_group_after_worker_disappears(self):
+    def test_new_group_after_worker_disappears(self) -> None:
         command = "from group.test_reduction import worker; "
         lost = launched(3, "-c", command + "worker(lose_worker=True)")
         self.assertNotEqual(lost.returncode, 0)
@@ -100,8 +106,8 @@ class ReductionTest(unittest.TestCase):
         retry = launched(3, "-c", command + "worker()")
         self.assertEqual(retry.returncode, 0, retry.stderr)
 
-    def test_tree_relay_and_recovery(self):
-        def run(group):
+    def test_tree_relay_and_recovery(self) -> None:
+        def run(group: ProcessGroup) -> None:
             local = array("d", [group.rank]) * 262144
             incoming = array("d", [-1]) * len(local)
             group._tree_doubles(local, incoming, 2)
@@ -109,7 +115,7 @@ class ReductionTest(unittest.TestCase):
                 self.assertEqual(incoming, array("d", [group.rank + 2]) * len(local))
             self.assertEqual(local[0], group.rank)
 
-            def invalid(triangle, targets):
+            def invalid(triangle: array[float], targets: array[float]) -> None:
                 if group.rank == 5:
                     triangle[0] = 0.0
 
@@ -119,18 +125,17 @@ class ReductionTest(unittest.TestCase):
                 fit(group, PLAN, group.rank, *prior(), invalid, tree=True)
             reference = fit(group, PLAN, group.rank, *prior(), lambda *_: None)
             result = fit(group, PLAN, group.rank, *prior(), lambda *_: None, tree=True)
-            if group.is_root:
+            self.assertEqual(group.is_root, result is not None)
+            if result is not None and reference is not None:
                 self.assertEqual(result.weights, reference.weights)
                 self.assertEqual(list(map(len, result.tree_cpu_ns)), [3, 0, 1, 0, 2, 0, 0])
-            else:
-                self.assertIsNone(result)
 
         for local in (True, False):
             collectively(7, run, unix_sockets=local)
 
-    def test_pair_failure_and_mode_mismatch_allow_retry(self):
-        def run(group):
-            def invalid(triangle, targets):
+    def test_pair_failure_and_mode_mismatch_allow_retry(self) -> None:
+        def run(group: ProcessGroup) -> None:
+            def invalid(triangle: array[float], targets: array[float]) -> None:
                 if group.rank == 1:
                     triangle[0] = 0.0
 
@@ -143,8 +148,8 @@ class ReductionTest(unittest.TestCase):
 
         collectively(4, run, unix_sockets=False)
 
-    def test_pair_transfer_exceeds_socket_buffers(self):
-        def run(group):
+    def test_pair_transfer_exceeds_socket_buffers(self) -> None:
+        def run(group: ProcessGroup) -> None:
             local = array("d", [group.rank]) * 262144
             right = group._pair_doubles(local)
             if group.rank in (0, 2):
@@ -155,8 +160,8 @@ class ReductionTest(unittest.TestCase):
 
         collectively(5, run, unix_sockets=False)
 
-    def test_mismatches_fail_on_every_rank_before_work(self):
-        def run(group):
+    def test_mismatches_fail_on_every_rank_before_work(self) -> None:
+        def run(group: ProcessGroup) -> None:
             for field, value in (("encoder", "b"), ("alphabet", "b"), ("version", "b"),
                                  ("batch", "b"), ("outputs", 2), ("width", 3),
                                  ("prior", None), ("precision", None), ("duplicate", None)):
@@ -172,19 +177,19 @@ class ReductionTest(unittest.TestCase):
                     else:
                         plan = replace(plan, **{field: value})
                 with self.assertRaisesRegex(ReductionError, "incompatible"):
-                    fit(group, plan, shard, upper, targets, self.fail)
+                    fit(group, plan, shard, upper, targets, unwanted)
 
         collectively(2, run)
 
-    def test_failed_fit_does_not_change_prior_or_poison_retry(self):
-        def run(group):
+    def test_failed_fit_does_not_change_prior_or_poison_retry(self) -> None:
+        def run(group: ProcessGroup) -> None:
             upper, targets = prior()
 
-            def fail(local, responses):
+            def fail(local: array[float], responses: array[float]) -> None:
                 if group.rank == 1:
                     raise RuntimeError("cancelled")
 
-            def invalid(local, responses):
+            def invalid(local: array[float], responses: array[float]) -> None:
                 if group.rank == 2:
                     responses[0] = float("nan")
 
@@ -193,52 +198,56 @@ class ReductionTest(unittest.TestCase):
                     fit(group, PLAN, group.rank, upper, targets, callback)
                 self.assertEqual((upper, targets), prior())
             result = fit(group, PLAN, group.rank, upper, targets, lambda *_: None)
-            if group.is_root:
+            self.assertEqual(group.is_root, result is not None)
+            if result is not None:
                 for before, after in zip(upper, result.upper):
                     self.assertAlmostEqual(before, after)
 
         collectively(3, run)
 
-    def test_withdrawal_at_every_boundary_preserves_retry(self):
-        def run(group):
+    def test_withdrawal_at_every_boundary_preserves_retry(self) -> None:
+        def run(group: ProcessGroup) -> None:
             upper, targets = prior()
             additions = 0
 
-            def append(factor, projected):
+            def append(factor: array[float], projected: array[float]) -> None:
                 nonlocal additions
                 additions += 1
                 _ridge.update(factor, projected, 2, array("d", [1, group.rank]), array("d", [2]))
 
-            for options, checkpoints in (({}, 3), ({"paired": True}, 4), ({"tree": True}, 5)):
-                expected = fit(group, PLAN, group.rank, upper, targets, append, **options)
+            for paired, tree, checkpoints in ((False, False, 3), (True, False, 4), (False, True, 5)):
+                expected = fit(group, PLAN, group.rank, upper, targets, append, paired=paired, tree=tree)
                 for boundary in range(1, checkpoints + 1):
                     additions = 0
                     votes = 0
 
-                    def withdraw(boundary=boundary):
+                    def withdraw(boundary: int = boundary) -> bool:
                         nonlocal votes
                         votes += 1
                         return votes == boundary
 
                     with self.assertRaises(ReductionCancelled):
-                        fit(group, PLAN, group.rank, upper, targets, append, **options,
+                        fit(group, PLAN, group.rank, upper, targets, append, paired=paired, tree=tree,
                             cancelled=withdraw if group.rank == 1 else None)
                     self.assertEqual(additions, int(boundary > 1))
                     self.assertEqual((upper, targets), prior())
                     actual = fit(group, PLAN, group.rank, upper, targets, append,
-                                 cancelled=lambda: False, **options)
+                                 cancelled=lambda: False, paired=paired, tree=tree)
                     self.assertEqual(actual, expected)
 
         collectively(3, run)
 
-    def test_probe_failure_is_collective(self):
-        def run(group):
-            def broken():
+    def test_probe_failure_is_collective(self) -> None:
+        def run(group: ProcessGroup) -> None:
+            def broken() -> bool:
                 raise RuntimeError("probe failed")
 
-            for probe in (broken, lambda: None):
+            def no_answer() -> bool:
+                return None  # type: ignore[return-value]  # as a careless probe does
+
+            for probe in (broken, no_answer):
                 with self.assertRaisesRegex(ReductionError, "probe failed"):
-                    fit(group, PLAN, group.rank, *prior(), self.fail,
+                    fit(group, PLAN, group.rank, *prior(), unwanted,
                         cancelled=probe if group.is_root else None)
             self.assertEqual(group.all_reduce_sum([1]), (2.0,))
 

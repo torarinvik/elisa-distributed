@@ -9,31 +9,34 @@
 Each process writes what it saw to FOLDER/<rank>.json: the losses, and a
 fingerprint of its parameters, which every process should share.
 """
+from __future__ import annotations
+
 import hashlib
 import json
 from pathlib import Path
 import sys
+from typing import Any
 
 from data_parallel import scenario
 from elisa_le_distributed import DataParallelNetwork, ProcessGroup
 
 
-def fingerprint(network):
+def fingerprint(network: DataParallelNetwork) -> str:
     layers = network.local.state_dict()["layers"]
     return hashlib.sha256(json.dumps([[layer["weights"], layer["bias"]] for layer in layers]).encode()).hexdigest()
 
 
-def main(step, settings, device, folder):
-    folder = Path(folder)
+def main(step: str, settings: str, device: str, folder: Path) -> None:
+    reported: dict[str, Any]
     with ProcessGroup.from_environment(timeout=120) as group:
         if step == "train":
             network = DataParallelNetwork.from_widths(scenario.BATCH, scenario.WIDTHS, group=group, device=device,
-                                                      **scenario.OPTIONS)
+                                                      seed=scenario.SEED, **scenario.OPTIONS)
             saved = ("first.json", "final.json")
             reported = scenario.trained(network, settings, after_call=lambda number: network.save(folder / saved[number]))
         elif step in ("hooked", "native", "checkpoint"):
             network = DataParallelNetwork.from_widths(scenario.BATCH, scenario.WIDTHS, group=group, device=device,
-                                                      **scenario.OPTIONS)
+                                                      seed=scenario.SEED, **scenario.OPTIONS)
             left = step == "checkpoint"
             if left:
                 network.resume(folder / "first.blocks")
@@ -41,9 +44,9 @@ def main(step, settings, device, folder):
             for number, first in enumerate((0, scenario.CALLS[0])):
                 if left and number == 0:
                     continue
-                hook = {"before_step": id} if step == "hooked" else {}
-                reported["returned"].append(network.train_blocks(*scenario.frames(first, scenario.CALLS[number]), **hook,
-                                                                 **scenario.SETTINGS[settings]))
+                inputs, targets = scenario.frames(first, scenario.CALLS[number])
+                reported["returned"].append(network.train_blocks(
+                    inputs, targets, before_step=scenario.unmoved if step == "hooked" else None, **scenario.SETTINGS[settings]))
                 if step == "native" and number == 0:
                     network.checkpoint(folder / "first.blocks")
         else:
@@ -55,4 +58,5 @@ def main(step, settings, device, folder):
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:])
+    step, settings, device, folder = sys.argv[1:]
+    main(step, settings, device, Path(folder))

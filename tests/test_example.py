@@ -15,14 +15,14 @@ SINGLE_PROCESS_EXAMPLE = Path(elisa_learn.__file__).resolve().parents[2] / "exam
 
 @unittest.skipUnless(SINGLE_PROCESS_EXAMPLE.exists(), "the core library's examples are not beside its sources")
 class ExampleTest(unittest.TestCase):
-    def test_every_process_count_prints_what_one_process_prints(self):
+    def test_every_process_count_prints_what_one_process_prints(self) -> None:
         self.assert_prints_as_one_process("cpu", (2, 3))
 
     @unittest.skipUnless(block_device() == "metal", "needs the core library's Metal backend")
-    def test_two_processes_on_metal_print_what_one_process_prints_on_metal(self):
+    def test_two_processes_on_metal_print_what_one_process_prints_on_metal(self) -> None:
         self.assert_prints_as_one_process("metal", (2,))
 
-    def assert_prints_as_one_process(self, device, process_counts):
+    def assert_prints_as_one_process(self, device: str, process_counts: tuple[int, ...]) -> None:
         alone = subprocess.run([sys.executable, str(SINGLE_PROCESS_EXAMPLE), "--device", device], env=environment(),
                                capture_output=True, text=True, timeout=TIMEOUT * 6)
         self.assertEqual(alone.returncode, 0, alone.stderr)
@@ -34,7 +34,7 @@ class ExampleTest(unittest.TestCase):
 
 
 class DataParallelExampleTest(unittest.TestCase):
-    def test_two_processes_print_what_one_prints(self):
+    def test_two_processes_print_what_one_prints(self) -> None:
         for device in filter(None, ("cpu", block_device())):
             with self.subTest(device=device):
                 printed = []

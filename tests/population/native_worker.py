@@ -1,6 +1,8 @@
 """Run by the launcher as `native_worker.py CASE FOLDER`: fits of one DistributedPopulation, natively and in Python.
 Each process writes what it reported to FOLDER/<rank>.json."""
 
+from __future__ import annotations
+
 import json
 import os
 import signal
@@ -8,7 +10,8 @@ import sys
 import threading
 from pathlib import Path
 from random import Random
-from typing import Any
+from typing import TYPE_CHECKING, Any
+from unittest.mock import patch
 
 from elisa_learn import DenseGLE, MultilayerGLE
 
@@ -18,6 +21,13 @@ from elisa_le_distributed import (
     ProcessGroup,
     _population,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from elisa_learn.networks._dense_network import Fitted
+
+    Losses = tuple[float, ...]
 
 COUNT, BATCH, WIDTHS, FRAMES = 5, 2, (3, 6, 2), 12
 TIMING = {"dt": 0.1, "tau_m": 0.4, "tau_r": 0.3}
@@ -37,24 +47,22 @@ def carry_on(epoch: int, losses: tuple[float, ...]) -> None:
     """A callback, which only the loop in Python can call."""
 
 
-def fitted(population: DistributedPopulation, case: dict[str, Any], **options: Any) -> tuple[Any, int]:
+def fitted(population: DistributedPopulation, case: dict[str, Any], **options: object) -> tuple[list[Any], int]:
     """What a fit reports, and how many native calls it took."""
-    settings = {**TIMING, "epochs": 12, "eta": 0.05, **case, **options}
+    settings: dict[str, Any] = {**TIMING, "epochs": 12, "eta": 0.05, **case, **options}
     if settings.pop("held", False):
         settings["validation"] = frames(3, 3), frames(4, 2)
-    calls = []
+    calls: list[bool] = []
     taken = _population.taken_together
 
-    def counted(*arguments: Any) -> Any:
-        result = taken(*arguments)
+    def counted(group: ProcessGroup, everyone: int, prepared: Callable[[], Callable[..., Fitted[Losses]] | None]
+                ) -> Fitted[Losses] | None:
+        result = taken(group, everyone, prepared)
         calls.append(result is not None)
         return result
 
-    _population.taken_together = counted
-    try:
+    with patch.object(_population, "taken_together", counted):
         history = population.fit(frames(1, 3), frames(2, 2), **settings)
-    finally:
-        _population.taken_together = taken
     return [history, history.validation, history.best_epoch, population.state_dicts()], sum(calls)
 
 
@@ -101,7 +109,7 @@ def diverging(group: ProcessGroup) -> dict[str, Any]:
     messages = []
     for how in ({}, {"callback": carry_on}):
         try:
-            fitted(DistributedPopulation.from_widths(COUNT, BATCH, WIDTHS, group=group, seed=5), {}, epochs=400, eta=60.0, **how)
+            fitted(DistributedPopulation.from_widths(COUNT, BATCH, WIDTHS, group=group, seed=5), how, epochs=400, eta=60.0)
         except FloatingPointError as error:
             messages.append(str(error))
     return {"messages": messages}

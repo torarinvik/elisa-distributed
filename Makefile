@@ -42,13 +42,13 @@ build/transport.o: $(NATIVE_SOURCES)
 test: all ridge population blocks
 	PYTHONPATH="src:$(CORE)/src$${PYTHONPATH:+:$$PYTHONPATH}" "$(PYTHON)" -m unittest discover -s tests -v
 
-# What needs no compiler: ruff on the code, and that no Python file loops more than its entry in
-# tests/python_loops.txt.
+# What needs no compiler: ruff on the code, which also finds functions without complete type annotations, and that no
+# Python file loops more than its entry in tests/python_loops.txt.
 RUFF ?= ruff
 
 .PHONY: check
 check:
-	$(RUFF) check --select E4,E7,E9,F .
+	$(RUFF) check --select E4,E7,E9,F,ANN .
 	"$(PYTHON)" tests/test_python_loops.py
 
 .PHONY: clean

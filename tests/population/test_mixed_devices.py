@@ -16,8 +16,8 @@ GPU = block_device()
 @unittest.skipUnless(GPU, "a mixed group needs a GPU beside the CPU: build the core library's Metal, CUDA or ROCm "
                           "backend")
 class MixedDevicesTest(unittest.TestCase):
-    def test_a_cpu_process_and_a_gpu_process_train_one_population(self):
-        devices = ["cpu", GPU]
+    def test_a_cpu_process_and_a_gpu_process_train_one_population(self) -> None:
+        devices = ["cpu", GPU or "cpu"]
         with tempfile.TemporaryDirectory() as folder:
             finished = launched(2, WORKER, "mixed", folder, options=("--devices", ",".join(devices)))
             self.assertEqual(finished.returncode, 0, finished.stderr)
@@ -26,7 +26,8 @@ class MixedDevicesTest(unittest.TestCase):
         self.assertEqual(reports[0]["losses"], reports[1]["losses"], "every process reports every network's losses")
         for report, device in zip(reports, devices):
             alone = scenario.trained_twice(GLEPopulation.from_widths(scenario.COUNT, scenario.BATCH, scenario.WIDTHS,
-                                                                     device=device, **scenario.OPTIONS))
+                                                                     device=device, seed=scenario.SEED,
+                                                                     **scenario.OPTIONS))
             for network in report["networks"]:
                 with self.subTest(device=device, network=network):
                     found = [losses[network] for losses in report["losses"]]
