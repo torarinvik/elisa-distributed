@@ -142,6 +142,17 @@ class CollectivesTest(unittest.TestCase):
             self.assertEqual(group.all_gather_bytes(b"y"), [b"y"])
             self.assertEqual(group.all_reduce_sum([1.5, -2.0]), (1.5, -2.0))
 
+    def test_a_number_is_no_bytes(self):
+        """`bytes` makes that many zeros of it, which as a secret anyone could guess."""
+        with self.assertRaises(TypeError):
+            ProcessGroup(0, 1, port=free_port(), secret=20)
+        with ProcessGroup(0, 1, port=free_port()) as group:
+            for moved in (group.broadcast_bytes, group.gather_bytes, group.all_gather_bytes):
+                with self.subTest(moved=moved.__name__), self.assertRaises(TypeError):
+                    moved(20)
+            with self.assertRaisesRegex(TypeError, "rank 0 is the root of the broadcast"):
+                group.broadcast_bytes()
+
     def test_large_messages_arrive_whole(self):
         payload = bytes(range(256)) * 40000
         outcomes = self.collectively(3, lambda group: group.broadcast_bytes(

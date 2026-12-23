@@ -48,6 +48,11 @@ def _bytes_in(data):
     return (c_uint8 * len(data)).from_buffer_copy(data) if len(data) else None
 
 
+def _bytes_of(data):
+    """A copy of the bytes that `data` holds. A number is refused, of which `bytes` would make that many zeros."""
+    return bytes(memoryview(data))
+
+
 def _is_loopback(address):
     """Whether `address` says that every process runs on this machine. The name of a machine never does, although it
     may stand for a loopback address there, since it stands for another elsewhere."""
@@ -119,7 +124,7 @@ class ProcessGroup:
         self._block_loss = (c_double * 1)()
         host = address.encode()
         prefix = _socket_prefix(address, port) if unix_sockets else b""
-        secret = b"" if secret is None else secret.encode() if isinstance(secret, str) else bytes(secret)
+        secret = b"" if secret is None else secret.encode() if isinstance(secret, str) else _bytes_of(secret)
         self._unix_sockets = bool(prefix) and size > 1
         message = create_string_buffer(_MESSAGE_BYTES)
         places = (c_uint64 * size)()
@@ -189,7 +194,9 @@ class ProcessGroup:
         """Every process's copy of the bytes `data` holds on rank `root`; the other processes pass nothing."""
         root = self._root(root)
         if self._rank == root:
-            data = bytes(data)
+            if data is None:
+                raise TypeError(f"rank {root} is the root of the broadcast, so it must pass the bytes to send")
+            data = _bytes_of(data)
         length = bytearray(_LENGTH.pack(len(data)) if self._rank == root else _LENGTH.size)
         self._broadcast(length, root)
         payload = bytearray(data) if self._rank == root else bytearray(_LENGTH.unpack(length)[0])
@@ -198,7 +205,7 @@ class ProcessGroup:
 
     def gather_bytes(self, data):
         """Every process's `data`, in rank order, on rank 0; None on the other processes."""
-        data = bytes(data)
+        data = _bytes_of(data)
         if self._size == 1:
             return [data]
         lengths = self._gathered(_LENGTH.pack(len(data)), [_LENGTH.size] * self._size, "elisa_group_gather")
@@ -250,7 +257,7 @@ class ProcessGroup:
 
     def all_gather_bytes(self, data):
         """Every process's `data`, in rank order, on every process."""
-        data = bytes(data)
+        data = _bytes_of(data)
         lengths = self._gathered(_LENGTH.pack(len(data)), [_LENGTH.size] * self._size, "elisa_group_all_gather")
         counts = [_LENGTH.unpack_from(lengths, position * _LENGTH.size)[0] for position in range(self._size)]
         return self._split(self._gathered(data, counts, "elisa_group_all_gather"), counts)
