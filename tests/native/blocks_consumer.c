@@ -14,6 +14,9 @@ enum { MOST = 4, BATCH = 6, INPUTS = 3, HIDDEN = 8, OUTPUTS = 2, STEPS = 40, LEN
        PROGRESS = 8 };
 /* What holds every process's network. */
 enum { PROCESSOR, GPU };
+/* What a group is for: to learn, to lose a process at some moment, to see a device fail, or to lose a process in its second
+   pass of a kind, whose number is added to the last. */
+enum { LEARNING, LOSING, STUMBLING, DYING };
 
 #define REQUIRE(condition)                                                                  \
     do {                                                                                    \
@@ -56,7 +59,7 @@ static Case cases[] = {
     {{TIMES, .eta = 0.5}, {CURVED, .kind = 1, .probe_every = 1, .invert_every = 2, .rows = 3, .seed = 7}, 0},
     {{TIMES, .eta = 0.5, .calibrated = 1}, {CURVED, .kind = 2, .trust = 1, .probe_every = 1, .invert_every = 1}, 0},
 };
-enum { CASES = sizeof cases / sizeof *cases, MOMENTUM = 1 };
+enum { CASES = sizeof cases / sizeof *cases, MOMENTUM = 1, TRUSTED = 4 };
 
 /* One process's part of a network, on its device. */
 typedef struct {
@@ -342,13 +345,85 @@ static void refused(int32_t *ring) {
     removed(&part);
 }
 
+/* The kinds of passes that a block makes, in their order. */
+enum { CREDIT, PROBE, STEP, REPLAY, KINDS };
+
+/* The device's own functions, and where they stop working: at the call of this number, counted from one, or the process
+   dies in its second pass of this kind. */
+static ElisaBlockDevice sound;
+static int calls, failing_call, deadly_kind = KINDS, passes[KINDS];
+
+static int32_t failing(void) { return ++calls == failing_call; }
+
+static int32_t run_blocks(uintptr_t trainer, uint32_t *layers, uint32_t layer_count, uint32_t networks, uintptr_t frames,
+                          uintptr_t signals, uint32_t batch, uint32_t steps, float dt, float tau_m, float tau_r, float eta,
+                          float keep, ElisaLearnPhasePlan *plan, float *losses, uintptr_t captured, uint32_t *taken,
+                          uint8_t *text, size_t size) {
+    const int kind = plan->probing ? PROBE : plan->phases == 1 ? REPLAY : (plan->phases & 1) != 0 ? CREDIT : STEP;
+    if (failing()) return 0;
+    if (++passes[kind] == 2 && kind == deadly_kind) ended_at_once();
+    return ((__typeof__(&run_blocks))sound.run_blocks)(trainer, layers, layer_count, networks, frames, signals, batch, steps, dt,
+                                                       tau_m, tau_r, eta, keep, plan, losses, captured, taken, text, size);
+}
+
+static int32_t read_blocks(uintptr_t trainer, float *values, size_t count, uint32_t first, uint8_t *text, size_t size) {
+    return !failing() && ((__typeof__(&read_blocks))sound.read_blocks)(trainer, values, count, first, text, size);
+}
+
+static int32_t write_blocks(uintptr_t trainer, const float *values, size_t count, uint32_t first, uint8_t *text, size_t size) {
+    return !failing() && ((__typeof__(&write_blocks))sound.write_blocks)(trainer, values, count, first, text, size);
+}
+
+static int32_t read_state(uintptr_t trainer, float *values, size_t count, uint8_t *text, size_t size) {
+    return !failing() && ((__typeof__(&read_state))sound.read_state)(trainer, values, count, text, size);
+}
+
+static int32_t newton(uintptr_t trainer, uint32_t action, uint32_t layer_count, uint32_t networks, float amount, uint32_t rows,
+                      uint8_t *text, size_t size) {
+    return !failing() && ((__typeof__(&newton))sound.newton)(trainer, action, layer_count, networks, amount, rows, text, size);
+}
+
+/* Learn for three blocks, a curved step each, of which the first and the last draw a probe. */
+static int32_t stumbled(int device, uint32_t rank, uint32_t size, int32_t *sockets, int32_t *ring) {
+    double losses[BLOCKS];
+    Part part = placed(device, cases[TRUSTED].moments, rank, size, sockets, ring);
+    part.plan.steps = 3 * LENGTH;
+    sound = part.device;
+    part.device.run_blocks = (uintptr_t)run_blocks;
+    part.device.read_blocks = (uintptr_t)read_blocks;
+    part.device.write_blocks = (uintptr_t)write_blocks;
+    part.device.read_state = (uintptr_t)read_state;
+    part.device.newton = (uintptr_t)newton;
+    calls = 0;
+    message[0] = 0;
+    int32_t status = trained(&part, &cases[TRUSTED], 0, losses, 0, NULL);
+    removed(&part);
+    return status;
+}
+
+/* Wherever the device of one process fails, that process says so, the others hear of it and all stay a group. */
+static void stumbling(int device, uint32_t rank, uint32_t size, int32_t *sockets, int32_t *ring) {
+    REQUIRE(stumbled(device, rank, size, sockets, ring) == 0);
+    const int every_call = calls;
+    REQUIRE(every_call > 30);
+    for (int call = 1; call <= every_call; call++) {
+        const int here = (uint32_t)call % size == rank;
+        failing_call = here ? call : 0;
+        const int32_t status = stumbled(device, rank, size, sockets, ring);
+        if (status != (here ? 64 : 13)) fprintf(stderr, "rank %u, call %d: status %d\n", rank, call, status);
+        REQUIRE(status == (here ? 64 : 13) && (here || strstr((char *)message, "another process") != NULL));
+    }
+    failing_call = 0;
+    REQUIRE(stumbled(device, rank, size, sockets, ring) == 0);
+}
+
 static void *dying(void *unused) {
     pause_for(1000);
     ended_at_once();
     return unused;
 }
 
-static void member(uint32_t rank, uint16_t port, const char *prefix, int lost, uint32_t size, int device) {
+static void member(uint32_t rank, uint16_t port, const char *prefix, int purpose, uint32_t size, int device) {
     int32_t sockets[MOST], ring[2];
     uint64_t places[MOST];
     const char *address = "127.0.0.1";
@@ -356,7 +431,12 @@ static void member(uint32_t rank, uint16_t port, const char *prefix, int lost, u
     REQUIRE(elisa_group_connect(rank, (const uint8_t *)address, strlen(address), port, (const uint8_t *)prefix, strlen(prefix),
                                 20, sockets, size, ring, 2, places, size, message, sizeof message));
     snprintf(path, sizeof path, "%s.blocks", prefix);
-    if (lost) {
+    if (purpose >= DYING) {
+        if (rank == 1) deadly_kind = purpose - DYING;
+        REQUIRE(stumbled(device, rank, size, sockets, ring) == 13 && message[0] != 0);
+        _exit(0);
+    }
+    if (purpose == LOSING) {
         /* Rank 1 dies in the middle of a call, and the others hear of it. */
         pthread_t thread;
         double *many = calloc(MANY, sizeof *many);
@@ -371,23 +451,31 @@ static void member(uint32_t rank, uint16_t port, const char *prefix, int lost, u
             _exit(0);
         }
     }
-    for (size_t place = 0; place < CASES; place++) learned_together(device, &cases[place], rank, size, sockets, ring, path);
-    ended_together(device, rank, size, sockets, ring);
-    if (rank == 0) file_removed(path);
+    if (purpose == STUMBLING) {
+        stumbling(device, rank, size, sockets, ring);
+    } else {
+        for (size_t place = 0; place < CASES; place++) learned_together(device, &cases[place], rank, size, sockets, ring, path);
+        ended_together(device, rank, size, sockets, ring);
+        if (rank == 0) file_removed(path);
+    }
     elisa_group_close(sockets, size);
     elisa_group_close(ring, 2);
 }
 
-/* Groups of two, three and four processes learn on DEVICE. In a last one the process of rank 1 dies in the middle. */
+/* Groups of two, three and four processes learn on DEVICE. Then the device of one process fails wherever it can, and at last
+   processes die: one in the middle, and one in each kind of pass. */
 static int failed_groups(int device, int first_port) {
     char rest[64];
     int failed = 0;
     for (int size = 2; size <= MOST; size++) {
-        snprintf(rest, sizeof rest, "0 %d %d", size, device);
-        failed += failed_members(size, test_port(first_port + size), rest, -1);
+        snprintf(rest, sizeof rest, "%d %d %d", LEARNING, size, device);
+        failed += failed_members(size, test_port(first_port++), rest, -1);
     }
-    snprintf(rest, sizeof rest, "1 %d %d", MOST - 1, device);
-    return failed + failed_members(MOST - 1, test_port(first_port + MOST + 1), rest, 1);
+    for (int purpose = LOSING; purpose < DYING + KINDS; purpose++) {
+        snprintf(rest, sizeof rest, "%d %d %d", purpose, MOST - 1, device);
+        failed += failed_members(MOST - 1, test_port(first_port++), rest, purpose == STUMBLING ? -1 : 1);
+    }
+    return failed;
 }
 
 int main(int count, char **arguments) {
@@ -417,7 +505,7 @@ int main(int count, char **arguments) {
     putenv(variable);
     for (size_t place = 0; place < CASES; place++) learned_alone(&cases[place], ring);
     refused(ring);
-    int failed = failed_groups(PROCESSOR, 13);
+    int failed = failed_groups(PROCESSOR, 15);
     puts("blocks_consumer: trained on the processor");
     if (backend == NULL) {
         puts("blocks_consumer: the GPU is skipped, for Elisa Learn has no library for one built here");

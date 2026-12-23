@@ -1,0 +1,232 @@
+"""
+Processes that train one network of Elisa Learn's, from a program in Elisa
+alone. The launcher starts it as a group. Every process learns from its own
+samples, on the processor and then, where the arguments name a device and the
+folder of its backend, on a copy there. The network must become the one that
+the whole batch makes on one process, and the same on all of them.
+"""
+include "../../src/native/blocks/shared_networks.elisa"
+include "std:elisacore_program.elisa"
+
+const Batch: usize = 6
+const Inputs: usize = 3
+const Hidden: usize = 9
+const Outputs: usize = 2
+const Steps: usize = 40
+const Near: f64 = 0.0001
+
+# Anything that a test runs into besides a wrong number.
+error Mishap:
+    Refused
+
+# A process's part of the group.
+struct Member:
+    rank: u32
+    sockets: darray[i32]
+    ring: darray[i32]
+    message: darray[u8]
+
+struct Rules:
+    network: NetworkRule
+    block: BlockRule
+    descent: Descent
+
+struct Frames:
+    inputs: darray[f32]
+    targets: darray[f32]
+
+# Where a learner works: here, or on the device with this handle.
+enum Holder:
+    Processor
+    Device(handle: uintptr)
+
+def number_in(name: cstr) -> u32 can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+    text: darray[u8] = Program::variable(name)
+    (value * 10 + (digit - 48).u32() for digit in text with value: u32 = 0)
+
+def joined() -> Member error[Mishap] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast, Thread.Sleep]:
+    rank = number_in("RANK")
+    sockets: mutable darray[i32] = [-1 for _ in 0..<number_in("WORLD_SIZE")]
+    ring: mutable darray[i32] = [-1, -1]
+    message: mutable darray[u8] = [0 for _ in 0..<512]
+    _ =
+        address: darray[u8] = Program::variable("MASTER_ADDR")
+        places: mutable darray[u64] = [0 for _ in sockets]
+        raise Mishap.Refused if Group::connect(rank, address[:], number_in("MASTER_PORT").u16(), address[0:0], 20, sockets[:], ring[:], places[:], message[:]) == 0
+    Member{rank: rank, sockets: sockets, ring: ring, message: message}
+
+def seat_of(member: mutable Member&) -> BlockGroups::Seat can[Abort.Panic]:
+    BlockGroups::Seat{rank: member.rank, timeout: 20, sockets: member.sockets[:], ring: member.ring[:], message: member.message[:]}
+
+# The first processes have more samples than the last.
+def share_of(rank: usize, size: usize) -> usize:
+    Batch / size + (1 if rank < Batch % size else 0)
+
+def samples_of(rank: usize, size: usize) -> SampleRange:
+    SampleRange{first: (total + share_of(before, size) for before in 0..<rank with total: usize = 0).u32(), whole: Batch.u32()}
+
+def rules(number: usize) -> Rules can[Abort.Panic]:
+    descent: Descent = Descent.Adam(0.8, 0.99, 0.00000001) if number == 1 else Descent.Plain
+    zero = BlockRules::plain(5, 0.1)
+    curved = CurvatureRule{source: CurvatureSource.GaussNewton if number == 2 else CurvatureSource.EmpiricalFisher, damping: 0.1, floor: 0.01, decay: 0.95, bound: 0.005, probe_every: 2, invert_every: 1, block: 0, seed: 7, trust: true}
+    rows = DenseNetworks::rule_for_rows(0.0, descent)
+    Rules{
+        network: NetworkRule{..rows, dt: 0.1, tau_m: 0.4, tau_r: 0.3},
+        block: BlockRule{..zero, boundary: BlockLayout::Boundary.Calibrated, forgetting: 0.99, curvature: curved if number >= 2 else zero.curvature},
+        descent: descent
+    }
+
+def frames(samples: SampleRange, count: usize) -> Frames can[Memory.Allocate]:
+    Frames{inputs: wave(samples.first.usize(), count, Inputs, 0.7), targets: wave(samples.first.usize(), count, Outputs, 0.3)}
+
+# What COUNT samples from FIRST on have of a batch's frames.
+def wave(first: usize, count: usize, width: usize, pace: f64) -> darray[f32] can[Memory.Allocate]:
+    [(sin(pace * ((step * Batch + sample) * width + place).f64()) * 0.5).f32() for step in 0..<Steps for sample in first..<first + count for place in 0..<width]
+
+def network(batch: usize, descent: Descent) -> OwnedNetwork error[Mishap] can[Memory.Allocate, Abort.Panic]:
+    layers: LayerPlan[2] = [LayerPlan{outputs: Hidden.u64(), activation: Activation::Kind.HyperbolicTangent}, LayerPlan{outputs: Outputs.u64()}]
+    catch DenseNetworks::made(batch.u64(), Inputs.u64(), layers[:], descent, 3):
+        made: move made
+        error _: raise Mishap.Refused
+
+# Every layer's weights and biases.
+def weights(network: DenseNetwork) -> darray[f32] can[Memory.Allocate, Abort.Panic]:
+    [cell for place in NetworkLayout::places(network.counts) for cell in network.cells[place.starts[NetworkPart::Weights]:place.starts[NetworkPart::Soma]]]
+
+def beginning(descent: Descent) -> darray[f32] error[Mishap] can[Memory.Allocate, Abort.Panic]:
+    fresh: mutable OwnedNetwork = try network(1, descent)
+    weights(DenseNetworks::views(&fresh))
+
+# What one process makes of the whole batch.
+def alone(rules: Rules, rates: view[f64], losses: mutable view[f64]) -> darray[f32] error[Mishap] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+    given = frames(SampleRange{first: 0, whole: Batch.u32()}, Batch)
+    whole: mutable OwnedNetwork = try network(Batch, rules.descent)
+    catch learned_alone(DenseNetworks::views(&whole), rules, BlockLessons{rates: rates, inputs: given.inputs[:], targets: given.targets[:]}, losses):
+        _: weights(DenseNetworks::views(&whole))
+        error _: raise Mishap.Refused
+
+def learned_alone(network: DenseNetwork, rules: Rules, lessons: BlockLessons, losses: mutable view[f64]) -> void error[BlockError] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+    progress: mutable darray[u64] = [0 for _ in 0..<BlockProgress::Count]
+    values: mutable darray[f64] = [0.0 for _ in 0..<(try BlockLearners::values(network.counts, 1, rules.block))]
+    learner = BlockLearner{network: network, progress: progress[:], values: values[:]}
+    try BlockLearners::begin(learner, rules.block)
+    can Cancellation with Uncancelled():
+        can BlockPauses with Unwatched():
+            try HostBlocks::trained(learner, rules.network, rules.block, lessons, losses)
+
+def learned_here(network: DenseNetwork, place: SharedPlace, rules: Rules, lessons: BlockLessons, losses: mutable view[f64], cancelled: u32&?) -> void error[BlockError, SharedError] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+    progress: mutable darray[u64] = [0 for _ in 0..<BlockProgress::Count]
+    values: mutable darray[f64] = [0.0 for _ in 0..<(try BlockLearners::values(network.counts, 1, rules.block))]
+    learner = BlockLearner{network: network, progress: progress[:], values: values[:]}
+    try BlockLearners::begin(learner, rules.block)
+    try SharedNetworks::on_processor(learner, place, rules.network, rules.block, lessons, losses, cancelled)
+
+# Learn with the others. Answers the weights, or none where the group refused or stopped.
+def together(member: mutable Member&, holder: Holder, rules: Rules, rates: view[f64], losses: mutable view[f64], cancelled: u32&?) -> darray[f32] error[Mishap] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic]:
+    place = SharedPlace{seat: seat_of(member), samples: samples_of(member.rank.usize(), member.sockets.count)}
+    given = frames(place.samples, share_of(member.rank.usize(), member.sockets.count))
+    lessons = BlockLessons{rates: rates, inputs: given.inputs[:], targets: given.targets[:]}
+    own: mutable OwnedNetwork = try network(share_of(member.rank.usize(), member.sockets.count), rules.descent)
+    match holder:
+        Holder.Processor:
+            catch learned_here(DenseNetworks::views(&own), place, rules, lessons, losses, cancelled):
+                _: weights(DenseNetworks::views(&own))
+                error _: []
+        Holder.Device(handle):
+            try learned_there(move own, handle, place, rules, lessons, losses, cancelled)
+
+def learned_there(own: OwnedNetwork, device: uintptr, place: SharedPlace, rules: Rules, lessons: BlockLessons, losses: mutable view[f64], cancelled: u32&?) -> darray[f32] error[Mishap] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic]:
+    network =
+        catch NetworkHandles::held(move own):
+            number: number
+            error _: raise Mishap.Refused
+    defer block:
+        catch NetworkHandles::release(network):
+            _: pass
+            error _: pass
+    message: mutable u8[256] = []
+    copy =
+        catch DeviceNetworks::lent(network, device, message[:]):
+            copy: copy
+            error _: raise Mishap.Refused
+    defer block:
+        DeviceNetworks::released(copy)
+    catch SharedNetworks::on_device(DeviceNetworks::lying_at(copy), place, rules.network, rules.block, lessons, losses, message[:], cancelled):
+        _: try weights_of(network)
+        error _: []
+
+def weights_of(network: u64) -> darray[f32] error[Mishap] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic]:
+    catch NetworkHandles::current(network):
+        owned: weights(DenseNetworks::views(owned))
+        error _: raise Mishap.Refused
+
+def near(left: view[f32], right: view[f32]) -> bool can[Abort.Panic]:
+    left.len == right.len and all index in 0..<left.len where fabs(left[index].f64() - right[index].f64()) < Near
+
+# Whether every process has these very weights.
+def shared(member: mutable Member&, weights: view[f32]) -> bool can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+    found: darray[u64] = |member|
+        words: u64[2] =
+            digest =
+                bits: darray[u64] = [f64_to_bits(weight.f64()) for weight in weights]
+                BlockGroups::digest_of(bits[:])
+            [CheckpointFiles::word(digest[:], 0), CheckpointFiles::word(digest[:], 8)]
+        BlockGroups::gathered(seat_of(member), words[:])
+    found.count == 2 * member.sockets.count and all index, word in found.enumerate() where word == found[index % 2]
+
+# Two passes end where those of the whole batch do, which is not where they began.
+def learns_as_one(member: mutable Member&, holder: Holder, rules: Rules, rates: view[f64]) -> bool error[Mishap] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic]:
+    whole: mutable f64[2] = []
+    losses: mutable f64[2] = []
+    expected = try alone(rules, rates, whole[:])
+    found = try together(member, holder, rules, rates, losses[:], null)
+    near(found[:], expected[:]) and not near(found[:], (try beginning(rules.descent))[:]) and shared(member, found[:]) and fabs(losses[0] - whole[0]) < Near and fabs(losses[1] - whole[1]) < Near
+
+# A process with another rate, or one that wants to stop, ends the call on all, and the group lives on.
+def ends_together(member: mutable Member&, holder: Holder) -> bool error[Mishap] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic]:
+    return true if member.sockets.count == 1
+    on_one = 1 if member.rank == 1 else 0
+    not (try learns(member, holder, 0.02 + on_one.f64() * 0.01, 0)) and not (try learns(member, holder, 0.02, on_one.u32())) and (try learns(member, holder, 0.02, 0))
+
+# Whether a pass at this rate gets through. STOP other than 0 asks the group to end it.
+def learns(member: mutable Member&, holder: Holder, rate: f64, stop: u32) -> bool error[Mishap] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic]:
+    rates: f64[1] = [rate]
+    losses: mutable f64[1] = []
+    cancelled: u32[1] = [stop]
+    (try together(member, holder, rules(0), rates[:], losses[:], &cancelled[0])).count > 0
+
+# The number of the first test that fails, or zero.
+def failing(member: mutable Member&, holder: Holder) -> i32 error[Mishap] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic]:
+    for number in 0..<4 |rates: f64[2] = [0.02, 0.01]|:
+        return number.i32() + 1 if not try learns_as_one(member, holder, rules(number), rates[:])
+    return 5 if not try ends_together(member, holder)
+    0
+
+def on_device(member: mutable Member&, name: cstr, folder: cstr) -> i32 error[Mishap] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic, Blocking.IO, SharedLibrary.Load]:
+    message: mutable u8[256] = []
+    chosen =
+        catch DeviceNames::chosen(sview(name, 0, -1)):
+            choice: choice
+            error _: raise Mishap.Refused
+    device =
+        catch GpuLibrary::open(chosen, folder, message[:]):
+            handle: handle
+            error _: raise Mishap.Refused
+    defer block:
+        GpuLibrary::close(device)
+    try failing(member, Holder.Device(device))
+
+def tested(arguments: view[cstr]) -> i32 error[Mishap] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic, Blocking.IO, SharedLibrary.Load, Thread.Sleep]:
+    member: mutable Member = try joined()
+    defer block:
+        Group::close(member.sockets[:])
+        Group::close(member.ring[:])
+    here = try failing(&member, Holder.Processor)
+    return try on_device(&member, arguments[1], arguments[2]) if here == 0 and arguments.len > 2
+    here + 10 if here != 0 else 0
+
+def main(argc: i64, argv: mutable void&) -> i32 can[Unsafe, Memory{Allocate,Release}, Abort.Panic, Blocking.IO, SharedLibrary.Load, Thread.Sleep]:
+    arguments: darray[cstr] = Program::arguments(argc, argv)
+    catch tested(arguments[:]):
+        status: status
+        error _: 30

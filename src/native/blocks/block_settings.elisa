@@ -1,4 +1,7 @@
-"""What a caller of block training chooses, and what the training keeps from call to call."""
+"""What a caller of block training chooses, and what the training keeps from call to call, for C and as Elisa Learn has them."""
+include "blocks/block_training.elisa"
+include "blocks/host_descent.elisa"
+include "networks/owned_network.elisa"
 
 const enum BlockCurvature of u32:
     # Plain steps, with momentum or Adam where the rule says so.
@@ -78,12 +81,6 @@ struct ElisaBlockProgress layout(c):
 
 module BlockSettings:
     public:
-        # Past this many Adam steps the bias corrections are one in 32-bit numbers.
-        const AdamStepLimit: u64 = 2147483648
-
-        def adam_steps(progress: ElisaBlockProgress&) -> u32:
-            (progress.adam_steps if progress.adam_steps < AdamStepLimit else AdamStepLimit).u32()
-
         def valid(rule: ElisaBlockRule&, curvature: ElisaBlockCurvature&) -> bool:
             return false if not (timing_valid(rule) and boundary_valid(rule) and descent_valid(rule))
             curvature.kind == BlockCurvature.None or curvature_valid(rule, curvature)
@@ -92,11 +89,77 @@ module BlockSettings:
         def planned(plan: ElisaBlockPlan&) -> bool:
             plan.steps > 0 and plan.length > 0 and plan.samples > 0 and plan.batch >= plan.samples and plan.first_sample <= plan.batch - plan.samples and plan.batch < 0xffffffff / plan.samples
 
-        # What each block's step multiplies the weights by.
-        def weight_keep(rule: ElisaBlockRule&) -> f32:
-            (1.0 - (rule.eta.f32().f64() * rule.weight_decay.f32().f64()).f32().f64()).f32()
+        # How many blocks the steps make. The last may be shorter.
+        def blocks_in(plan: ElisaBlockPlan&) -> usize:
+            ((plan.steps - 1) / plan.length + 1).usize()
+
+        # How many steps the first so many blocks have.
+        def steps_in(plan: ElisaBlockPlan&, blocks: usize) -> u64:
+            steps = blocks.u64() * plan.length.u64()
+            steps if steps < plan.steps.u64() else plan.steps.u64()
+
+        def network_rule(rule: ElisaBlockRule&) -> NetworkRule:
+            plain = DenseNetworks::rule_for_rows(rule.eta, Descent.Plain)
+            NetworkRule{..plain, dt: rule.dt, tau_m: rule.tau_m, tau_r: rule.tau_r, weight_decay: rule.weight_decay, momentum: rule.momentum, nesterov: rule.nesterov != 0, adam: rule.adam != 0, second_decay: rule.second_decay, epsilon: rule.epsilon}
+
+        def block_rule(plan: ElisaBlockPlan&, rule: ElisaBlockRule&, curvature: ElisaBlockCurvature&) -> BlockRule:
+            BlockRule{
+                length: plan.length.usize(),
+                sequence: 0,
+                boundary: BlockLayout::Boundary.Calibrated if rule.calibrated != 0 else BlockLayout::Boundary.Zero,
+                forgetting: rule.forgetting.f32(),
+                whitening: BlockLayout::Whitening{strength: rule.whiten.f32(), cut: rule.whiten_cut.f32(), band: rule.whiten_band.f32()},
+                curvature: curvature_rule(curvature),
+                samples: SampleRange{first: plan.first_sample, whole: plan.batch},
+                device: PassRule{passes: BlockHost::Passes.Fastest, products: rule.products.Products(), input_halves: BlockHost::InputHalves.Fastest, rates: ScanGroups::Rates.Half if rule.half_rates != 0 else ScanGroups::Rates.Single}
+            }
+
+        # Elisa Learn's counts of a learner whose curvature stays on its device.
+        def learner_progress(rule: CurvatureRule, progress: ElisaBlockProgress&) -> darray[u64] can[Memory.Allocate, Abort.Panic]:
+            counts: mutable darray[u64] = [0 for _ in 0..<BlockProgress::Count]
+            counts[BlockProgress::Blocks] <- progress.curvature_blocks
+            counts[BlockProgress::Folds] <- progress.folds
+            counts[BlockProgress::Kept] <- progress.accepted
+            counts[BlockProgress::Refused] <- progress.rejected
+            counts[BlockProgress::Continues] <- progress.continues
+            counts[BlockProgress::Inverted] <- 1 if progress.folds > 0 and progress.inverted == inversions(rule, progress) + 1 else 0
+            counts[BlockProgress::Curved] <- BlockProgress::Apart if BlockRules::divides(rule) else 0
+            counts[BlockProgress::Block] <- rule.block.u64()
+            counts
+
+        # Take over what the first BLOCKS blocks of a call have left, which began at START and is told after every block.
+        def note(progress: mutable ElisaBlockProgress&, start: ElisaBlockProgress, plan: ElisaBlockPlan&, rule: CurvatureRule, adam: bool, learner: BlockLearner, blocks: usize) -> void can[Abort.Panic]:
+            progress.steps <- start.steps + steps_in(plan, blocks)
+            progress.adam_steps <- start.adam_steps + (blocks.u64() if adam else 0)
+            progress.continues <- learner.progress[BlockProgress::Continues]
+            return if not BlockRules::divides(rule) or blocks == 0
+            if learner.values[BlockLearners::Damping] != progress.damping:
+                progress.damping <- learner.values[BlockLearners::Damping]
+                progress.damping_changes <- progress.damping_changes + 1
+            progress.curvature_blocks <- learner.progress[BlockProgress::Blocks]
+            progress.folds <- learner.progress[BlockProgress::Folds]
+            progress.accepted <- learner.progress[BlockProgress::Kept]
+            progress.rejected <- learner.progress[BlockProgress::Refused]
+            # Every block inverts where it has to, and then its own step may move the damping once.
+            progress.inverted <- inversions(rule, progress) + (1 if learner.progress[BlockProgress::Inverted] != 0 else 0)
 
     private:
+        type Products = BlockHost::Products
+
+        def curvature_rule(curvature: ElisaBlockCurvature&) -> CurvatureRule:
+            source =
+                match curvature.kind:
+                    BlockCurvature.None: CurvatureSource.Plain
+                    BlockCurvature.GaussNewton: CurvatureSource.GaussNewton
+                    BlockCurvature.EmpiricalFisher: CurvatureSource.EmpiricalFisher
+            CurvatureRule{source: source, damping: 0.0, floor: curvature.damping_floor, decay: curvature.decay, bound: curvature.step_bound, probe_every: curvature.probe_every, invert_every: curvature.invert_every, block: curvature.rows, seed: curvature.seed, trust: curvature.trust != 0 and curvature.kind != BlockCurvature.None}
+
+        # How often the factors should have been inverted by now: after the first fold, every few from it, and at each change of damping.
+        def inversions(rule: CurvatureRule, progress: ElisaBlockProgress&) -> u64:
+            interval = rule.invert_every.u64()
+            return progress.damping_changes if interval == 0
+            (progress.folds + interval - 1) / interval + progress.damping_changes
+
         # Finite in the 32-bit numbers the device computes with.
         def finite(value: f64) -> bool:
             narrowed = value.f32()
@@ -116,7 +179,7 @@ module BlockSettings:
 
         def descent_valid(rule: ElisaBlockRule&) -> bool:
             return false if not (share_of_one(rule.momentum) and rule.weight_decay >= 0.0 and finite(rule.weight_decay))
-            return false if not (weight_keep(rule) > 0.0)
+            return false if not (HostDescent::weight_keep(rule.eta, rule.weight_decay) > 0.0)
             return rule.nesterov == 0 and share_of_one(rule.second_decay) and finite(rule.epsilon) and rule.epsilon.f32() > 0.0 if rule.adam != 0
             rule.nesterov == 0 or rule.momentum > 0.0
 

@@ -24,6 +24,20 @@ module BlockStates:
         def count(layers: view[Layout::LayerLayout], samples: u32) -> usize can[Memory.Allocate, Abort.Panic]:
             (total + piece.count for piece in pieces_of(layers, samples) with total: usize = 0)
 
+        # What a trajectory keeps from step to step, as pairs of a first number and a count.
+        def trajectory(layers: view[Layout::LayerLayout], samples: u32) -> darray[u32] can[Memory.Allocate, Abort.Panic]:
+            [number for piece in pieces_of(layers, samples) if piece.row > 0 for number in ([piece.first.u32(), piece.count.u32()])[:]]
+
+        # How Elisa Learn describes a network of these layers for SAMPLES samples, after so many steps.
+        def counts(layers: view[Layout::LayerLayout], samples: u32, steps: u64, adam_steps: u64) -> darray[u64] can[Memory.Allocate, Abort.Panic]:
+            fixed: darray[u64] =
+                moments: u64 = 0 if layers[0].descent.velocity == Layout::ABSENT else (1 if layers[0].descent.second_moment == Layout::ABSENT else 2)
+                [samples.u64(), layers.len.u64(), steps, adam_steps, moments, layers[0].inputs.u64()]
+            widths: darray[u64] = [layer.outputs.u64() for layer in layers]
+            activations: darray[u64] = [layer.activation.u32().u64() for layer in layers]
+            extras: darray[u64] = [(NetworkExtra::MembraneTimes if layer.time.tau_m != Layout::ABSENT else 0) + (NetworkExtra::ProspectiveTimes if layer.time.tau_r != Layout::ABSENT else 0) for layer in layers]
+            fixed.extend(widths[:]).extend(activations[:]).extend(extras[:])
+
         # Whether the activity can be divided among processes. The traces of time constants that learn cannot.
         def divisible(layers: view[Layout::LayerLayout]) -> bool:
             all layer in layers where layer.time.traces == Layout::ABSENT

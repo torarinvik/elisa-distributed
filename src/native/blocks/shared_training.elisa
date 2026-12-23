@@ -1,0 +1,247 @@
+"""
+Several processes that train one network, each on its own samples of every
+batch. Elisa Learn's `BlockTraining` does the learning on whatever device it
+is given, and pauses where a block has left its gradient, a probe's, or the
+loss after a trusted step. There the processes add up what each of them found,
+so every one of them takes the same step.
+
+A process that cannot go on still sends what the others wait for, with the
+news, so that nobody waits for it in vain.
+"""
+include "std:elisacore_fmt_float.elisa"
+include "blocks/block_training.elisa"
+include "interface/flag.elisa"
+include "./block_group.elisa"
+
+# What the other processes wait for this one to send next.
+enum Awaited:
+    Verdict
+    Gradient
+    Probe
+    Replay
+    # They have stopped, too.
+    Nothing
+
+# Why the processes stop together.
+enum Halt:
+    None
+    # One of them was asked to.
+    Withdrawn
+    # The sums are no longer finite.
+    Diverged
+    # One of them failed, or the group is lost.
+    Parted
+
+# How a call stands.
+struct Standing:
+    awaited: mutable Awaited
+    halt: mutable Halt
+    # Whether all have agreed to go on, and nothing has happened since.
+    agreed: mutable bool
+    # Blocks that all have added up.
+    blocks: mutable usize
+
+# One process's part in a call that trains one network.
+struct SharedRun:
+    seat: BlockGroups::Seat
+    scales: BlockGroups::Scales
+    # Room for the numbers of a pause, of which the first so many are the gradient.
+    numbers: mutable view[f32]
+    parameters: usize
+    curvature: CurvatureRule
+    # How many blocks the curvature had divided before the call.
+    divided: u64
+    # Receives each block's loss before its step, as far as it has room.
+    losses: mutable view[f64]
+    # One cell.
+    standing: mutable view[Standing]
+
+# The memory of a run.
+struct SharedRoom:
+    sums: darray[f64]
+    scratch: darray[f64]
+    numbers: darray[f32]
+    standing: darray[Standing]
+
+# Around `BlockTraining`, or any training that pauses as it does.
+handler static AddingUp(run: SharedRun) for BlockPauses:
+    def watched() -> BlockWatch:
+        SharedTraining::watch(run)
+
+    def paused(pause: BlockPause, losses: mutable view[f64]) -> bool:
+        can Unsafe.PointerCast, Memory.Allocate, Abort.Panic:
+            SharedTraining::met(run, pause, losses)
+
+# All stop before the next block once CANCELLED is set on any process.
+handler static Agreeing(run: SharedRun, cancelled: u32&?) for Cancellation:
+    def requested() -> bool:
+        can Unsafe.PointerCast, Memory.Allocate, Abort.Panic:
+            SharedTraining::halted(run, SharedTraining::flagged(cancelled))
+
+module SharedTraining:
+    public:
+        # Room to train a network with these counts by RULE. A group of one adds nothing up.
+        def room(seat: BlockGroups::Seat, counts: view[u64], rule: BlockRule) -> SharedRoom can[Memory.Allocate, Abort.Panic]:
+            # The three kinds of sums differ in length, and so may their routes.
+            sums = sums_for(counts)
+            SharedRoom{
+                sums: [0.0 for _ in 0..<(sums[0] if seat.sockets.len > 1 else 0)],
+                scratch: [0.0 for _ in 0..<(larger(most, BlockGroups::scratch_for(seat, count)) for count in sums[:] with most: usize = 0)],
+                numbers: [0.0 for _ in 0..<BlockTraining::numbers(counts, rule, 1)],
+                standing: [Standing{awaited: Awaited.Verdict, halt: Halt.None, agreed: false, blocks: 0}]
+            }
+
+        # This process's part, whose network has these counts and the samples that RULE names. A curvature has divided so many
+        # blocks before.
+        def over(room: mutable SharedRoom&, seat: BlockGroups::Seat, counts: view[u64], rule: BlockRule, divided: u64, losses: mutable view[f64]) -> SharedRun can[Abort.Panic]:
+            scales = BlockGroups::Scales{samples: counts[0].usize(), batch: rule.samples.whole.usize(), sums: room.sums[:], scratch: room.scratch[:]}
+            SharedRun{seat: seat, scales: scales, numbers: room.numbers[:], parameters: HostLayers::parameters(counts), curvature: rule.curvature, divided: divided, losses: losses, standing: room.standing[:]}
+
+        # How much of a pause this process has to see.
+        def watch(run: SharedRun) -> BlockWatch:
+            BlockWatch.Pauses if alone(run) else BlockWatch.Numbers(run.numbers)
+
+        def alone(run: SharedRun) -> bool:
+            run.seat.sockets.len == 1
+
+        # Put what all processes found in place of what this one did. False where the training ends.
+        def met(run: SharedRun, pause: BlockPause, losses: mutable view[f64]) -> bool can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+            # A probe comes with the loss that the gradient's pause has already added up. It travels with the sum and stays as it is.
+            shared: mutable f64[1] = [losses[0]]
+            halt = Halt.None if alone(run) else added_up(run, pause, shared[:])
+            match pause.kind:
+                PauseKind.Gradient:
+                    losses[0] <- shared[0]
+                    counted(run, shared[0])
+                PauseKind.Replay: losses[0] <- shared[0]
+                PauseKind.Probe: pass
+            run.standing[0].halt <- halt
+            run.standing[0].agreed <- false
+            goes_on(halt)
+
+        def flagged(cancelled: u32&?) -> bool:
+            can Cancellation with Flagged(cancelled):
+                return Cancellation.requested()
+
+        # Whether some process wants to stop here. All are asked once before each block.
+        def halted(run: SharedRun, withdrawn: bool) -> bool can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+            return withdrawn if alone(run)
+            return false if run.standing[0].agreed
+            halt = agreement(run, Verdict.Withdrawn if withdrawn else Verdict.Fine)
+            if goes_on(halt):
+                run.standing[0].agreed <- true
+                run.standing[0].awaited <- Awaited.Gradient
+            not goes_on(halt)
+
+        # End a training that has taken all its blocks. Nobody goes on from a last step that another process could not take.
+        def finished(run: SharedRun) -> void error[SharedError] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+            raise SharedError.Parted if not alone(run) and not goes_on(agreement(run, Verdict.Fine))
+
+        # End one that stopped early for REASON, with news of that for those who wait. Answers what the caller hears.
+        def failed(run: SharedRun, reason: BlockError) -> SharedError can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+            abandoned(run) if not alone(run)
+            error_of(run.standing[0].halt, reason)
+
+        # What a training that HALT ended, or else REASON, says of it.
+        def error_of(halt: Halt, reason: BlockError) -> SharedError:
+            match halt:
+                Halt.Withdrawn: SharedError.Cancelled
+                Halt.Diverged: SharedError.Diverged
+                Halt.Parted: SharedError.Parted
+                Halt.None:
+                    match reason:
+                        BlockError.Shape: SharedError.Shape
+                        BlockError.Setting: SharedError.Setting
+                        BlockError.Cancelled: SharedError.Cancelled
+                        BlockError.Diverged: SharedError.Diverged
+                        # No damped factor without an inverse has only finite numbers.
+                        BlockError.Unsolved: SharedError.Diverged
+                        BlockError.Device: SharedError.Device
+
+    private:
+        const NotANumber: u64 = 0x7ff8000000000000
+
+        def larger(left: usize, right: usize) -> usize:
+            left if left > right else right
+
+        # How many numbers the processes add up after a gradient, a probe and a replay.
+        def sums_for(counts: view[u64]) -> usize[3] can[Abort.Panic]:
+            parameters = HostLayers::parameters(counts)
+            [parameters + 2 * HostLayers::neurons(counts) + 1, parameters + 1, 1]
+
+        def goes_on(halt: Halt) -> bool:
+            match halt:
+                Halt.None: true
+                _: false
+
+        def finite(values: view[f32]) -> bool:
+            all value in values where value - value == 0.0
+
+        def counted(run: SharedRun, loss: f64) -> void can[Abort.Panic]:
+            block = run.standing[0].blocks
+            if block < run.losses.len:
+                run.losses[block] <- loss
+            run.standing[0].blocks <- block + 1
+
+        # The gradient among a pause's numbers. A replay has none.
+        def gradient_in(run: SharedRun, numbers: mutable view[f32]) -> mutable view[f32] can[Abort.Panic]:
+            count = run.parameters if numbers.len > 0 else 0
+            numbers[0:count]
+
+        # Add up a pause's numbers. Whether or not that succeeds, nobody waits for them afterwards.
+        def added_up(run: SharedRun, pause: BlockPause, loss: mutable view[f64]) -> Halt can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+            run.standing[0].awaited <- Awaited.Nothing
+            gradient = gradient_in(run, pause.numbers)
+            calibration = pause.numbers[gradient.len:pause.numbers.len]
+            return Halt.Parted if not BlockGroups::combined(run.seat, run.scales, gradient, calibration, loss)
+            if loss[0] - loss[0] != 0.0:
+                # A process that could not take its part sent no number for its loss.
+                return Halt.Diverged if BlockGroups::verdict_of(run.seat, Verdict.Fine) == Verdict.Fine else Halt.Parted
+            return Halt.Diverged if not finite(gradient)
+            run.standing[0].awaited <- awaited_after(run, pause.kind)
+            # The gains are this process's own, so the others may still find theirs finite.
+            Halt.None if finite(calibration) else Halt.Diverged
+
+        def awaited_after(run: SharedRun, kind: PauseKind) -> Awaited can[Abort.Panic]:
+            stepped = Awaited.Replay if run.curvature.trust and BlockRules::divides(run.curvature) else Awaited.Verdict
+            match kind:
+                PauseKind.Gradient: Awaited.Probe if probes(run) else stepped
+                PauseKind.Probe: stepped
+                PauseKind.Replay: Awaited.Verdict
+
+        # Whether the block under way draws a probe.
+        def probes(run: SharedRun) -> bool can[Abort.Panic]:
+            match run.curvature.source:
+                CurvatureSource.GaussNewton: (run.divided + run.standing[0].blocks.u64()) % run.curvature.probe_every.u64() == 0
+                _: false
+
+        # Hear how every process fares.
+        def agreement(run: SharedRun, own: Verdict) -> Halt can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+            halt =
+                match BlockGroups::verdict_of(run.seat, own):
+                    Verdict.Fine: Halt.None
+                    Verdict.Withdrawn: Halt.Withdrawn
+                    _: Halt.Parted
+            run.standing[0].halt <- halt
+            run.standing[0].awaited <- Awaited.Verdict if goes_on(halt) else Awaited.Nothing
+            halt
+
+        # Give the processes that wait for this one what they wait for, and the news with it.
+        def abandoned(run: SharedRun) -> void can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+            lost =
+                match run.standing[0].awaited:
+                    Awaited.Nothing: true
+                    Awaited.Verdict: false
+                    Awaited.Gradient: sent_empty(run, run.numbers)
+                    Awaited.Probe: sent_empty(run, run.numbers[0:run.parameters])
+                    Awaited.Replay: sent_empty(run, run.numbers[0:0])
+            if not lost:
+                _ = BlockGroups::verdict_of(run.seat, Verdict.Failed)
+
+        # Take part in a sum with nothing but a loss that is no number. Answers whether the group is lost.
+        def sent_empty(run: SharedRun, numbers: mutable view[f32]) -> bool can[Unsafe.PointerCast, Abort.Panic]:
+            for index in 0..<numbers.len:
+                numbers[index] <- 0.0
+            loss: mutable f64[1] = [f64_from_bits(NotANumber)]
+            gradient = gradient_in(run, numbers)
+            not BlockGroups::combined(run.seat, run.scales, gradient, numbers[gradient.len:numbers.len], loss[:])

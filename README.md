@@ -192,7 +192,8 @@ library, and where the GPU does not keep a Gauss-Newton step's matrices, as with
 a `damping_floor` below 0.001. The processor refuses `before_step` and half
 precision, and takes any `damping_floor`.
 
-After each pass of a block a static handler reduces gradients, calibration
+The training itself is Elisa Learn's. Where it pauses after a pass of a block, a
+static handler reduces gradients, calibration
 statistics and loss together in FP64 over the same star or ring as a regular
 sum. Every rank fits gains from the
 rounded statistics. Only rank 0 carries the sums into the next block,
@@ -221,6 +222,20 @@ loss lies within 1e-4, relative, of the single process's. The empirical
 Fisher folds the gradient the processes have already added, so its
 curvature is the whole batch's too. The sums are added in a fixed order, so
 two runs on the same number of processes give the same bits.
+
+Networks train in FP32, whatever the device; only the sums are FP64. So the
+weights of several processes differ from those of one in their last digits.
+Measured after 24 blocks of a network of 25 neurons with 12 samples and
+weights up to 0.7, on the processor, with Metal and on an RTX 4090, for 2, 4
+and 8 processes:
+
+| Steps | Largest difference of a weight | Mean difference |
+| --- | --- | --- |
+| Plain, with momentum, Adam | 1.2e-7 | 1.1e-8 |
+| Gauss-Newton and empirical Fisher | 8.6e-6 | 1.1e-6 |
+| Empirical Fisher with a `damping_floor` of 1e-5, on the processor | 5.9e-3 | 9.1e-4 |
+
+A curvature with little damping magnifies the last digits.
 
 | Call | What it does |
 | --- | --- |
@@ -273,6 +288,24 @@ that Python can read too, and `elisa_blocks_collect` gives every process the
 whole network back.
 [`blocks.elisa`](src/native/blocks/blocks.elisa) is the contract, and
 [`blocks_consumer.c`](tests/native/blocks_consumer.c) a complete program.
+
+### From Elisa
+
+`SharedNetworks::on_processor` and `SharedNetworks::on_device` in
+[`shared_networks.elisa`](src/native/blocks/shared_networks.elisa) train a
+network of Elisa Learn's, or its copy on a GPU, with the other processes of a
+group. Each process makes the same network for its own samples:
+
+```elisa
+place = SharedPlace{seat: seat, samples: SampleRange{first: first, whole: batch}}
+try SharedNetworks::on_processor(learner, place, network_rule, block_rule, lessons, losses, null)
+```
+
+Whoever trains by other calls that pause after each block handles their effects
+with `AddingUp` and `Agreeing` of
+[`shared_training.elisa`](src/native/blocks/shared_training.elisa).
+[`shared_networks.elisa`](tests/native/shared_networks.elisa) among the tests is
+a complete program, which the launcher starts.
 
 ## Train a ridge model without Python
 

@@ -63,6 +63,9 @@ FITTING_SOURCES := src/native/ridge_train.elisa $(wildcard src/native/fitting/*.
 # Lists the libraries a program needs.
 LINKED := $(if $(filter Darwin,$(shell uname -s 2>/dev/null)),otool -L,ldd)
 
+# The GPU that the tests in Elisa use besides the processor, and the folder of its backend, where Elisa Learn's is built.
+SHARED_ON = $(or $(if $(wildcard $(CORE)/src/elisa_learn/_metal.dylib),metal),$(if $(wildcard $(CORE)/src/elisa_learn/_cuda.so),cuda),$(if $(wildcard $(CORE)/src/elisa_learn/_rocm.so),rocm)) "$(CORE)/src/elisa_learn"
+
 .PHONY: native test-native test-without-python
 native: build/ridge_train build/elisa_group.h $(LAUNCHER)
 
@@ -104,13 +107,14 @@ build/process_checks: tests/native/process_checks.c tests/native/members.h build
 	$(CC) -Wall -Wextra -Werror -O2 -Ibuild -o "$@" "$<" -lpthread
 
 # `make test-native PYTHON=` runs what needs no Python: a C group, and a trainer whose results agree with themselves.
-test-native: native ridge-library population blocks build/ridge_consumer build/group_consumer build/population_consumer build/blocks_consumer build/process_checks
+test-native: native ridge-library population blocks build/ridge_consumer build/group_consumer build/population_consumer build/blocks_consumer build/shared_networks build/process_checks
 	./build/group_consumer
 	./build/ridge_consumer
 	./build/population_consumer
 	./build/blocks_consumer "$(CORE)/src/elisa_learn"
+	for processes in 1 2 4; do "$(LAUNCHER)" --processes $$processes build/shared_networks $(SHARED_ON) || exit 1; done
 	./build/process_checks "$(LAUNCHER)" build/ridge_train "$(RIDGE_LIBRARY)"
-	for file in build/ridge_train build/ridge_consumer $(RIDGE_LIBRARY) build/group_consumer build/population_consumer build/blocks_consumer $(POPULATION) $(BLOCKS) $(LAUNCHER); do \
+	for file in build/ridge_train build/ridge_consumer $(RIDGE_LIBRARY) build/group_consumer build/population_consumer build/blocks_consumer build/shared_networks $(POPULATION) $(BLOCKS) $(LAUNCHER); do \
 		$(LINKED) "$$file" > build/linked || exit 1; \
 		if grep -i 'libpython\|Python\.framework' build/linked; then echo "$$file needs Python" >&2; exit 1; fi; \
 	done
@@ -184,9 +188,8 @@ build/elisa_population.h: $(POPULATION_SOURCES)
 # One network that several processes train over blocks. Its gradients are added up as the transport adds them, without
 # fusing a product and a sum.
 BLOCKS := src/elisa_le_distributed/_blocks$(EXTENSION)
-BLOCK_SOURCES := $(wildcard src/native/blocks/*.elisa) $(NATIVE_SOURCES) $(wildcard $(CORE)/src/*.elisa $(CORE)/src/networks/*.elisa $(CORE)/src/matrices/*.elisa) \
-	$(wildcard $(CORE)/src/gpu/*.elisa $(CORE)/src/gpu/blocks/*.elisa $(CORE)/src/gpu/newton/*.elisa) $(CORE)/src/checkpoints/files.elisa \
-	$(CORE)/src/control/cancellation.elisa $(CORE)/src/interface/flag.elisa $(CORE)/src/objectives/grouping.elisa
+LEARN_SOURCES := $(wildcard $(CORE)/src/*.elisa $(CORE)/src/*/*.elisa $(CORE)/src/gpu/blocks/*.elisa $(CORE)/src/gpu/newton/*.elisa)
+BLOCK_SOURCES := $(wildcard src/native/blocks/*.elisa) $(NATIVE_SOURCES) $(LEARN_SOURCES)
 .PHONY: blocks
 blocks: $(BLOCKS) build/elisa_blocks.h
 
@@ -201,6 +204,12 @@ build/elisa_blocks.h: src/native/blocks/blocks.elisa $(BLOCK_SOURCES)
 	mkdir -p build
 	"$(ELISAC)" -I "$(CORE)/src" -emit header -o "$@" "$<"
 
+# Processes that train one of Elisa Learn's networks, from a program in Elisa alone.
+build/shared_networks: tests/native/shared_networks.elisa $(BLOCK_SOURCES)
+	mkdir -p build
+	"$(ELISAC)" -I "$(CORE)/src" -Wnever-leak=strict -fstrict-fp -O2 -emit exe \
+		$(if $(filter Darwin,$(shell uname -s 2>/dev/null)),-link "-framework Accelerate") -o "$@" "$<"
+
 # Groups whose every process has a machine of its own: containers on a network that no other computer reaches. The
 # programs hold all they need, so nothing is fetched. `run.sh` says so where no Docker answers, and that is no success.
 MACHINE ?= $(if $(filter x86_64 amd64,$(shell uname -m 2>/dev/null)),x86_64,aarch64)
@@ -210,7 +219,6 @@ MACHINE_ELISA = ELISA_STAGE1_PIC=1 "$(ELISAC)" -I "$(CORE)/src" -Wnever-leak=str
 MACHINE_COMMON := tests/machines/machine.h tests/machines/small_library.c
 # Elisa Learn's library for the containers' system, built here so that its checkout stays as it is.
 MACHINE_LEARN := $(MACHINES)/elisa_learn.o $(MACHINES)/elisa_learn_networks.o
-LEARN_SOURCES := $(wildcard $(CORE)/src/*.elisa $(CORE)/src/*/*.elisa $(CORE)/src/gpu/blocks/*.elisa $(CORE)/src/gpu/newton/*.elisa)
 
 .PHONY: test-machines
 test-machines: $(foreach program,group ridge population blocks ridge_train network,$(MACHINES)/$(program))

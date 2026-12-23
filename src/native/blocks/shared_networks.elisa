@@ -1,0 +1,102 @@
+"""
+Networks of Elisa Learn that several processes train as one. Every process
+makes the same network for its own samples of each batch, on the processor or
+as a copy on a GPU, and calls `on_processor` or `on_device` at the same time as
+the others, with the frames of its samples. The weights are then the same on
+all of them, and those that one process would have learned from the whole
+batch. A learner that keeps a calibrated boundary goes on with the same group
+until it starts anew: rank 0 alone carries what the gains are fitted from.
+"""
+include "blocks/host_device.elisa"
+include "blocks/device_learning.elisa"
+include "./shared_training.elisa"
+
+# Where a process stands in a group that trains one network.
+struct SharedPlace:
+    seat: BlockGroups::Seat
+    # Which samples of a batch it has, and how many the batch has. The samples follow each other in rank order.
+    samples: SampleRange
+
+module SharedNetworks:
+    public:
+        # Take a pass over the lessons at each of their rates, as `HostBlocks::trained` does. LOSSES receives the mean loss of each
+        # pass over the whole batch. All stop before the next block once CANCELLED is set on any process, and keep the blocks before
+        # it. After any other error the network is not usable on any process.
+        def on_processor(learner: BlockLearner, place: SharedPlace, network_rule: NetworkRule, rule: BlockRule, lessons: BlockLessons, losses: mutable view[f64], cancelled: u32&?) -> void error[SharedError] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+            shared = BlockRule{..rule, samples: place.samples}
+            try met(place, learner.network, network_rule, shared, lessons)
+            room: mutable SharedRoom = SharedTraining::room(place.seat, learner.network.counts, shared)
+            run = SharedTraining::over(&room, place.seat, learner.network.counts, shared, learner.progress[BlockProgress::Blocks], losses[0:0])
+            catch taught_here(run, learner, network_rule, shared, lessons, losses, cancelled):
+                _: try SharedTraining::finished(run)
+                error reason: raise SharedTraining::failed(run, reason)
+
+        # The same for a network's copy on a GPU, as `DeviceNetworks::trained` does it.
+        def on_device(held: mutable DeviceNetwork&, place: SharedPlace, network_rule: NetworkRule, rule: BlockRule, lessons: BlockLessons, losses: mutable view[f64], message: mutable view[u8], cancelled: u32&?) -> void error[SharedError] can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+            network =
+                catch NetworkHandles::current(held.network):
+                    owned: DenseNetworks::views(owned)
+                    error _: raise SharedError.Shape
+            shared = BlockRule{..rule, samples: place.samples}
+            try met(place, network, network_rule, shared, lessons)
+            room: mutable SharedRoom = SharedTraining::room(place.seat, network.counts, shared)
+            run = SharedTraining::over(&room, place.seat, network.counts, shared, DeviceNetworks::progress(held)[BlockProgress::Blocks], losses[0:0])
+            catch taught_there(run, held, network_rule, shared, lessons, losses, message, cancelled):
+                _: try SharedTraining::finished(run)
+                error reason: raise SharedTraining::failed(run, reason)
+
+    private:
+        def taught_here(run: SharedRun, learner: BlockLearner, network_rule: NetworkRule, rule: BlockRule, lessons: BlockLessons, losses: mutable view[f64], cancelled: u32&?) -> void error[BlockError] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+            can Cancellation with Agreeing(run, cancelled):
+                can BlockPauses with AddingUp(run):
+                    try HostBlocks::trained(learner, network_rule, rule, lessons, losses)
+
+        def taught_there(run: SharedRun, held: mutable DeviceNetwork&, network_rule: NetworkRule, rule: BlockRule, lessons: BlockLessons, losses: mutable view[f64], message: mutable view[u8], cancelled: u32&?) -> void error[BlockError] can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+            can Cancellation with Agreeing(run, cancelled):
+                can BlockPauses with AddingUp(run):
+                    try DeviceNetworks::trained(held, network_rule, rule, lessons, losses, message)
+
+        # Meet the other processes, and learn that all train the same network in the same way on samples that make up the batch.
+        def met(place: SharedPlace, network: DenseNetwork, network_rule: NetworkRule, rule: BlockRule, lessons: BlockLessons) -> void error[SharedError] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+            own = Verdict.Fine if one_network(network) else Verdict.Failed
+            digest =
+                words: darray[u64] = words_of(network, network_rule, rule, lessons) if own == Verdict.Fine else []
+                BlockGroups::digest_of(words[:])
+            catch BlockGroups::introduced(place.seat, own, place.samples.first, network.counts[0].u32(), place.samples.whole, digest[:]):
+                _: pass
+                error reason: raise (reason if own == Verdict.Fine else SharedError.Shape)
+
+        # Whether the cells are those of one network and no population.
+        def one_network(network: DenseNetwork) -> bool can[Abort.Panic]:
+            catch DenseNetworks::networks(network):
+                count: count == 1
+                error _: false
+
+        # All that must be the same on every process.
+        def words_of(network: DenseNetwork, network_rule: NetworkRule, rule: BlockRule, lessons: BlockLessons) -> darray[u64] can[Memory.Allocate, Abort.Panic]:
+            steps = lessons.inputs.len.u64() / (network.counts[0] * NetworkLayout::width(network.counts, 0))
+            own: darray[u64] = [count for count in network.counts[1:network.counts.len]]
+            rates: darray[u64] = [f64_to_bits(rate) for rate in lessons.rates]
+            own.extend(rates[:]).push(steps).extend(network_words(network_rule)[:]).extend(rule_words(rule)[:]).extend(curvature_words(rule.curvature)[:])
+
+        def flag(value: bool) -> u64:
+            1 if value else 0
+
+        def network_words(rule: NetworkRule) -> u64[9]:
+            [f64_to_bits(rule.dt), f64_to_bits(rule.tau_m), f64_to_bits(rule.tau_r), f64_to_bits(rule.weight_decay), f64_to_bits(rule.momentum), flag(rule.nesterov), flag(rule.adam), f64_to_bits(rule.second_decay), f64_to_bits(rule.epsilon)]
+
+        # How a device takes the blocks changes the last bits of its steps, so that counts too.
+        def rule_words(rule: BlockRule) -> u64[12]:
+            [
+                rule.length.u64(), rule.sequence.u64(), rule.boundary.u32().u64(), f64_to_bits(rule.forgetting.f64()),
+                f64_to_bits(rule.whitening.strength.f64()), f64_to_bits(rule.whitening.cut.f64()), f64_to_bits(rule.whitening.band.f64()), rule.samples.whole.u64(),
+                rule.device.passes.u32().u64(), rule.device.products.u32().u64(), rule.device.input_halves.u32().u64(), rule.device.rates.u32().u64()
+            ]
+
+        def curvature_words(rule: CurvatureRule) -> u64[10]:
+            source: u64 =
+                match rule.source:
+                    CurvatureSource.Plain: 0
+                    CurvatureSource.GaussNewton: 1
+                    CurvatureSource.EmpiricalFisher: 2
+            [source, f64_to_bits(rule.damping), f64_to_bits(rule.floor), f64_to_bits(rule.decay), f64_to_bits(rule.bound), rule.probe_every.u64(), rule.invert_every.u64(), rule.block.u64(), rule.seed.u64(), flag(rule.trust)]

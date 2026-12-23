@@ -1,4 +1,32 @@
 """What the processes of a group send each other while they train one network."""
+include "../group.elisa"
+include "checkpoints/files.elisa"
+include "std:sha256.elisa"
+
+error SharedError:
+    # The arrays do not fit the network, or the network cannot learn in blocks.
+    Shape
+    # A setting is outside its range.
+    Setting
+    # The device refused, and the message says why.
+    Device
+    # The loss, the gradient or a factor of the curvature is no longer finite.
+    Diverged
+    Cancelled
+    # A checkpoint could not be read or written.
+    Storage
+    # The file is no checkpoint of this network.
+    Format
+    # Another process ended the training, or the group was lost.
+    Parted
+
+# How a process fares, from best to worst.
+const enum Verdict of u8:
+    Fine = 0
+    Withdrawn = 1
+    Failed = 2
+    # The group cannot answer any more.
+    Lost = 3
 
 module BlockGroups:
     public:
@@ -22,17 +50,31 @@ module BlockGroups:
             return (count + seat.sockets.len - 1) / seat.sockets.len if rounds(count)
             count if seat.rank == 0 or rounds(count) else 0
 
-        handler static Divided(seat: Seat, scales: Scales) for SharedBlock:
-            def combined(gradient: mutable view[f32], calibration: mutable view[f32], loss: mutable view[f64]) -> bool:
-                can Unsafe.PointerCast, Abort.Panic:
-                    count = gradient.len + 2 * (calibration.len / 3) + 1
-                    ring = rounds(count)
-                    room = scratch_for(seat, count)
-                    Group::exchange_block(seat.rank, seat.sockets, seat.ring, seat.timeout, 1 if ring else 0, scales.samples, scales.batch, gradient, calibration, loss, scales.sums[0:count], scales.scratch[0:room], seat.message) != 0
+        # Put the sums of all processes in place of this one's numbers, and the mean of their losses in place of its loss. Every
+        # process gives as many of them. False where the group is lost.
+        def combined(seat: Seat, scales: Scales, gradient: mutable view[f32], calibration: mutable view[f32], loss: mutable view[f64]) -> bool can[Unsafe.PointerCast, Abort.Panic]:
+            count = gradient.len + 2 * (calibration.len / 3) + 1
+            Group::exchange_block(seat.rank, seat.sockets, seat.ring, seat.timeout, 1 if rounds(count) else 0, scales.samples, scales.batch, gradient, calibration, loss, scales.sums[0:count], scales.scratch[0:scratch_for(seat, count)], seat.message) != 0
 
-            def worst(own: Verdict) -> Verdict:
-                can Unsafe.PointerCast, Memory.Allocate, Abort.Panic:
-                    verdict_of(seat, own)
+        # The worst verdict of any process.
+        def verdict_of(seat: Seat, own: Verdict) -> Verdict can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            found =
+                words =
+                    sent: u64[1] = [own.u8().u64()]
+                    gathered(seat, sent[:])
+                return Verdict.Lost if words.count == 0
+                (word if word > most else most for word in words with most: u64 = 0).u8().Verdict()
+            # A process keeps the account of its own trouble.
+            if found != Verdict.Fine and own == Verdict.Fine:
+                _ = Messages::refusal(seat.message, "another process withdrew from the training" if found == Verdict.Withdrawn else "another process could not take its part in the training")
+            found
+
+        # What the processes compare to know that they all have the same WORDS.
+        def digest_of(words: view[u64]) -> darray[u8] can[Memory.Allocate, Abort.Panic]:
+            digest =
+                bytes: darray[u8] = [((word >> (8 * place).u64()) & 255).u8() for word in words for place in 0..<8]
+                Sha256::digest(bytes[:])
+            digest[:].clone()
 
         # Every process's numbers, in rank order, or none where the group is lost.
         def gathered(seat: Seat, own: view[u64]) -> darray[u64] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
@@ -47,12 +89,12 @@ module BlockGroups:
         samples follow each other in rank order. A process whose own arguments are
         wrong takes part too, so that the others hear of it.
         """
-        def introduced(seat: Seat, own: Verdict, first: u32, samples: u32, batch: u32, digest: view[u8]) -> darray[u64] error[BlockError] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+        def introduced(seat: Seat, own: Verdict, first: u32, samples: u32, batch: u32, digest: view[u8]) -> darray[u64] error[SharedError] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
             words =
                 sent: u64[Introduction] = [own.u8().u64(), first.u64(), samples.u64(), CheckpointFiles::word(digest, 0), CheckpointFiles::word(digest, 8), CheckpointFiles::word(digest, 16), CheckpointFiles::word(digest, 24)]
                 gathered(seat, sent[:])
-            raise BlockError.Parted if words.count == 0
-            raise BlockError.Parted if own != Verdict.Fine
+            raise SharedError.Parted if words.count == 0
+            raise SharedError.Parted if own != Verdict.Fine
             raise refused(seat, "another process could not take its part in the training") if any index in 0..<seat.sockets.len where words[index * Introduction] != 0
             raise refused(seat, "the processes were given different networks, settings or frames to train") if any index, word in words.enumerate() where index % Introduction >= 3 and word != words[index % Introduction]
             _ =
@@ -69,12 +111,12 @@ module BlockGroups:
             whole
 
         # Give every process what rank 0 has in VALUES.
-        def spread(seat: Seat, values: mutable view[u8]) -> void error[BlockError] can[Unsafe.PointerCast]:
-            raise BlockError.Parted if Group::broadcast(seat.rank, seat.sockets, 0, values, seat.message) == 0
+        def spread(seat: Seat, values: mutable view[u8]) -> void error[SharedError] can[Unsafe.PointerCast]:
+            raise SharedError.Parted if Group::broadcast(seat.rank, seat.sockets, 0, values, seat.message) == 0
 
         # Raise unless every process is well.
-        def agreed(seat: Seat, own: Verdict) -> void error[BlockError] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
-            raise BlockError.Parted if verdict_of(seat, own) != Verdict.Fine
+        def agreed(seat: Seat, own: Verdict) -> void error[SharedError] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            raise SharedError.Parted if verdict_of(seat, own) != Verdict.Fine
 
     private:
         # From this many bytes on a sum goes round the ring rather than through rank 0.
@@ -84,18 +126,6 @@ module BlockGroups:
         def rounds(count: usize) -> bool:
             count * 8 >= RingBytes
 
-        def refused(seat: Seat, text: sview) -> BlockError:
+        def refused(seat: Seat, text: sview) -> SharedError:
             _ = Messages::refusal(seat.message, text)
-            BlockError.Parted
-
-        def verdict_of(seat: Seat, own: Verdict) -> Verdict can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
-            found =
-                words =
-                    sent: u64[1] = [own.u8().u64()]
-                    gathered(seat, sent[:])
-                return Verdict.Lost if words.count == 0
-                (word if word > most else most for word in words with most: u64 = 0).u8().Verdict()
-            # A process keeps the account of its own trouble.
-            if found != Verdict.Fine and own == Verdict.Fine:
-                _ = Messages::refusal(seat.message, "another process withdrew from the training" if found == Verdict.Withdrawn else "another process could not take its part in the training")
-            found
+            SharedError.Parted

@@ -1,0 +1,91 @@
+"""
+One process's share of a network on its device, as Elisa Learn's block
+learning works on it: a GPU, as Elisa Learn's Metal, CUDA and ROCm libraries
+hold it, or the processor, as `elisa_learn_processor_*` of Elisa Learn's own
+library do. Those libraries differ from machine to machine, so a caller names
+the functions of the one it loaded instead of linking it here.
+"""
+include "blocks/gpu_device.elisa"
+include "./block_settings.elisa"
+include "./block_states.elisa"
+include "./shared_training.elisa"
+
+# A trainer that `elisa_gpu_create_compiled`, its siblings or `elisa_learn_processor_create` made, and the addresses of the functions of the
+# same library that serve it. The last five are zero where the library keeps no curvature.
+struct ElisaBlockDevice layout(c):
+    trainer: uintptr
+    run_blocks: uintptr
+    read_blocks: uintptr
+    write_blocks: uintptr
+    read_state: uintptr
+    write_state: uintptr
+    newton: uintptr
+    read_curvature: uintptr
+    write_curvature: uintptr
+    invert_curvature: uintptr
+
+module BlockShares:
+    public:
+        const Functions: usize = 9
+
+        # A network's place on the device. `layers` says where its state lies, and holds the settings of its descent.
+        struct Share:
+            # The caller's functions, which work on TRAINER.
+            backend: GpuDevice&
+            trainer: uintptr
+            layers: mutable view[Layout::LayerLayout]
+            # Those of the batch that the device has.
+            samples: u32
+            message: mutable view[u8]
+
+        # What `GpuWork` borrows for a share.
+        struct ShareRoom:
+            gpu: mutable GpuRoom
+            counts: darray[u64]
+            # As many as the state has, where a trusted step may have to go back to it.
+            cells: darray[f32]
+            progress: darray[u64]
+            damping: darray[f64]
+            seconds: f64[2]
+            rates: f64[1]
+
+        def functions_of(device: ElisaBlockDevice&) -> NamedFunction[Functions]:
+            [
+                NamedFunction{name: "elisa_gpu_run_blocks", address: device.run_blocks},
+                NamedFunction{name: "elisa_gpu_read_blocks", address: device.read_blocks},
+                NamedFunction{name: "elisa_gpu_write_blocks", address: device.write_blocks},
+                NamedFunction{name: "elisa_gpu_read", address: device.read_state},
+                NamedFunction{name: "elisa_gpu_write", address: device.write_state},
+                NamedFunction{name: "elisa_gpu_newton", address: device.newton},
+                NamedFunction{name: "elisa_gpu_read_curvature", address: device.read_curvature},
+                NamedFunction{name: "elisa_gpu_write_curvature", address: device.write_curvature},
+                NamedFunction{name: "elisa_gpu_invert_curvature", address: device.invert_curvature}
+            ]
+
+        def curves(share: Share) -> bool:
+            GpuLibrary::offers(share.backend, "elisa_gpu_newton")
+
+        # Room to train by RULE at the rate ETA, going on from PROGRESS.
+        def room(share: Share, rule: BlockRule, eta: f64, progress: ElisaBlockProgress&) -> ShareRoom can[Memory.Allocate, Abort.Panic]:
+            ShareRoom{
+                gpu: GpuRoom{shapes: [], layout: [], ranges: BlockStates::trajectory(share.layers, share.samples), losses: [0.0], inputs: [], targets: [], held: [], settled: [0]},
+                counts: BlockStates::counts(share.layers, share.samples, progress.steps, progress.adam_steps),
+                cells: [0.0 for _ in 0..<(BlockStates::count(share.layers, share.samples) if rule.curvature.trust else 0)],
+                progress: BlockSettings::learner_progress(rule.curvature, progress),
+                damping: [progress.damping],
+                seconds: [0.0, 0.0],
+                rates: [eta]
+            }
+
+        # What Elisa Learn's block training needs to work on the share. The device keeps the curvature, if there is any.
+        def over(room: mutable ShareRoom&, share: Share, network_rule: NetworkRule, rule: BlockRule, inputs: view[f32], targets: view[f32]) -> GpuWork can[Abort.Panic, Unsafe{PointerCast,IndirectCall}]:
+            learner = BlockLearner{network: DenseNetwork{counts: room.counts[:], cells: room.cells[:]}, progress: room.progress[:], values: room.damping[:]}
+            work = GpuBlocks::over(&room.gpu, learner, network_rule, rule, BlockLessons{rates: room.rates[:], inputs: inputs, targets: targets}, 1, share.backend.cast[uintptr], share.trainer, room.seconds[:], share.message)
+            GpuWork{..work, layout: share.layers, curves: true}
+
+        # The same for one who copies what the device holds, and trains nothing.
+        def resting(share: Share, progress: ElisaBlockProgress&) -> ShareRoom can[Memory.Allocate, Abort.Panic]:
+            room(share, BlockRules::plain(1, 1.0), 0.0, progress)
+
+        def at_rest(room: mutable ShareRoom&, share: Share) -> GpuWork can[Abort.Panic, Unsafe{PointerCast,IndirectCall}]:
+            over(room, share, DenseNetworks::rule_for_rows(0.0, Descent.Plain), BlockRules::plain(1, 1.0), room.gpu.losses[0:0], room.gpu.losses[0:0])
