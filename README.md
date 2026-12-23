@@ -373,7 +373,16 @@ processes and runs C programs on the generated headers of every library. With
 and runs that part where Python can neither start nor load. On Debian and Ubuntu
 `make python-free-build` does so as root in a folder that holds no Python at all,
 and `make python-free-run` runs there what was built outside, without any
-compiler. A trainer that starts processes of its own needs `/proc` on Linux.
+compiler.
+
+A trainer that starts processes of its own finds its program through `/proc` on
+Linux. In a container that does not let `/proc` be mounted, `python-free-run`
+passes until `process_checks` reaches its fifth check, the first in which
+`ridge_train` starts itself, and ends there. That check and the five after it,
+which cover checkpoints, killed and interrupted processes, trainers on several
+machines, the shared library and a file without rows, were shown on Ubuntu 24.04
+outside the folder only. A record of every program started and every file
+opened there names no Python program or library.
 
 ## Fit a square-root ridge model
 
