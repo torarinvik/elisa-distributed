@@ -135,7 +135,7 @@ test-native: native ridge-library population blocks build/ridge_consumer build/g
 		$(LINKED) "$$file" > build/linked || exit 1; \
 		if grep -i 'libpython\|Python\.framework' build/linked; then echo "$$file needs Python" >&2; exit 1; fi; \
 	done
-	if [ -n "$(PYTHON)" ]; then $(MAKE) ridge && $(MAKE) -C "$(CORE)" library && \
+	if [ -n "$(PYTHON)" ]; then $(MAKE) all ridge && $(MAKE) -C "$(CORE)" library && \
 		PYTHONPATH="src:tests:$(CORE)/src" "$(PYTHON)" -m unittest native.test_ridge_train -v; fi
 
 # Builds the transport, the launcher and the trainers anew and tests them while Python can neither start nor load.
