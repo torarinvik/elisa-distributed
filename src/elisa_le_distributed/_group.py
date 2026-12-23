@@ -15,7 +15,7 @@ from threading import Lock
 from typing import TYPE_CHECKING, Any, Final, Literal, TypeVar
 
 from ._environment import DEFAULT_PORT, listens_everywhere, placement_from_environment, secret_from_environment
-from ._transport import transport
+from ._transport_library import transport
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping, Sequence

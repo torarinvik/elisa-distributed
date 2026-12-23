@@ -41,7 +41,7 @@ from elisa_learn._library_binding import Cancellation, flag, lent
 from elisa_learn._network import MultilayerGLE
 
 from ._group import _MESSAGE_BYTES, GroupError
-from ._transport import VIEW, checked, library_path
+from ._transport_library import VIEW, checked, library_path
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping

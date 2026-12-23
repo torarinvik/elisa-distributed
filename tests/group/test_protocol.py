@@ -14,10 +14,11 @@ import socket
 import struct
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
-from elisa_le_distributed import GroupError, ProcessGroup, _transport
-from elisa_le_distributed._transport import protocol_version
+from elisa_le_distributed import GroupError, ProcessGroup, _transport_library
+from elisa_le_distributed._transport_library import protocol_version
 from harness import free_port, in_threads
 
 MAGIC = 0x54444C45
@@ -90,10 +91,18 @@ class ProtocolTest(unittest.TestCase):
         self.assertEqual(protocol_version(), 3)
 
     def test_a_library_of_another_version_is_refused(self) -> None:
-        path = _transport.library_path("_transport")
-        self.assertIsNotNone(_transport.checked(path, "make"))
-        with mock.patch.object(_transport, "_ABI_VERSION", 0), self.assertRaisesRegex(RuntimeError, "build it again"):
-            _transport.checked(path, "make")
+        path = _transport_library.library_path("_transport")
+        self.assertIsNotNone(_transport_library.checked(path, "make"))
+        with mock.patch.object(_transport_library, "_ABI_VERSION", 0):
+            with self.assertRaisesRegex(RuntimeError, "build it again"):
+                _transport_library.checked(path, "make")
+
+    def test_no_module_has_the_name_of_a_native_library(self) -> None:
+        # Where a library's name ends in .so, Python would import the library in place of the module.
+        folder = Path(_transport_library.__file__).parent
+        libraries = {path.stem for path in folder.iterdir() if path.suffix in {".so", ".dylib", ".dll", ".pyd"}}
+        self.assertIn("_transport", libraries)
+        self.assertEqual(libraries & {path.stem for path in folder.glob("*.py")}, set())
 
     def test_rank_zero_greets_first_and_turns_away_another_version(self) -> None:
         port = free_port()

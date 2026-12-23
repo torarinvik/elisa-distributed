@@ -20,7 +20,7 @@ from functools import lru_cache
 from typing import TYPE_CHECKING, Final
 
 from ._group import _MESSAGE_BYTES, GroupError
-from ._transport import VIEW, checked, library_path
+from ._transport_library import VIEW, checked, library_path
 
 if TYPE_CHECKING:
     from ctypes import CDLL, Array, c_char
