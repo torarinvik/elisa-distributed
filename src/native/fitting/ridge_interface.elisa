@@ -9,6 +9,8 @@ often a process was lost and all went on from what they had kept. The processes
 run the program `ridge_train` (`ridge_train.exe` on Windows), which must lie in
 the folder of the library, or of the program that holds the library's code. The
 environment variable ELISA_RIDGE_TRAIN names it where it lies elsewhere.
+A call that is cancelled beforehand starts nothing. One that is cancelled while
+the checkpoint is written may leave it, and then it is whole.
 
 `elisa_ridge_train_across` does the same with several machines, each of which
 calls it for its own part; `processes` is the number of machines. Each keeps its

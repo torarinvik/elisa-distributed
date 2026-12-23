@@ -74,8 +74,7 @@ module RidgeTraining:
 
         handler static Requested(cancelled: u32&?) for Workers::Demand:
             def withdrawn() -> bool:
-                can Cancellation with Flagged(cancelled):
-                    Cancellation.requested()
+                RidgeTraining::withdrawn(cancelled)
 
         # A worker's exit status, from which the process that started it learns the reason.
         def status_of(reason: TrainError) -> i32:
@@ -305,9 +304,15 @@ module RidgeTraining:
                         error _: false
             try StateReduction::voted(seat, written)
 
+        # Whether another thread has set the flag that CANCELLED refers to.
+        def withdrawn(cancelled: u32&?) -> bool:
+            can Cancellation with Flagged(cancelled):
+                Cancellation.requested()
+
         # Train as OPTIONS say, and answer how many times processes were lost. The parts stay where the training fails.
         def run(options: TrainOptions, cancelled: u32&?) -> u32 error[TrainError] can[Losses, Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe{PointerCast,PointerArithmetic}, Thread.Sleep]:
             raise TrainError.Usage if options.processes == 0 or options.processes > 1024 or options.save_every == 0 or options.timeout == 0
+            raise TrainError.Withdrawn if withdrawn(cancelled)
             try prepared(&options)
             for attempt in 0..<(options.retries + 1):
                 return attempt if try attempted(&options, cancelled, attempt)

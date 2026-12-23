@@ -165,7 +165,7 @@ class RidgeTrainTest(unittest.TestCase):
         request.set()
         with self.assertRaises(ReductionCancelled):
             train(self.rows, self.folder / "cancelled", penalty=0.5, processes=3, cancelled=request)
-        self.assertFalse((self.folder / "cancelled").exists())
+        self.assertEqual(list(self.folder.glob("cancelled*")), [])
         with self.assertRaisesRegex(ReductionError, "penalty"):
             train(self.rows, self.folder / "refused", penalty=-1.0)
         with self.assertRaisesRegex(ReductionError, "file of rows"):

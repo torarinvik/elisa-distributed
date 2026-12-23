@@ -33,11 +33,7 @@ module RidgeMachines:
 
         handler static Withdrawing(cancelled: u32&?) for Withdrawal:
             def requested() -> bool:
-                withdrawn(cancelled)
-
-        def withdrawn(cancelled: u32&?) -> bool:
-            can Cancellation with Flagged(cancelled):
-                Cancellation.requested()
+                RidgeTraining::withdrawn(cancelled)
 
         def part_of(options: TrainOptions&, place: MachinePlace&, shape: RowsHeader) -> TrainPart can[Memory.Allocate, Abort.Panic]:
             own = RidgeTraining::part(options, shape, place.rank)
@@ -52,7 +48,7 @@ module RidgeMachines:
                 Group::close(ring[:])
             _ = |sockets, ring|
                 places: mutable darray[u64] = [0 for _ in 0..<sockets.count]
-                raise (TrainError.Withdrawn if withdrawn(cancelled) else TrainError.Group) if Group::join(place.rank, place.address, place.port, place.address[0:0], place.secret, 1 if place.everywhere else 0, options.timeout, cancelled, sockets[:], ring[:], places[:], message) == 0
+                raise (TrainError.Withdrawn if RidgeTraining::withdrawn(cancelled) else TrainError.Group) if Group::join(place.rank, place.address, place.port, place.address[0:0], place.secret, 1 if place.everywhere else 0, options.timeout, cancelled, sockets[:], ring[:], places[:], message) == 0
             can Withdrawal with Withdrawing(cancelled):
                 # Files of its own may have another number of rows on every machine, and those of all machines may not.
                 catch RidgeTraining::merged(StateReduction::Seat{rank: place.rank, timeout: options.timeout, sockets: sockets[:], ring: ring[:]}, learner, options, 0 if place.own_rows else shape.rows.u64()):
