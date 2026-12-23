@@ -124,6 +124,19 @@ test-without-python:
 	"$(CORE)/scripts/without_python.sh" --self-test
 	ELISA_ALLOW_STALE_STAGE1=1 "$(CORE)/scripts/without_python.sh" $(MAKE) --always-make all test-native PYTHON=
 
+# Debian and Ubuntu, as root: the same tests in a root folder that holds no Python at all. The first target also builds
+# there, with the compiler installed in COMPILER, and so shows what building needs. The second runs what was built
+# outside, in a root folder without any compiler, and so shows what running needs.
+COMPILER ?= $(HOME)/.elisac
+IN_ROOT = make -j4 all test-native PYTHON= CORE="$(shell cd "$(CORE)" && pwd)"
+.PHONY: python-free-build python-free-run
+python-free-build:
+	"$(CORE)/scripts/python_free_root.sh" "$(COMPILER)" . "$(CORE)" -- $(IN_ROOT)
+
+python-free-run:
+	$(MAKE) all test-native PYTHON=
+	"$(CORE)/scripts/python_free_root.sh" none . "$(CORE)" -- $(IN_ROOT)
+
 # Optional Learn-backed reduction for independently accumulated ridge states.
 RIDGE_MODULE := src/elisa_le_distributed/_ridge$(if $(filter Windows_NT,$(OS)),.pyd,.so)
 RIDGE_STUB := src/elisa_le_distributed/_ridge.pyi

@@ -370,7 +370,10 @@ contract, and [`ridge_consumer.c`](tests/native/ridge_consumer.c) uses all of it
 `make test-native` checks the trainer against Python's fit, kills some of its
 processes and runs C programs on the generated headers of every library. With
 `PYTHON=` it runs only what needs no Python. `make test-without-python` builds
-and runs that part where Python can neither start nor load.
+and runs that part where Python can neither start nor load. On Debian and Ubuntu
+`make python-free-build` does so as root in a folder that holds no Python at all,
+and `make python-free-run` runs there what was built outside, without any
+compiler. A trainer that starts processes of its own needs `/proc` on Linux.
 
 ## Fit a square-root ridge model
 
