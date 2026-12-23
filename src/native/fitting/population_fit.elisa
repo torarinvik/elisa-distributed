@@ -60,8 +60,7 @@ module PopulationFit:
             return false if words.count == 0
             return false if not going_on(place, (words[index * Introduction] if words[index * Introduction] > found else found for index in 0..<place.sockets.len with found: u64 = Fine), worst)
             return refused(place, "the processes were given different plans for the fit") if any index, word in words.enumerate() where index % Introduction >= 2 and word != digest[index % Introduction - 2]
-            for index in 0..<shares.len |shares|:
-                shares[index] <- words[index * Introduction + 1]
+            shares[:] <- [words[index * Introduction + 1] for index in 0..<shares.len]
             all share in shares where share > 0
 
         # Fill in every process's losses from the words they sent. False unless each of them has some.

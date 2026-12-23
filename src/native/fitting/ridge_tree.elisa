@@ -16,10 +16,8 @@ module RidgeTree:
 
         handler static Factors(width: usize, triangles: mutable view[f64], targets: mutable view[f64], right: mutable view[f64], responses: mutable view[f64]) for Training::Combine:
             def merge(left: usize, other: usize) -> bool:
-                for index, value in triangles[other * right.len:(other + 1) * right.len].enumerate() |right|:
-                    right[index] <- value
-                for index, value in targets[other * responses.len:(other + 1) * responses.len].enumerate() |responses|:
-                    responses[index] <- value
+                right[:] <- triangles[other * right.len:(other + 1) * right.len]
+                responses[:] <- targets[other * responses.len:(other + 1) * responses.len]
                 can Memory.Allocate, Abort.Panic:
                     catch SquareRootRidge::merge(triangles[left * right.len:(left + 1) * right.len], targets[left * responses.len:(left + 1) * responses.len], width, right, responses):
                         value: true

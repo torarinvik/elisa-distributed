@@ -149,8 +149,7 @@ module FactorFit:
             view_from_parts[u8](Memory::start_of[u64](values).cast[void&], 8 * values.len)
 
         def copied[Element](source: view[Element], destination: mutable view[Element]) -> void can[Abort.Panic]:
-            for index, value in source.enumerate() |destination|:
-                destination[index] <- value
+            destination[0:source.len] <- source
 
         # Merge the state that arrived in RIGHT and OTHER, and say what it cost, or nothing where they do not fit.
         def merged(state: State, right: view[f64], other: mutable view[f64], clock: i32, time: mutable view[u64]) -> bool can[Memory.Allocate, Abort.Panic]:

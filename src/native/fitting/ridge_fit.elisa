@@ -8,8 +8,7 @@ module RidgeFit:
         # A sent state is a learner's cells and then its observations, which an f64 holds exactly.
         handler static Learners(learner: RidgeLearner) for Contribution:
             def state(output: mutable view[f64]) -> void:
-                for index, value in learner.cells.enumerate() |output|:
-                    output[index] <- value
+                output[0:learner.cells.len] <- learner.cells
                 output[learner.cells.len] <- learner.counts[2].f64()
 
             def merge(arrived: mutable view[f64]) -> bool:

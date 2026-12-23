@@ -54,7 +54,6 @@ module Rows:
             row: mutable darray[f64] = [0.0 for _ in 0..<columns]
             for index in 0..<(features.len / shape.width) |row, features, responses|:
                 raise RowsError.Storage if fread((&row[0]).cast[mutable void&], 8, columns, stream) != columns
-                for column in 0..<shape.width |features|:
-                    features[index * shape.width + column] <- row[column]
-                for output in 0..<shape.outputs |responses|:
-                    responses[index * shape.outputs + output] <- row[shape.width + output]
+                features[index * shape.width:(index + 1) * shape.width] <- row[0:shape.width]
+                responses[index * shape.outputs:(index + 1) * shape.outputs] <-
+                    row[shape.width:shape.width + shape.outputs]
