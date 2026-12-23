@@ -101,7 +101,8 @@ Set `ELISAC=/path/to/elisac-stage1` when the compiler is not on your
 `PATH`, and `CORE=/path/to/elisa-learn` when the core library
 is somewhere else. If the compiler reports that the "stage1 product is
 stale", rebuild it with `~/.elisac/stage1/scripts/elisac_stage1.sh --seed`
-or point `ELISAC` at a fresh build.
+or point `ELISAC` at a fresh build. `make` builds everything anew once the
+compiler has changed.
 
 `make cross` builds the transport for every other system in
 [Platforms](#platforms), into `build/cross/`, linking each with

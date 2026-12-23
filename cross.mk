@@ -28,46 +28,46 @@ CROSS_COMPILE = ELISA_STAGE1_PIC=1 "$(ELISAC)" -I "$(CORE)/src" -Wnever-leak=str
 # Sums must come out alike on every machine where these add up, so they do not fuse a product and a sum.
 STRICT := -fstrict-fp
 
-build/cross/%/transport.o: $(NATIVE_SOURCES)
+build/cross/%/transport.o: $(NATIVE_SOURCES) $(COMPILER_STAMP)
 	mkdir -p "$(@D)"
 	$(CROSS_COMPILE) -o "$@" src/native/group.elisa
 
-build/cross/%/ridge_fit.o: $(FITTING_SOURCES)
+build/cross/%/ridge_fit.o: $(FITTING_SOURCES) $(COMPILER_STAMP)
 	mkdir -p "$(@D)"
 	$(CROSS_COMPILE) $(STRICT) -o "$@" src/native/fitting/ridge_interface.elisa
 
-build/cross/%/population.o: $(POPULATION_SOURCES)
+build/cross/%/population.o: $(POPULATION_SOURCES) $(COMPILER_STAMP)
 	mkdir -p "$(@D)"
 	$(CROSS_COMPILE) -o "$@" src/native/fitting/population.elisa
 
-build/cross/%/blocks.o: $(BLOCK_SOURCES)
+build/cross/%/blocks.o: $(BLOCK_SOURCES) $(COMPILER_STAMP)
 	mkdir -p "$(@D)"
 	$(CROSS_COMPILE) $(STRICT) -o "$@" src/native/blocks/blocks.elisa
 
-build/cross/%/launch.o: src/native/launch.elisa $(NATIVE_SOURCES)
+build/cross/%/launch.o: src/native/launch.elisa $(NATIVE_SOURCES) $(COMPILER_STAMP)
 	mkdir -p "$(@D)"
 	$(CROSS_COMPILE) -o "$@" src/native/launch.elisa
 
-build/cross/%/ridge_train.o: $(FITTING_SOURCES)
+build/cross/%/ridge_train.o: $(FITTING_SOURCES) $(COMPILER_STAMP)
 	mkdir -p "$(@D)"
 	$(CROSS_COMPILE) $(STRICT) -o "$@" src/native/ridge_train.elisa
 
 # Elisa Learn's library, which the C tests take their learners and networks from.
 LEARN_SOURCES := $(wildcard $(CORE)/src/*.elisa $(CORE)/src/*/*.elisa $(CORE)/src/*/*/*.elisa)
 
-build/cross/%/learn.o: $(LEARN_SOURCES)
+build/cross/%/learn.o: $(LEARN_SOURCES) $(COMPILER_STAMP)
 	mkdir -p "$(@D)"
 	$(CROSS_COMPILE) $(STRICT) -o "$@" "$(CORE)/src/interface/elisa_learn.elisa"
 
-build/cross/%/learn_networks.o: $(LEARN_SOURCES)
+build/cross/%/learn_networks.o: $(LEARN_SOURCES) $(COMPILER_STAMP)
 	mkdir -p "$(@D)"
 	$(CROSS_COMPILE) -o "$@" "$(CORE)/src/interface/elisa_learn_networks.elisa"
 
-build/cross/elisa_learn.h: $(LEARN_SOURCES)
+build/cross/elisa_learn.h: $(LEARN_SOURCES) $(COMPILER_STAMP)
 	mkdir -p "$(@D)"
 	"$(ELISAC)" -emit header -o "$@" "$(CORE)/src/interface/elisa_learn.elisa"
 
-build/cross/elisa_learn_networks.h: $(LEARN_SOURCES)
+build/cross/elisa_learn_networks.h: $(LEARN_SOURCES) $(COMPILER_STAMP)
 	mkdir -p "$(@D)"
 	"$(ELISAC)" -emit header -o "$@" "$(CORE)/src/interface/elisa_learn_networks.elisa"
 
@@ -100,7 +100,7 @@ endef
 $(foreach triple,$(CROSS_TRIPLES),$(eval $(call cross_links,$(triple))))
 
 # The transport refuses a processor that keeps the most significant byte first.
-build/cross/big-endian.log: $(NATIVE_SOURCES)
+build/cross/big-endian.log: $(NATIVE_SOURCES) $(COMPILER_STAMP)
 	mkdir -p "$(@D)"
 	! "$(ELISAC)" -target-triple aarch64_be-unknown-linux-gnu -emit obj -o build/cross/big-endian.o src/native/group.elisa > "$@.part" 2>&1
 	grep -q "least significant byte first" "$@.part"

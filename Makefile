@@ -27,14 +27,27 @@ RIDGE_WORKER := src/elisa_le_distributed/ridge_train$(EXECUTABLE)
 .PHONY: all
 all: $(TRANSPORT) $(LAUNCHER)
 
-$(LAUNCHER): src/native/launch.elisa $(NATIVE_SOURCES)
+# Which compiler built what is there. The stamp changes only when the compiler does, and everything that the compiler
+# writes depends on it. Where there is no compiler, what was built stays as it is, so a stamp that is missing there gets
+# an old date.
+COMPILER_STAMP := build/compiler
+.PHONY: look-at-compiler
+$(COMPILER_STAMP): look-at-compiler
+	@mkdir -p build
+	@if scripts/compiler_identity.sh "$(ELISAC)" > "$@.new"; then \
+		if cmp -s "$@.new" "$@"; then rm -f "$@.new"; else mv -f "$@.new" "$@"; fi; \
+	else \
+		rm -f "$@.new"; [ -f "$@" ] || touch -t 197001020000 "$@"; \
+	fi
+
+$(LAUNCHER): src/native/launch.elisa $(NATIVE_SOURCES) $(COMPILER_STAMP)
 	"$(ELISAC)" -Wnever-leak=strict -O2 -emit exe -o "$@" "$<"
 
 $(TRANSPORT): build/transport.o
 	$(CC) -shared -o "$@" "$<" $(SYSTEM_LIBRARIES)
 
 # The transport's entry file includes every other native source.
-build/transport.o: $(NATIVE_SOURCES)
+build/transport.o: $(NATIVE_SOURCES) $(COMPILER_STAMP)
 	mkdir -p build
 	ELISA_STAGE1_PIC=1 "$(ELISAC)" -Wnever-leak=strict -O2 -emit obj -o "$@" src/native/group.elisa
 
@@ -72,11 +85,11 @@ native: build/ridge_train build/elisa_group.h $(LAUNCHER)
 $(RIDGE_WORKER): build/ridge_train
 	cp "$<" "$@"
 
-build/ridge_train: $(FITTING_SOURCES)
+build/ridge_train: $(FITTING_SOURCES) $(COMPILER_STAMP)
 	mkdir -p build
 	"$(ELISAC)" -Wnever-leak=strict -fstrict-fp -O2 -I "$(CORE)/src" -emit exe -o "$@" "$<"
 
-build/elisa_group.h: $(NATIVE_SOURCES)
+build/elisa_group.h: $(NATIVE_SOURCES) $(COMPILER_STAMP)
 	mkdir -p build
 	"$(ELISAC)" -emit header -o "$@" src/native/group.elisa
 
@@ -153,11 +166,11 @@ ridge-library: $(RIDGE_LIBRARY) $(RIDGE_WORKER) build/elisa_ridge.h
 $(RIDGE_LIBRARY): build/ridge_fit.o
 	$(CC) -shared -o "$@" "$<" $(SYSTEM_LIBRARIES) -lm
 
-build/ridge_fit.o: src/native/fitting/ridge_interface.elisa $(FITTING_SOURCES)
+build/ridge_fit.o: src/native/fitting/ridge_interface.elisa $(FITTING_SOURCES) $(COMPILER_STAMP)
 	mkdir -p build
 	ELISA_STAGE1_PIC=1 "$(ELISAC)" -I "$(CORE)/src" -Wnever-leak=strict -fstrict-fp -O2 -emit obj -o "$@" "$<"
 
-build/elisa_ridge.h: src/native/fitting/ridge_interface.elisa $(FITTING_SOURCES)
+build/elisa_ridge.h: src/native/fitting/ridge_interface.elisa $(FITTING_SOURCES) $(COMPILER_STAMP)
 	mkdir -p build
 	"$(ELISAC)" -I "$(CORE)/src" -emit header -o "$@" "$<"
 
@@ -173,12 +186,12 @@ population: $(POPULATION) build/elisa_population.h
 $(POPULATION): build/population.o
 	$(CC) -shared -o "$@" "$<" $(SYSTEM_LIBRARIES) -lm -lpthread $(if $(filter Darwin,$(shell uname -s 2>/dev/null)),-framework Accelerate)
 
-build/population.o: $(POPULATION_SOURCES)
+build/population.o: $(POPULATION_SOURCES) $(COMPILER_STAMP)
 	mkdir -p build
 	ELISA_STAGE1_PIC=1 "$(ELISAC)" -I "$(CORE)/src" -Wnever-leak=strict -O2 -emit obj -o "$@" "$<"
 
 # The settings are Elisa Learn's, so the header takes them from the header of Elisa Learn's own library.
-build/elisa_population.h: $(POPULATION_SOURCES)
+build/elisa_population.h: $(POPULATION_SOURCES) $(COMPILER_STAMP)
 	mkdir -p build
 	"$(ELISAC)" -I "$(CORE)/src" -emit header -o "$@.part" "$<"
 	awk '/^typedef struct ElisaLearn/ { next } /^struct ElisaLearn/ { skipped = 1 } !skipped { print } /^};/ { skipped = 0 } \
@@ -196,16 +209,16 @@ blocks: $(BLOCKS) build/elisa_blocks.h
 $(BLOCKS): build/blocks.o
 	$(CC) -shared -o "$@" "$<" $(SYSTEM_LIBRARIES) -lm -lpthread $(if $(filter Darwin,$(shell uname -s 2>/dev/null)),-framework Accelerate)
 
-build/blocks.o: src/native/blocks/blocks.elisa $(BLOCK_SOURCES)
+build/blocks.o: src/native/blocks/blocks.elisa $(BLOCK_SOURCES) $(COMPILER_STAMP)
 	mkdir -p build
 	ELISA_STAGE1_PIC=1 "$(ELISAC)" -I "$(CORE)/src" -Wnever-leak=strict -fstrict-fp -O2 -emit obj -o "$@" "$<"
 
-build/elisa_blocks.h: src/native/blocks/blocks.elisa $(BLOCK_SOURCES)
+build/elisa_blocks.h: src/native/blocks/blocks.elisa $(BLOCK_SOURCES) $(COMPILER_STAMP)
 	mkdir -p build
 	"$(ELISAC)" -I "$(CORE)/src" -emit header -o "$@" "$<"
 
 # Processes that train one of Elisa Learn's networks, from a program in Elisa alone.
-build/shared_networks: tests/native/shared_networks.elisa $(BLOCK_SOURCES)
+build/shared_networks: tests/native/shared_networks.elisa $(BLOCK_SOURCES) $(COMPILER_STAMP)
 	mkdir -p build
 	"$(ELISAC)" -I "$(CORE)/src" -Wnever-leak=strict -fstrict-fp -O2 -emit exe \
 		$(if $(filter Darwin,$(shell uname -s 2>/dev/null)),-link "-framework Accelerate") -o "$@" "$<"
@@ -224,35 +237,35 @@ MACHINE_LEARN := $(MACHINES)/elisa_learn.o $(MACHINES)/elisa_learn_networks.o
 test-machines: $(foreach program,group ridge population blocks ridge_train network,$(MACHINES)/$(program))
 	sh tests/machines/run.sh "$(MACHINES)" $(MACHINE_TESTS)
 
-$(MACHINES)/transport.o: $(NATIVE_SOURCES)
+$(MACHINES)/transport.o: $(NATIVE_SOURCES) $(COMPILER_STAMP)
 	mkdir -p "$(@D)"
 	$(MACHINE_ELISA) -o "$@" src/native/group.elisa
 
-$(MACHINES)/ridge_fit.o: src/native/fitting/ridge_interface.elisa $(FITTING_SOURCES)
+$(MACHINES)/ridge_fit.o: src/native/fitting/ridge_interface.elisa $(FITTING_SOURCES) $(COMPILER_STAMP)
 	mkdir -p "$(@D)"
 	$(MACHINE_ELISA) -fstrict-fp -o "$@" "$<"
 
-$(MACHINES)/ridge_train.o: $(FITTING_SOURCES)
+$(MACHINES)/ridge_train.o: $(FITTING_SOURCES) $(COMPILER_STAMP)
 	mkdir -p "$(@D)"
 	$(MACHINE_ELISA) -fstrict-fp -o "$@" "$<"
 
-$(MACHINES)/population.o: $(POPULATION_SOURCES)
+$(MACHINES)/population.o: $(POPULATION_SOURCES) $(COMPILER_STAMP)
 	mkdir -p "$(@D)"
 	$(MACHINE_ELISA) -o "$@" "$<"
 
-$(MACHINES)/blocks.o: src/native/blocks/blocks.elisa $(BLOCK_SOURCES)
+$(MACHINES)/blocks.o: src/native/blocks/blocks.elisa $(BLOCK_SOURCES) $(COMPILER_STAMP)
 	mkdir -p "$(@D)"
 	$(MACHINE_ELISA) -fstrict-fp -o "$@" "$<"
 
-$(MACHINES)/elisa_learn.o: $(CORE)/src/interface/elisa_learn.elisa $(LEARN_SOURCES)
+$(MACHINES)/elisa_learn.o: $(CORE)/src/interface/elisa_learn.elisa $(LEARN_SOURCES) $(COMPILER_STAMP)
 	mkdir -p "$(@D)"
 	$(MACHINE_ELISA) -fstrict-fp -o "$@" "$<"
 
-$(MACHINES)/elisa_learn_networks.o: $(CORE)/src/interface/elisa_learn_networks.elisa $(LEARN_SOURCES)
+$(MACHINES)/elisa_learn_networks.o: $(CORE)/src/interface/elisa_learn_networks.elisa $(LEARN_SOURCES) $(COMPILER_STAMP)
 	mkdir -p "$(@D)"
 	$(MACHINE_ELISA) -o "$@" "$<"
 
-build/machines/elisa_learn.h build/machines/elisa_learn_networks.h: build/machines/%.h: $(CORE)/src/interface/%.elisa $(LEARN_SOURCES)
+build/machines/elisa_learn.h build/machines/elisa_learn_networks.h: build/machines/%.h: $(CORE)/src/interface/%.elisa $(LEARN_SOURCES) $(COMPILER_STAMP)
 	mkdir -p "$(@D)"
 	"$(ELISAC)" -emit header -o "$@" "$<"
 
@@ -275,7 +288,7 @@ $(MACHINES)/network: tests/machines/network.c
 empty :=
 space := $(empty) $(empty)
 learn_estimation := $(subst $(space),\$(space),$(CORE))/src/estimation
-$(RIDGE_MODULE): src/native/ridge.elisa src/native/fitting/ridge_tree.elisa src/native/training.elisa $(learn_estimation)/square_root_ridge.elisa $(learn_estimation)/linear.elisa
+$(RIDGE_MODULE): src/native/ridge.elisa src/native/fitting/ridge_tree.elisa src/native/training.elisa $(learn_estimation)/square_root_ridge.elisa $(learn_estimation)/linear.elisa $(COMPILER_STAMP)
 	mkdir -p build
 	PYTHON_BIN="$(PYTHON)" "$(ELISAC)" -I "$(CORE)/src" -Wnever-leak=strict -fstrict-fp -O2 -emit pymodule-so -o "build/$(@F)" "$<"
 	cp "build/$(notdir $(RIDGE_STUB))" "$(RIDGE_STUB)"
