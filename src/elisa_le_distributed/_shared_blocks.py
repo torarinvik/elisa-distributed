@@ -21,7 +21,6 @@ from functools import lru_cache
 from inspect import Parameter, signature
 from typing import TYPE_CHECKING, Any, Final
 
-from elisa_learn import MultilayerGLE
 from elisa_learn._arguments import _step_parameters, _weight_keep
 from elisa_learn._descent import _descent, _wanted_moments
 from elisa_learn._gpu_training._blocks import (
@@ -36,17 +35,26 @@ from elisa_learn._gpu_training._blocks import (
     _settings,
     _tape_precision,
 )
-from elisa_learn._gpu_training._curvature import DevicePreconditioner
+from elisa_learn._gpu_training._curvature import DevicePreconditioner, Preconditioner
 from elisa_learn._gpu_training._processor import ProcessorTraining
-from elisa_learn._library_binding import Cancellation, flag
+from elisa_learn._library_binding import Cancellation, flag, lent
+from elisa_learn._network import MultilayerGLE
 
 from ._group import _MESSAGE_BYTES, GroupError
 from ._transport import VIEW, checked, library_path
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping
+    from ctypes import CDLL, Array, c_char, c_int
+
+    from elisa_learn._gpu_training._gpu import GPUTraining
+    from typing_extensions import Buffer
 
     from ._group import ProcessGroup
+    from ._types import FilePath
+
+    # A call of the library, given the network's device, the progress so far, the group's seat and room for a message.
+    Work = Callable[[tuple[object, ...], "_Progress", "_Seat", Array[c_char]], int]
 
 _SHAPE, _CANCELLED, _STORAGE, _FORMAT, _SETTING, _DIVERGED, _PARTED, _DEVICE = 1, 5, 6, 7, 11, 12, 13, 64
 _LARGEST_COUNT: Final = 2**32
@@ -59,7 +67,9 @@ _PARAMETERS: Final = {name: parameter.default for name, parameter in signature(M
 
 
 # How a process can take a call: in the library, block by block in Python, or not at all.
-LIBRARY, PYTHON, UNABLE = b"\1", b"\0", b"\2"
+LIBRARY: Final = b"\1"
+PYTHON: Final = b"\0"
+UNABLE: Final = b"\2"
 
 
 class TrainingCancelled(RuntimeError):
@@ -79,11 +89,17 @@ class _Rule(Structure):
                                                 "second_decay", "epsilon", "forgetting", "whiten", "whiten_cut",
                                                 "whiten_band")),
                 *((name, c_uint32) for name in ("nesterov", "adam", "calibrated", "products", "half_rates"))]
+    momentum: float
+    second_decay: float
+    epsilon: float
+    nesterov: int
+    adam: int
 
 
 class _Curvature(Structure):
     _fields_ = [*((name, c_double) for name in ("decay", "damping_floor", "step_bound")),
                 *((name, c_uint32) for name in ("kind", "trust", "probe_every", "invert_every", "rows", "seed"))]
+    kind: int
 
 
 class _Plan(Structure):
@@ -94,6 +110,16 @@ class _Progress(Structure):
     _fields_ = [("damping", c_double),
                 *((name, c_uint64) for name in ("steps", "adam_steps", "curvature_blocks", "folds", "accepted",
                                                 "rejected", "damping_changes", "inverted", "continues"))]
+    damping: float
+    steps: int
+    adam_steps: int
+    curvature_blocks: int
+    folds: int
+    accepted: int
+    rejected: int
+    damping_changes: int
+    inverted: int
+    continues: int
 
 
 class _Seat(Structure):
@@ -102,7 +128,7 @@ class _Seat(Structure):
 
 
 @lru_cache(maxsize=1)
-def _library() -> Any:
+def _library() -> CDLL | None:
     """The library, or None where `make blocks` has not built it."""
     path = library_path("_blocks")
     if not path.is_file():
@@ -120,6 +146,14 @@ def _library() -> Any:
         function = getattr(native, f"elisa_blocks_{name}")
         function.argtypes, function.restype = arguments, c_int32
     return native
+
+
+def _built() -> CDLL:
+    """The library, or an error that says how to build it."""
+    library = _library()
+    if library is None:
+        raise ImportError("this needs the library of shared blocks: build it with `make blocks`")
+    return library
 
 
 def finished(work: Callable[[], int], cancelled: Cancellation) -> int:
@@ -156,7 +190,7 @@ class SharedBlocks:
         self._resumed: _Progress | None = None
 
     @property
-    def _trainer(self) -> Any:
+    def _trainer(self) -> GPUTraining:
         """What holds the network on its device: its GPU state, or the processor's trainer for its present layers."""
         if self._model._gpu is not None:
             return self._model._gpu
@@ -164,9 +198,9 @@ class SharedBlocks:
             self._processor = ProcessorTraining(self._model, self._threads)
         return self._processor
 
-    def prepared(self, options: dict[str, Any]) -> tuple[_Rule, _Curvature, int] | None:
+    def prepared(self, options: Mapping[str, object]) -> tuple[_Rule, _Curvature, int] | None:
         """How the library takes a call with these options, or None where Python has to."""
-        chosen = {**_PARAMETERS, **options}
+        chosen: dict[str, Any] = {**_PARAMETERS, **options}
         if chosen.keys() != _PARAMETERS.keys() or Parameter.empty in chosen.values():
             return None
         model = self._model
@@ -208,16 +242,17 @@ class SharedBlocks:
         every = _probe_interval(chosen["probe_every"])
         learner = self._model._block_learner
         started = learner.curvatures is not None
-        if not isinstance(learner.preconditioner(newton, self._trainer), DevicePreconditioner) or every >= _LARGEST_COUNT:
+        if (not isinstance(preconditioner := learner.preconditioner(newton, self._trainer), DevicePreconditioner)
+                or every >= _LARGEST_COUNT):
             return None
         if not started and self._resumed is not None:
-            self._note_curvature(self._resumed)
-        kept = learner.curvatures[0]
+            _note_curvature(preconditioner, self._resumed)
+        kept = preconditioner.curvatures[0]
         return _Curvature(decay=kept.decay, damping_floor=kept.damping_floor, step_bound=kept.step_bound or 0.0,
                           kind=_CURVATURES[chosen["optimizer"]] + 1, trust=bool(chosen["trust"]), probe_every=every,
                           invert_every=kept.invert_every, rows=kept.block, seed=chosen["probe_seed"] % _LARGEST_COUNT)
 
-    def train(self, how: tuple[_Rule, _Curvature, int], inputs: Any, targets: Any, steps: int,
+    def train(self, how: tuple[_Rule, _Curvature, int], inputs: Buffer, targets: Buffer, steps: int,
               cancelled: Cancellation) -> float:
         """Train on `steps` steps of frames, of the whole batch or of this process's samples, and return their loss."""
         rule, curvature, length = how
@@ -226,8 +261,8 @@ class SharedBlocks:
         blocks = 0 if self._group.size == 1 and not curvature.kind else -(-steps // length)
         losses, mean = (c_double * blocks)(), c_double()
 
-        def call(network: tuple[Any, ...], progress: _Progress, seat: _Seat, message: Any) -> int:
-            return _library().elisa_blocks_train(
+        def call(network: tuple[object, ...], progress: _Progress, seat: _Seat, message: Array[c_char]) -> int:
+            return _built().elisa_blocks_train(
                 *network, byref(plan), byref(rule), byref(curvature), byref(progress), *_lent(inputs), *_lent(targets),
                 losses, blocks, byref(mean), flag(cancelled), byref(seat), message, _MESSAGE_BYTES)
 
@@ -239,29 +274,28 @@ class SharedBlocks:
             raise stopped.explained(self._group) from None
         return mean.value
 
-    def save(self, path: str | os.PathLike[str]) -> None:
+    def save(self, path: FilePath) -> None:
         """Write a checkpoint of the whole training to `path`, from rank 0."""
         self._kept("save", path)
 
-    def resume(self, path: str | os.PathLike[str]) -> None:
+    def resume(self, path: FilePath) -> None:
         """Go on from the checkpoint at `path`, which only rank 0 reads."""
         found = (c_uint64 * 4)()
 
-        def described(_: Any, _progress: _Progress, seat: _Seat, message: Any) -> int:
-            return _library().elisa_blocks_saved(os.fsencode(path), found, 4, byref(seat), message, _MESSAGE_BYTES)
+        def described(_: object, _progress: _Progress, seat: _Seat, message: Array[c_char]) -> int:
+            return _built().elisa_blocks_saved(os.fsencode(path), found, 4, byref(seat), message, _MESSAGE_BYTES)
 
         self._explained(described)
         self._model._start_moments(("velocity", "second_moment")[:found[2]])
         self._kept("resume", path)
 
-    def _kept(self, name: str, path: str | os.PathLike[str]) -> None:
+    def _kept(self, name: str, path: FilePath) -> None:
         plan = self._plan(1, 1)
-        self._explained(lambda network, progress, seat, message: getattr(_library(), f"elisa_blocks_{name}")(
+        self._explained(lambda network, progress, seat, message: getattr(_built(), f"elisa_blocks_{name}")(
             *network, byref(plan), byref(progress), os.fsencode(path), byref(seat), message, _MESSAGE_BYTES))
 
-    def _explained(self, work: Callable[..., int]) -> None:
-        if _library() is None:
-            raise ImportError("this needs the library of shared blocks: build it with `make blocks`")
+    def _explained(self, work: Work) -> None:
+        _built()
         try:
             self._called(work, Cancellation())
         except _Stopped as stopped:
@@ -271,7 +305,7 @@ class SharedBlocks:
         return _Plan(steps=steps, length=min(length, _LARGEST_COUNT - 1), batch=self._batch,
                      first_sample=self._own.start, samples=len(self._own))
 
-    def _called(self, work: Callable[..., int], cancelled: Cancellation) -> None:
+    def _called(self, work: Work, cancelled: Cancellation) -> None:
         """Do `work` with the network's device, the progress so far, the group's seat and room for a message."""
         trainer, message, progress = self._trainer, ctypes.create_string_buffer(_MESSAGE_BYTES), self._progress()
         device = _Device(trainer._handle, *(_address(trainer._library, f"elisa_gpu_{name}") for name in _ENTRIES))
@@ -279,7 +313,7 @@ class SharedBlocks:
         if on_processor:
             trainer.load(self._model)
 
-        def seated(rank: int, sockets: Any, size: int, timeout: int) -> int:
+        def seated(rank: int, sockets: Array[c_int], size: int, timeout: int) -> int:
             seat = _Seat(ctypes.addressof(sockets), size, ctypes.addressof(self._group._ring), rank, timeout)
             with trainer._lock:
                 trainer._check_state()
@@ -298,12 +332,12 @@ class SharedBlocks:
             raise _Stopped(status, message)
 
     def _progress(self) -> _Progress:
-        model, learner = self._model, self._model._block_learner
+        model, learner, preconditioner = self._model, self._model._block_learner, self._model._block_learner._preconditioner
         blocks, folds = learner.newton_counts
         progress = _Progress(steps=model._steps, adam_steps=model._adam_steps, curvature_blocks=blocks, folds=folds,
                              accepted=learner.accepted, rejected=learner.rejected, continues=learner.continues)
-        if learner.curvatures is not None:
-            kept, inverted = learner.curvatures[0], learner._preconditioner._inverted_at
+        if preconditioner is not None:
+            kept, inverted = preconditioner.curvatures[0], preconditioner._inverted_at
             progress.damping, progress.damping_changes = kept.damping, kept._damping_changes
             progress.inverted = 0 if inverted is None else inverted[0] + 1
         elif self._resumed is not None:
@@ -316,22 +350,22 @@ class SharedBlocks:
         model._steps, model._adam_steps, learner.continues = progress.steps, progress.adam_steps, bool(progress.continues)
         learner._blocks, learner._probes = progress.curvature_blocks, progress.folds
         learner.accepted, learner.rejected = progress.accepted, progress.rejected
-        if learner.curvatures is None:
+        if learner._preconditioner is None:
             self._resumed = progress if progress.folds else None
         else:
-            self._note_curvature(progress)
+            _note_curvature(learner._preconditioner, progress)
 
-    def _note_curvature(self, progress: _Progress) -> None:
-        learner = self._model._block_learner
-        kept = learner.curvatures[0]
-        kept.damping, kept.probes, kept._damping_changes = progress.damping, progress.folds, progress.damping_changes
-        learner._preconditioner._inverted_at = [progress.inverted - 1] if progress.inverted else None
+
+def _note_curvature(preconditioner: Preconditioner, progress: _Progress) -> None:
+    kept = preconditioner.curvatures[0]
+    kept.damping, kept.probes, kept._damping_changes = progress.damping, progress.folds, progress.damping_changes
+    preconditioner._inverted_at = [progress.inverted - 1] if progress.inverted else None
 
 
 class _Stopped(Exception):
     """The library ended a call with a status other than zero."""
 
-    def __init__(self, status: int, message: Any) -> None:
+    def __init__(self, status: int, message: Array[c_char]) -> None:
         super().__init__(status)
         self.status, self._message = status, message
 
@@ -348,13 +382,12 @@ class _Stopped(Exception):
         }.get(self.status) or GroupError(group._described(self._message))
 
 
-def _lent(values: Sequence[float]) -> tuple[Any, int]:
+def _lent(values: Buffer) -> tuple[object, int]:
     """Where a packed FP32 buffer starts and how many values it holds. The caller keeps the buffer."""
-    from elisa_learn._library_binding import lent
     return lent(memoryview(values).cast("B").cast("f"), ctypes.c_float, "f")
 
 
-def _address(library: Any, name: str) -> int:
+def _address(library: object, name: str) -> int:
     """The address of a function of a device's library, or zero where the library lacks it."""
     return ctypes.cast(getattr(library, name), c_void_p).value or 0 if hasattr(library, name) else 0
 

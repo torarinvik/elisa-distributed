@@ -1,17 +1,20 @@
 """The native transport, loaded once per process, with the C signatures of its entry points."""
+from __future__ import annotations
+
 import sys
 from ctypes import CDLL, c_int, c_size_t, c_uint16, c_uint32, c_void_p
 from pathlib import Path
 from threading import Lock
+from typing import Final
 
 # An Elisa view parameter crosses the C interface as where its values start and how many there are.
-VIEW = [c_void_p, c_size_t]
+VIEW: Final = (c_void_p, c_size_t)
 
-_LOADED = None
+_LOADED: CDLL | None = None
 _LOADING = Lock()
 
 
-def transport():
+def transport() -> CDLL:
     """The native transport library, loaded the first time it is asked for."""
     global _LOADED
     with _LOADING:
@@ -20,7 +23,7 @@ def transport():
         return _LOADED
 
 
-def _opened():
+def _opened() -> CDLL:
     try:
         return checked(library_path("_transport"), "make")
     except OSError as error:
@@ -28,15 +31,15 @@ def _opened():
 
 
 # The version of the C interface that this package calls.
-_ABI_VERSION = 1
+_ABI_VERSION: Final = 1
 
 
-def library_path(stem):
+def library_path(stem: str) -> Path:
     """Where the library of this name lies on this system, whether or not it has been built."""
     return Path(__file__).with_name(stem + {"darwin": ".dylib", "win32": ".dll"}.get(sys.platform, ".so"))
 
 
-def checked(path, command):
+def checked(path: Path, command: str) -> CDLL:
     """The library at `path`, which `command` builds, once it is found to have the C interface this package calls."""
     library = CDLL(str(path))
     version = getattr(library, "elisa_distributed_abi_version", None)
@@ -47,7 +50,7 @@ def checked(path, command):
     return library
 
 
-def _declared(native):
+def _declared(native: CDLL) -> CDLL:
     """`native` with every entry point's C signature: the rank, the group's sockets as a view, what the call
     moves, and the room for a failure's message, a view too."""
     native.elisa_group_protocol_version.argtypes = []
@@ -76,7 +79,7 @@ def _declared(native):
     return native
 
 
-def protocol_version():
+def protocol_version() -> int:
     """The version of the wire protocol this transport speaks. Processes of a group must all speak the same one;
     a process of another version is turned away when it joins."""
     return transport().elisa_group_protocol_version()

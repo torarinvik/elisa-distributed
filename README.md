@@ -721,7 +721,7 @@ the core library has a backend for one.
 
 | Path | What it holds |
 | --- | --- |
-| `src/elisa_le_distributed/` | The Python library: process group, distributed population, launcher. |
+| `src/elisa_le_distributed/` | The Python library: process group, distributed population, launcher. Its `py.typed` tells type checkers to read its annotations; `make ridge` also writes the types of the ridge module. |
 | `src/native/` | The transport, the launcher and the ridge trainer, in Elisa. `group.elisa`, `launch.elisa` and `ridge_train.elisa` are their entry files. `fitting/` holds the fits of populations and ridge models, and `blocks/` the training of one network. |
 | `examples/` | Scripts to run through the launcher. |
 | `benchmarks/` | Timings of the transport, run through the launcher. |

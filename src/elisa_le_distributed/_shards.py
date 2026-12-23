@@ -1,8 +1,14 @@
 """How the networks of a population are shared out among the processes of a group."""
+from __future__ import annotations
+
 from operator import index
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from typing import SupportsIndex
 
 
-def shard_bounds(count, size, rank):
+def shard_bounds(count: SupportsIndex, size: SupportsIndex, rank: SupportsIndex) -> range:
     """The networks process `rank` of `size` trains, of a population of `count`, as a range of their positions.
 
     Each process takes a run of neighbouring networks, in rank order, and

@@ -5,7 +5,7 @@ from __future__ import annotations
 import warnings
 from ctypes import c_int32, c_uint32, create_string_buffer
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Final
 
 from ._group import _MESSAGE_BYTES, GroupError
 from ._transport import VIEW, checked, library_path
@@ -18,13 +18,14 @@ if TYPE_CHECKING:
     from ._group import ProcessGroup
 
 # The statuses that say another process ended the fit, or withdrew from it.
-_CANCELLED, _PARTED = 5, 13
+_CANCELLED: Final = 5
+_PARTED: Final = 13
 _CANNOT: Final = b"\0"
 _READY: Final = b"\1"
 
 
 @lru_cache(maxsize=1)
-def _function() -> Any:
+def _function() -> Callable[..., int] | None:
     """The library's one function, or None where `make population` has not built it."""
     from elisa_learn.networks._dense_network import SIGNATURES
 
@@ -39,26 +40,29 @@ def _function() -> Any:
     return function
 
 
-def taken_together(group: ProcessGroup, everyone: int, prepared: Callable[[], Callable[..., Fitted[Any]] | None]
-                   ) -> Fitted[Any] | None:
+def taken_together(group: ProcessGroup, everyone: int,
+                   prepared: Callable[[], Callable[..., Fitted[tuple[float, ...]]] | None]
+                   ) -> Fitted[tuple[float, ...]] | None:
     """Every process's networks trained in one call each, or None on all processes where one of them cannot.
 
     `prepared` gives the function that trains this process's networks beside the companions it is handed.
     """
+    function = _function()
     try:
-        take = prepared() if _function() is not None else None
+        take = prepared() if function is not None else None
     except (TypeError, ValueError):
         # The loop in Python meets the same mistake and reports it.
         take = None
-    if _CANNOT in group.all_gather_bytes(_CANNOT if take is None else _READY):
+    ready = group.all_gather_bytes(_CANNOT if take is None else _READY)
+    if function is None or take is None or _CANNOT in ready:
         return None
     from elisa_learn.networks import FitStopped, NetworkError
     from elisa_learn.networks._dense_network import Companions
 
     message = create_string_buffer(_MESSAGE_BYTES)
 
-    def fit(*arguments: Any) -> int:
-        return group._lent(lambda rank, sockets, size, timeout: _function()(
+    def fit(*arguments: object) -> int:
+        return group._lent(lambda rank, sockets, size, timeout: function(
             *arguments, rank, sockets, size, timeout, message, _MESSAGE_BYTES))
 
     def explained(status: int) -> str:
