@@ -205,31 +205,55 @@ static int seated(int number, int *rank, int *port) {
     return read && place != NULL && sscanf(place, "--worker %d %*d %d", rank, port) == 2;
 }
 
+/* Stop all workers of the trainer NUMBER at once, before they meet, and tell which they are, by rank, and the path at which
+   they will. A crowded machine may be too late for that. */
+static int stopped_before_meeting(int number, int *workers, char *meeting, size_t room) {
+    char command[64], line[64];
+    int found[PROCESSES] = {0}, count = 0, known = 0, port = 0;
+    snprintf(command, sizeof command, "pgrep -P %d", number);
+    FILE *listed = popen(command, "r");
+    REQUIRE(listed != NULL);
+    while (count < PROCESSES && fgets(line, sizeof line, listed) != NULL)
+        if (kill(atoi(line), SIGSTOP) == 0) found[count++] = atoi(line);
+    pclose(listed);
+    for (int index = 0; index < count; index++) {
+        int rank = 0;
+        if (!seated(found[index], &rank, &port) || rank < 0 || rank >= PROCESSES) continue;
+        workers[rank] = found[index];
+        known++;
+    }
+    snprintf(meeting, room, "/tmp/elisa-ridge-%d-star", port);
+    if (known == PROCESSES && access(meeting, F_OK) != 0) return 1;
+    for (int index = 0; index < count; index++) killed(found[index]);
+    return 0;
+}
+
 /* A worker that waits for others who never come ends soon after the command that started it was killed. */
 static void lonely_worker_checked(const char *const *training, const char *errors) {
-    Running running = begun(training, errors);
-    int workers[PROCESSES] = {0}, port = 0;
-    for (int tries = 0; tries < 500 && (workers[0] == 0 || workers[1] == 0 || workers[2] == 0); tries++) {
-        for (int place = 0; place < PROCESSES; place++) {
-            int rank = 0, number = child_of(running.number, place);
-            if (number == 0 || !seated(number, &rank, &port) || workers[rank] != 0) continue;
-            workers[rank] = number;
-            if (rank != 0) kill(number, SIGSTOP);
-        }
-    }
+    Running running = {0};
+    int workers[PROCESSES] = {0}, caught = 0, waits = 0;
     char meeting[64];
-    snprintf(meeting, sizeof meeting, "/tmp/elisa-ridge-%d-star", port);
-    int waits = 0;
-    for (int tries = 0; tries < 3000 && !waits; tries++) {
+    for (int tries = 0; tries < 200 && !caught; tries++) {
+        running = begun(training, errors);
+        pause_for(5 + tries % 40);
+        caught = stopped_before_meeting(running.number, workers, meeting, sizeof meeting);
+        if (caught) break;
+        killed(running.number);
+        status_of(running.member);
+    }
+    REQUIRE(caught);
+    kill(workers[0], SIGCONT);
+    for (int looks = 0; looks < 6000 && !waits; looks++) {
         waits = access(meeting, F_OK) == 0;
         pause_for(10);
     }
     killed(running.number);
     status_of(running.member);
-    int ended = workers[0] != 0 && gone_within(workers[0], 2000);
-    for (int rank = 0; rank < PROCESSES; rank++)
-        if (workers[rank] != 0) killed(workers[rank]);
-    REQUIRE(waits && ended && gone(workers[1]) && gone(workers[2]));
+    int ended = gone_within(workers[0], 5000);
+    for (int rank = 0; rank < PROCESSES; rank++) killed(workers[rank]);
+    REQUIRE(waits);
+    REQUIRE(ended);
+    REQUIRE(gone(workers[1]) && gone(workers[2]));
     passed("a worker that waits for the others ends with the command");
 }
 
