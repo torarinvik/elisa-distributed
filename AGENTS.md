@@ -9,11 +9,22 @@
 
 * Use expression based style that can be enforced by the compiler such as loop expressions and block expressions, first use comprehensions like array comprehensions(or any other collection comprehension eg. dict comprehension) or fold comprehension if it evaluates to a single value. When they aren't flexible enough use expression based loops that return a value for both while loops and for loops. If none of them makes sense because of practical reasons a loop that returns void is fine, but you should have a good reason to do so.
 
-* An expression based loop declares its accumulators in its header and yields them either as a single value or tuple, instead of a mutable locals declared before the loop and returned after it; a fixed array starts as `[]`, zero-filled ```elisa
+* An expression based loop declares its accumulators in its header and yields them either as a single value or tuple, instead of a mutable locals declared before the loop and returned after it; a fixed array starts as `[]`, zero-filled:
 
-  for each in 0..<COUNT |values: mutable f32[COUNT] = []| -> values:
+```elisa
+for place, value in source.enumerate() |totals: f32[COUNT] = [], total: f32 = 0.0| -> totals:
+    total <- total + value
+    totals[place] <- total
+```
 
-  ​	values[each] <- source[each] * 2.0 ´´´elisa
+* Fill the elements of an array or view with one store into a slice, not with a loop that stores at an index, wherever the store is the better form: for copies, conversions, clearing, arithmetic on each element and updates in place. The store needs no memory of its own, and both lengths must agree, which is checked once. Keep the loop where it does more or reads better: it carries a value from one element to the next, fills several arrays in one pass, leaves elements out or stops early. A new array of its own is a comprehension, and a plain copy of one is `clone()`. Until the installed compiler accepts stores into slices, write the loop.
+
+```elisa
+output[0:places.len] <- places                            # copies
+output[0:places.len] <- [place * 2 for place in places]   # computes each element
+output[:] <- [0 for _ in output]                          # clears
+sums[:] += [value * weight for value in values]           # adds to each element
+```
 
 * Use modules including submodules with good public/private hygiene, do not allow code to live outside modules unless you have a good reason
 
