@@ -42,14 +42,15 @@ build/transport.o: $(NATIVE_SOURCES)
 test: all ridge population blocks
 	PYTHONPATH="src:$(CORE)/src$${PYTHONPATH:+:$$PYTHONPATH}" "$(PYTHON)" -m unittest discover -s tests -v
 
-# What needs no compiler: ruff on the code, and that no Python file loops more than its entry in
-# tests/python_loops.txt.
+# What needs no compiler: ruff on the code, that no Python file loops more than its entry in
+# tests/python_loops.txt, and that the C interface still has what tests/published_interface.txt lists.
 RUFF ?= ruff
 
 .PHONY: check
 check:
 	$(RUFF) check --select E4,E7,E9,F .
 	"$(PYTHON)" tests/test_python_loops.py
+	"$(PYTHON)" tests/test_published_interface.py
 
 .PHONY: clean
 clean:

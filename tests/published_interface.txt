@@ -1,0 +1,40 @@
+# the published C interface: see test_published_interface.py
+ElisaBlockCurvature {f64, f64, f64, BlockCurvature, u32, u32, u32, u32, u32}
+ElisaBlockDevice {uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr}
+ElisaBlockPlan {u32, u32, u32, u32, u32, u32}
+ElisaBlockProgress {mutable f64, mutable u64, mutable u64, mutable u64, mutable u64, mutable u64, mutable u64, mutable u64, mutable u64, mutable u64}
+ElisaBlockRule {f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, u32, u32, u32, u32, u32}
+ElisaBlockSeat {i32&, u64, i32&, u32, u32}
+ElisaRidgeJob {cstr, cstr, f64, u64, u32, u32, u32, u32}
+ElisaRidgePlace {cstr, cstr, u32, u32, u32, u32}
+elisa_blocks_collect (ElisaBlockDevice&, mutable view[u32], ElisaBlockPlan&, mutable view[u64], mutable view[f32], ElisaBlockProgress&, ElisaBlockSeat&, mutable view[u8]) -> i32
+elisa_blocks_resume (ElisaBlockDevice&, mutable view[u32], ElisaBlockPlan&, mutable ElisaBlockProgress&, cstr, ElisaBlockSeat&, mutable view[u8]) -> i32
+elisa_blocks_save (ElisaBlockDevice&, mutable view[u32], ElisaBlockPlan&, ElisaBlockProgress&, cstr, ElisaBlockSeat&, mutable view[u8]) -> i32
+elisa_blocks_saved (cstr, mutable view[u64], ElisaBlockSeat&, mutable view[u8]) -> i32
+elisa_blocks_share (view[u64], view[f32], u32, u32, mutable view[u32], mutable view[f32]) -> i32
+elisa_blocks_state_size (view[u64], u32) -> u64
+elisa_blocks_train (ElisaBlockDevice&, mutable view[u32], ElisaBlockPlan&, ElisaBlockRule&, ElisaBlockCurvature&, mutable ElisaBlockProgress&, view[f32], view[f32], mutable view[f64], mutable f64&, u32&?, ElisaBlockSeat&, mutable view[u8]) -> i32
+elisa_distributed_abi_version () -> u32
+elisa_group_all_gather (u32, view[i32], u32, view[u8], mutable view[u8], view[u64], mutable view[u8]) -> i32
+elisa_group_barrier (u32, view[i32], u32, mutable view[u8]) -> i32
+elisa_group_broadcast (u32, view[i32], u32, mutable view[u8], mutable view[u8]) -> i32
+elisa_group_close (mutable view[i32]) -> void
+elisa_group_connect (u32, view[u8], u16, view[u8], u32, mutable view[i32], mutable view[i32], mutable view[u64], mutable view[u8]) -> i32
+elisa_group_exchange_block (u32, view[i32], view[i32], u32, u32, usize, usize, mutable view[f32], mutable view[f32], mutable view[f64], mutable view[f64], mutable view[f64], mutable view[u8]) -> i32
+elisa_group_gather (u32, view[i32], u32, view[u8], mutable view[u8], view[u64], mutable view[u8]) -> i32
+elisa_group_join (u32, view[u8], u16, view[u8], view[u8], u32, u32, u32&?, mutable view[i32], mutable view[i32], mutable view[u64], mutable view[u8]) -> i32
+elisa_group_pair (u32, view[i32], view[i32], u32, view[f64], mutable view[f64], mutable view[u8]) -> i32
+elisa_group_protocol_version () -> u32
+elisa_group_ring_sum_f32 (u32, view[i32], view[i32], u32, mutable view[f32], mutable view[f32], mutable view[u8]) -> i32
+elisa_group_ring_sum_f64 (u32, view[i32], view[i32], u32, mutable view[f64], mutable view[f64], mutable view[u8]) -> i32
+elisa_group_star_sum_f32 (u32, view[i32], mutable view[f32], mutable view[f32], mutable view[u8]) -> i32
+elisa_group_star_sum_f64 (u32, view[i32], mutable view[f64], mutable view[f64], mutable view[u8]) -> i32
+elisa_group_tree (u32, view[i32], view[i32], u32, u32, view[f64], mutable view[f64], mutable view[u8]) -> i32
+elisa_population_fit (mutable view[u64], mutable view[f32], ElisaLearnNetworkRule&, ElisaLearnFitPlan&, view[f64], view[f32], view[f32], view[f32], view[f32], mutable view[f64], mutable view[f64], mutable view[f64], mutable view[u64], u32&?, u32, view[i32], u32, mutable view[u8]) -> i32
+elisa_ridge_begin (mutable view[f64], mutable view[f64], u64, view[u8], uintptr, mutable u32&, u32, view[i32], u32, mutable view[u8]) -> i32
+elisa_ridge_finish (mutable view[f64], mutable view[f64], mutable view[f64], u64, u32, u32, uintptr, u32, i32, mutable view[u64], u32, view[i32], view[i32], u32, mutable view[u8]) -> i32
+elisa_ridge_fit (mutable view[u64], mutable view[f64], view[u8], u32&?, u32, view[i32], view[i32], u32) -> i32
+elisa_ridge_status_text (i32) -> cstr
+elisa_ridge_times (u64) -> u64
+elisa_ridge_train (ElisaRidgeJob&, mutable u32&, u32&?) -> i32
+elisa_ridge_train_across (ElisaRidgeJob&, ElisaRidgePlace&, mutable u32&, u32&?, mutable view[u8]) -> i32

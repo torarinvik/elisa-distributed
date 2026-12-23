@@ -690,7 +690,8 @@ process joins a group as a CPU or Metal process does.
 
 `make check` needs no compiler: it runs `ruff` and fails when Python gains
 loops beyond those listed in `tests/python_loops.txt`, since recurring work
-belongs in Elisa. `make test-machines` gives every process a machine of its
+belongs in Elisa, or when the C interface loses or changes what
+`tests/published_interface.txt` lists. `make test-machines` gives every process a machine of its
 own: a container with its own address, on a network that no other computer
 reaches. It needs a running Docker and Zig, fetches nothing, and takes about
 two minutes once built. It says so and fails where no Docker answers. On 2, 3,
