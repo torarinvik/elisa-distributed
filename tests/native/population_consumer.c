@@ -47,10 +47,11 @@ static float *fitted(uint32_t rank, const int32_t *sockets, size_t size, uint64_
     return network;
 }
 
-static void *cancelling(void *unused) {
-    pause_for(50);
+/* Cancels the fit once its first pass has left a loss. However slow the machine is, the fit then runs already. */
+static void *cancelling(void *losses) {
+    while (__atomic_load_n((const uint64_t *)losses, __ATOMIC_ACQUIRE) == 0) pause_for(1);
     __atomic_store_n(&cancelled, 1, __ATOMIC_RELEASE);
-    return unused;
+    return NULL;
 }
 
 static void member(uint32_t rank, uint16_t port, const char *prefix) {
@@ -73,7 +74,7 @@ static void member(uint32_t rank, uint16_t port, const char *prefix) {
     /* A thread of one process cancels the running fit of both. */
     pthread_t thread;
     double *many = calloc(MANY * NETWORKS, sizeof *many);
-    REQUIRE(many != NULL && (rank == 0 || pthread_create(&thread, NULL, cancelling, NULL) == 0));
+    REQUIRE(many != NULL && (rank == 0 || pthread_create(&thread, NULL, cancelling, many) == 0));
     free(fitted(rank, sockets, MEMBERS, first, last, many, 0.05, MANY, 5));
     REQUIRE(many[0] > 0 && (rank == 0 || pthread_join(thread, NULL) == 0));
     REQUIRE(elisa_group_barrier(rank, sockets, MEMBERS, 20, message, sizeof message));
