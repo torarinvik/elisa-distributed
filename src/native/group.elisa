@@ -70,10 +70,8 @@ module Group:
             return Messages::refusal(message, "a group's secret must have at least 16 bytes") if secret.len > 0 and secret.len < Authentication::SHORTEST_SECRET
             return Messages::refusal(message, "the paths of the group's Unix-domain sockets must start with at most 87 bytes") if local.len > Meeting::LONGEST_PREFIX
             return Messages::refusal(message, "the system's sockets would not start") if not Platform::sockets_started()
-            for position in 0..<sockets.len |sockets|:
-                sockets[position] <- -1
-            for position in 0..<ring.len |ring|:
-                ring[position] <- -1
+            sockets[:] <- [-1 for _ in sockets]
+            ring[:] <- [-1 for _ in ring]
             can Sockets::Interruption with Wanted(cancelled, Starter::named()):
                 catch met(rank, address, port, local, secret, everywhere != 0 or (secret.len > 0 and not within_machine(address)), timeout, sockets, ring, places):
                     value: SUCCEEDED

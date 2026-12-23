@@ -7,16 +7,14 @@ module Training:
         # The caller validates the layout before entering the collective. A failed reduction
         # may change scratch space, but leaves the paused block untouched.
         def exchange(share: usize, batch: usize, root: bool, gradient: mutable view[f32], calibration: mutable view[f32], loss: mutable view[f64], sums: mutable view[f64]) -> i32 can[Reduction]:
-            for index in 0..<gradient.len:
-                sums[index] <- gradient[index].f64() * share.f64()
-            for index in 0..<(2 * (calibration.len / 3)):
-                sums[gradient.len + index] <- calibration[index].f64()
+            sums[0:gradient.len] <- [value.f64() * share.f64() for value in gradient]
+            sums[gradient.len:gradient.len + 2 * (calibration.len / 3)] <-
+                [calibration_value.f64() for calibration_value in calibration[0:2 * (calibration.len / 3)]]
             sums[sums.len - 1] <- loss[0] * share.f64()
 
             status: i32 = Reduction.sum(sums)
             return status if status == 0
-            for index in 0..<gradient.len:
-                gradient[index] <- (sums[index] / batch.f64()).f32()
+            gradient[:] <- [(sum / batch.f64()).f32() for sum in sums[0:gradient.len]]
             _ = |calibration|
                 neurons: usize = calibration.len / 3
                 # Fit from rounded totals on every rank. Only the root carries the running
