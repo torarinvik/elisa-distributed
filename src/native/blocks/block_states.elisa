@@ -1,6 +1,8 @@
 """
 Where a network's state lies in the numbers its device holds, and how the
 state of a whole batch is cut into the shares of the processes and put back.
+A state is packed when its parts follow each other in the order of `CellParts`, as
+in a checkpoint. A device may have them elsewhere, with other numbers between them.
 Weights and what goes with them are the same in every share. A neuron's
 activity has one row for each sample, and each share has its own samples'.
 """
@@ -9,18 +11,30 @@ include "networks/network.elisa"
 module BlockStates:
     public:
         """
-        Whether LAYERS describe a network that learns in blocks, with its parts one
-        after another as this file expects them. Learned feedback is not among them.
+        Whether LAYERS describe a network that learns in blocks, whose parts lie apart
+        within a state of SIZE numbers, or follow each other where SIZE is nought.
+        Learned feedback is not among them.
         """
-        def valid(layers: view[Layout::LayerLayout], samples: u32) -> bool can[Memory.Allocate, Abort.Panic]:
+        def valid(layers: view[Layout::LayerLayout], samples: u32, size: usize) -> bool can[Memory.Allocate, Abort.Panic]:
             return false if layers.len == 0 or samples == 0
             return false if any layer in layers where layer.inputs == 0 or layer.outputs == 0 or layer.backward != Layout::ABSENT
             return false if any index in 1..<layers.len where layers[index].inputs != layers[index - 1].outputs
+            return apart(pieces_of(layers, samples)[:], size) if size > 0
             for piece in pieces_of(layers, samples) |next: usize = 0| -> true:
                 return false if piece.first != next
                 next <- next + piece.count
 
-        # How many numbers the state has.
+        # The packed state of a device's.
+        def packed_state(layers: view[Layout::LayerLayout], samples: u32, state: view[f32]) -> darray[f32] can[Memory.Allocate, Abort.Panic]:
+            [value for piece in pieces_of(layers, samples) for value in state[piece.first:piece.first + piece.count]]
+
+        # Put a packed state where the device has its parts.
+        def unpack(layers: view[Layout::LayerLayout], samples: u32, values: view[f32], state: mutable view[f32]) -> void can[Memory.Allocate, Abort.Panic]:
+            for piece in pieces_of(layers, samples) |state, next: usize = 0|:
+                copy(values[next:next + piece.count], state[piece.first:piece.first + piece.count])
+                next <- next + piece.count
+
+        # How many numbers the packed state has.
         def count(layers: view[Layout::LayerLayout], samples: u32) -> usize can[Memory.Allocate, Abort.Panic]:
             (total + piece.count for piece in pieces_of(layers, samples) with total: usize = 0)
 
@@ -122,6 +136,11 @@ module BlockStates:
 
         # The parts in the order the device keeps them, as Elisa Learn's networks number them.
         const CellParts: usize[Parts] = [NetworkPart::Weights, NetworkPart::Bias, NetworkPart::Soma, NetworkPart::ErrorState, NetworkPart::Rates, NetworkPart::Errors, NetworkPart::Feedback, NetworkPart::MembraneTimes, NetworkPart::ProspectiveTimes, NetworkPart::TimeState, NetworkPart::TimeMoments, NetworkPart::Velocity, NetworkPart::SecondMoment]
+
+        # Whether no two parts share a number, and all lie within SIZE numbers.
+        def apart(pieces: view[Piece], size: usize) -> bool can[Abort.Panic]:
+            return false if any piece in pieces where piece.first > size or piece.count > size - piece.first
+            not (any index, piece in pieces.enumerate() where any other in pieces[0:index] where piece.first < other.first + other.count and other.first < piece.first + piece.count)
 
         def copy(source: view[f32], destination: mutable view[f32]) -> void can[Abort.Panic]:
             for index, value in source.enumerate() |destination|:

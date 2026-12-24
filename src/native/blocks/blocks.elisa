@@ -167,7 +167,7 @@ module BlockInterface:
         # Whether the samples and the layers fit each other.
         def shaped(share: BlockShares::Share, plan: ElisaBlockPlan&) -> i32 can[Memory.Allocate, Abort.Panic]:
             return Shape if plan.samples == 0 or plan.batch < plan.samples or plan.first_sample > plan.batch - plan.samples
-            return Shape if not BlockStates::valid(share.layers, share.samples)
+            return Shape if not BlockStates::valid(share.layers, share.samples, plan.state.usize())
             Shape if plan.samples != plan.batch and not BlockStates::divisible(share.layers) else Success
 
         # This process's samples of every frame, where FRAMES hold the whole batch's.
@@ -180,7 +180,7 @@ module BlockInterface:
             for index in 0..<share.layers.len:
                 layer = share.layers[index]
                 share.layers[index] <- Layout::LayerLayout{..layer, time: Layout::TimeLayout{..layer.time, rate: 0.0}}
-            room: mutable BlockShares::ShareRoom = BlockShares::room(share, rules.block, rules.network.eta, progress)
+            room: mutable BlockShares::ShareRoom = BlockShares::room(share, rules.block, rules.network.eta, progress, share.size if rules.block.curvature.trust else 0)
             work = BlockShares::over(&room, share, rules.network, rules.block, inputs, targets)
             return try trained_at_once(work, plan, progress, cancelled) if losses.len == 0
             shared: mutable SharedRoom = SharedTraining::room(seat, work.learner.network.counts, rules.block)
@@ -229,8 +229,9 @@ module BlockInterface:
             digest = digest_of(layers, words)
             try BlockGroups::introduced(seat, Verdict.Fine if own == Success else Verdict.Failed, plan.first_sample, plan.samples, plan.batch, digest[:])
 
-        def placed(backend: GpuDevice&, trainer: uintptr, layer_words: mutable view[u32], samples: u32, message: mutable view[u8]) -> BlockShares::Share can[Unsafe.PointerCast]:
-            BlockShares::Share{backend: backend, trainer: trainer, layers: layers_in(layer_words), samples: samples, message: message}
+        def placed(backend: GpuDevice&, trainer: uintptr, layer_words: mutable view[u32], plan: ElisaBlockPlan&, message: mutable view[u8]) -> BlockShares::Share can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+            layers = layers_in(layer_words)
+            BlockShares::Share{backend: backend, trainer: trainer, layers: layers, samples: plan.samples, size: plan.state.usize() if plan.state > 0 else BlockStates::count(layers, plan.samples), message: message}
 
         # How many cells one network with these counts has, and nought where none can have them.
         def cells_in(counts: view[u64]) -> usize can[Abort.Panic]:
@@ -272,7 +273,7 @@ module BlockInterface:
             return Shape if not seated(seat) or message.len == 0 or not layered(layer_words)
             functions = BlockShares::functions_of(device)
             backend = GpuLibrary::of_functions(functions[:])
-            catch trained_by_all(placed(&backend, device.trainer, layer_words, plan.samples, message), seat_of(seat, message), plan, rule, curvature, progress, inputs, targets, losses, cancelled):
+            catch trained_by_all(placed(&backend, device.trainer, layer_words, plan, message), seat_of(seat, message), plan, rule, curvature, progress, inputs, targets, losses, cancelled):
                 loss:
                     mean[0] <- loss
                     Success
@@ -283,7 +284,7 @@ module BlockInterface:
             return Shape if not seated(seat) or message.len == 0 or not layered(layer_words)
             functions = BlockShares::functions_of(device)
             backend = GpuLibrary::of_functions(functions[:])
-            catch saved_by_all(placed(&backend, device.trainer, layer_words, plan.samples, message), seat_of(seat, message), plan, progress, path):
+            catch saved_by_all(placed(&backend, device.trainer, layer_words, plan, message), seat_of(seat, message), plan, progress, path):
                 _: Success
                 error reason: status(reason)
 
@@ -291,7 +292,7 @@ module BlockInterface:
             return Shape if not seated(seat) or message.len == 0 or not layered(layer_words)
             functions = BlockShares::functions_of(device)
             backend = GpuLibrary::of_functions(functions[:])
-            catch resumed_by_all(placed(&backend, device.trainer, layer_words, plan.samples, message), seat_of(seat, message), plan, progress, path):
+            catch resumed_by_all(placed(&backend, device.trainer, layer_words, plan, message), seat_of(seat, message), plan, progress, path):
                 _: Success
                 error reason: status(reason)
 
@@ -312,7 +313,7 @@ module BlockInterface:
             return Shape if not seated(seat) or message.len == 0 or not layered(layer_words)
             functions = BlockShares::functions_of(device)
             backend = GpuLibrary::of_functions(functions[:])
-            catch collected(placed(&backend, device.trainer, layer_words, plan.samples, message), seat_of(seat, message), plan, counts, cells, progress):
+            catch collected(placed(&backend, device.trainer, layer_words, plan, message), seat_of(seat, message), plan, counts, cells, progress):
                 _: Success
                 error reason: status(reason)
 

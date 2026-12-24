@@ -59,7 +59,8 @@ struct ElisaBlockPlan layout(c):
     batch: u32
     first_sample: u32
     samples: u32
-    reserved: u32
+    # How many numbers the trainer's state has, where the parts of its layers do not simply follow each other, or nought.
+    state: u32
 
 # What a training carries from one call to the next, zero at first but for the damping. It is the same on every process.
 struct ElisaBlockProgress layout(c):

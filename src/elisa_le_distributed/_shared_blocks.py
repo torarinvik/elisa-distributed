@@ -19,24 +19,21 @@ from ctypes import (
 )
 from functools import lru_cache
 from inspect import Parameter, signature
+from operator import itemgetter
 from typing import TYPE_CHECKING, Any, Final
 
 from elisa_learn._arguments import _step_parameters, _weight_keep
 from elisa_learn._descent import _descent, _wanted_moments
 from elisa_learn._gpu_training._blocks import (
     _CURVATURES,
-    _bounds,
+    _block_plan,
     _check_learns_blocks,
-    _curvature_block,
-    _inversion_interval,
-    _layer_shapes,
-    _probe_interval,
     _samples,
     _settings,
     _tape_precision,
 )
-from elisa_learn._gpu_training._curvature import DevicePreconditioner, Preconditioner
 from elisa_learn._gpu_training._processor import ProcessorTraining
+from elisa_learn._gpu_training._trainer import _ETA_SCALE_FIELD
 from elisa_learn._library_binding import Cancellation, flag, lent
 from elisa_learn._network import MultilayerGLE
 
@@ -48,6 +45,7 @@ if TYPE_CHECKING:
     from ctypes import CDLL, Array, c_char, c_int
 
     from elisa_learn._gpu_training._gpu import GPUTraining
+    from elisa_learn.networks._block_learner import BlockPlan
     from typing_extensions import Buffer
 
     from ._group import ProcessGroup
@@ -58,6 +56,10 @@ if TYPE_CHECKING:
 
 _SHAPE, _CANCELLED, _STORAGE, _FORMAT, _SETTING, _DIVERGED, _PARTED, _DEVICE = 1, 5, 6, 7, 11, 12, 13, 64
 _LARGEST_COUNT: Final = 2**32
+# Elisa Learn's counts of a network's blocks on a GPU: blocks and folds, steps kept and refused, whether the next block follows
+# the last and whether the inverses are those of the factors; and the place of a curvature whose matrices the device has.
+_BLOCKS, _FOLDS, _KEPT, _REFUSED, _CONTINUES, _INVERTED = range(6)
+_ON_DEVICE = 1
 # The names of a device's functions, in the order the library takes their addresses.
 _ENTRIES: Final = ("run_blocks", "read_blocks", "write_blocks", "read", "write", "newton", "read_curvature",
                    "write_curvature", "invert_curvature")
@@ -65,6 +67,9 @@ _ENTRIES: Final = ("run_blocks", "read_blocks", "write_blocks", "read", "write",
 _PARAMETERS: Final = {name: parameter.default for name, parameter in signature(MultilayerGLE.train_blocks).parameters.items()
                       if parameter.kind is Parameter.KEYWORD_ONLY}
 
+# What `_block_plan` takes besides the settings of any block, in its order.
+_CURVATURE_SETTINGS: Final = itemgetter("optimizer", "damping", "curvature_decay", "trust", "probe_seed", "probe_every",
+                                        "damping_floor", "step_bound", "curvature_block", "invert_every")
 
 # How a process can take a call: in the library, block by block in Python, or not at all.
 LIBRARY: Final = b"\1"
@@ -100,10 +105,11 @@ class _Curvature(Structure):
     _fields_ = [*((name, c_double) for name in ("decay", "damping_floor", "step_bound")),
                 *((name, c_uint32) for name in ("kind", "trust", "probe_every", "invert_every", "rows", "seed"))]
     kind: int
+    invert_every: int
 
 
 class _Plan(Structure):
-    _fields_ = [(name, c_uint32) for name in ("steps", "length", "batch", "first_sample", "samples", "reserved")]
+    _fields_ = [(name, c_uint32) for name in ("steps", "length", "batch", "first_sample", "samples", "state")]
 
 
 class _Progress(Structure):
@@ -188,9 +194,12 @@ class SharedBlocks:
         self._processor: ProcessorTraining | None = None
         # What a checkpoint said of the curvature, until a step along it makes a place for that.
         self._resumed: _Progress | None = None
+        # How far the processor's blocks have come, and what the first step along the curvature settled.
+        self._reached = _Progress()
+        self._settled: _Curvature | None = None
 
     @property
-    def _trainer(self) -> GPUTraining:
+    def _trainer(self) -> GPUTraining | ProcessorTraining:
         """What holds the network on its device: its GPU state, or the processor's trainer for its present layers."""
         if self._model._gpu is not None:
             return self._model._gpu
@@ -220,8 +229,9 @@ class SharedBlocks:
                      forgetting=shared["forgetting"], whiten=shared["strength"], whiten_cut=shared["cut"],
                      whiten_band=shared["band"], calibrated=shared["boundary"], products=shared["products"],
                      half_rates=shared["rates"])
+        plan = _block_plan(shared, *_CURVATURE_SETTINGS(chosen))
         if chosen["optimizer"] in _CURVATURES:
-            curvature = self._curvature(chosen)
+            curvature = self._curvature(plan)
             return None if curvature is None else (rule, curvature, shared["length"])
         momentum, nesterov, adam = _descent(chosen["optimizer"], chosen["momentum"], chosen["nesterov"], chosen["betas"],
                                             chosen["epsilon"], model._adam_steps)
@@ -230,28 +240,28 @@ class SharedBlocks:
         model._start_moments(_wanted_moments(momentum, adam))
         return rule, _Curvature(), shared["length"]
 
-    def _curvature(self, chosen: dict[str, Any]) -> _Curvature | None:
+    def _curvature(self, plan: BlockPlan) -> _Curvature | None:
         """The settings of a step along the curvature, or None where its matrices are not kept on the device.
 
         The network keeps the settings of the first call that stepped along its curvature.
         """
-        newton = {name: chosen[name] for name in ("damping", "curvature_decay")}
-        newton |= {"shapes": _layer_shapes(self._model), "curvature_block": _curvature_block(chosen["curvature_block"]),
-                   "invert_every": _inversion_interval(chosen["invert_every"]),
-                   **_bounds(chosen["damping_floor"], chosen["step_bound"])}
-        every = _probe_interval(chosen["probe_every"])
-        learner = self._model._block_learner
-        started = learner.curvatures is not None
-        if (not isinstance(preconditioner := learner.preconditioner(
-                newton, self._trainer),  # type: ignore[arg-type]  # it reads these alone
-                DevicePreconditioner) or every >= _LARGEST_COUNT):
-            return None
-        if not started and self._resumed is not None:
-            _note_curvature(preconditioner, self._resumed)
-        kept = preconditioner.curvatures[0]
-        return _Curvature(decay=kept.decay, damping_floor=kept.damping_floor, step_bound=kept.step_bound or 0.0,
-                          kind=_CURVATURES[chosen["optimizer"]] + 1, trust=bool(chosen["trust"]), probe_every=every,
-                          invert_every=kept.invert_every, rows=kept.block, seed=chosen["probe_seed"] % _LARGEST_COUNT)
+        gpu, first = self._model._gpu, self._settled
+        if gpu is not None:
+            gpu.settle(plan)
+            if gpu._report().curvature != _ON_DEVICE:
+                return None
+        elif first is not None:
+            plan.curvature_decay, plan.damping_floor, plan.step_bound = first.decay, first.damping_floor, first.step_bound
+            plan.invert_every, plan.curvature_block = first.invert_every, first.rows
+        elif not self._reached.folds:
+            self._reached.damping = max(plan.damping, plan.damping_floor)
+        self._settled = _Curvature(decay=plan.curvature_decay, damping_floor=plan.damping_floor, step_bound=plan.step_bound,
+                                   kind=plan.curvature, trust=plan.trust, probe_every=plan.probe_every,
+                                   invert_every=plan.invert_every, rows=plan.curvature_block, seed=plan.probe_seed)
+        if gpu is not None and self._resumed is not None:
+            resumed, self._resumed = self._resumed, None
+            self._follow(gpu, resumed)
+        return self._settled
 
     def train(self, how: tuple[_Rule, _Curvature, int], inputs: Buffer, targets: Buffer, steps: int,
               cancelled: Cancellation) -> float:
@@ -289,6 +299,13 @@ class SharedBlocks:
         self._explained(described)
         self._model._start_moments(("velocity", "second_moment")[:found[2]])
         self._kept("resume", path)
+        self._follow_scales()
+
+    def _follow_scales(self) -> None:
+        """Give the layers the scales of their learning rates that the library left where the device's functions read them."""
+        layout, layers = memoryview(self._trainer._layout).cast("B").cast("f"), len(self._model._layers)
+        for position, scale in enumerate(layout[len(layout) // layers - _ETA_SCALE_FIELD::len(layout) // layers]):
+            self._model.set_eta_scale(position, scale)
 
     def _kept(self, name: str, path: FilePath) -> None:
         plan = self._plan(1, 1)
@@ -302,9 +319,15 @@ class SharedBlocks:
         except _Stopped as stopped:
             raise stopped.explained(self._group) from None
 
+    @property
+    def _state(self) -> int:
+        """How many numbers a GPU has of the network, whose parts lie there as Elisa Learn's library has them. The processor
+        has them one after another."""
+        return 0 if self._model._gpu is None else self._model._gpu._count
+
     def _plan(self, steps: int, length: int) -> _Plan:
         return _Plan(steps=steps, length=min(length, _LARGEST_COUNT - 1), batch=self._batch,
-                     first_sample=self._own.start, samples=len(self._own))
+                     first_sample=self._own.start, samples=len(self._own), state=self._state)
 
     def _called(self, work: Work, cancelled: Cancellation) -> None:
         """Do `work` with the network's device, the progress so far, the group's seat and room for a message."""
@@ -333,34 +356,45 @@ class SharedBlocks:
             raise _Stopped(status, message)
 
     def _progress(self) -> _Progress:
-        model, learner, preconditioner = self._model, self._model._block_learner, self._model._block_learner._preconditioner
-        blocks, folds = learner.newton_counts
-        progress = _Progress(steps=model._steps, adam_steps=model._adam_steps, curvature_blocks=blocks, folds=folds,
-                             accepted=learner.accepted, rejected=learner.rejected, continues=learner.continues)
-        if preconditioner is not None:
-            kept, inverted = preconditioner.curvatures[0], preconditioner._inverted_at
-            progress.damping, progress.damping_changes = kept.damping, kept._damping_changes
-            progress.inverted = 0 if inverted is None else inverted[0] + 1
+        """How far the training has come, as the library takes it."""
+        model, gpu, progress = self._model, self._model._gpu, _Progress()
+        if gpu is None:
+            ctypes.pointer(progress)[0] = self._reached
+        elif gpu._report().curvature:
+            counts, dampings = gpu.progress()
+            progress.curvature_blocks, progress.folds = counts[_BLOCKS], counts[_FOLDS]
+            progress.accepted, progress.rejected, progress.damping = counts[_KEPT], counts[_REFUSED], dampings[0]
+            progress.inverted = self._inversions(progress) + 1 if counts[_INVERTED] else 0
         elif self._resumed is not None:
-            for name in ("damping", "damping_changes", "inverted"):
-                setattr(progress, name, getattr(self._resumed, name))
+            ctypes.pointer(progress)[0] = self._resumed
+        progress.steps, progress.adam_steps = model._steps, model._adam_steps
+        progress.continues = model._block_learner.continues
         return progress
 
     def _note(self, progress: _Progress) -> None:
-        model, learner = self._model, self._model._block_learner
-        model._steps, model._adam_steps, learner.continues = progress.steps, progress.adam_steps, bool(progress.continues)
-        learner._blocks, learner._probes = progress.curvature_blocks, progress.folds
-        learner.accepted, learner.rejected = progress.accepted, progress.rejected
-        if learner._preconditioner is None:
-            self._resumed = progress if progress.folds else None
+        """Take over how far a call of the library came."""
+        model, gpu = self._model, self._model._gpu
+        model._steps, model._adam_steps = progress.steps, progress.adam_steps
+        if gpu is None:
+            self._reached = progress
+        elif gpu._report().curvature:
+            self._follow(gpu, progress)
         else:
-            _note_curvature(learner._preconditioner, progress)
+            self._resumed = progress if progress.folds else None
+        model._block_learner.continues = bool(progress.continues)
 
+    def _follow(self, gpu: GPUTraining, progress: _Progress) -> None:
+        """Have the network's blocks on a GPU go on from where a call of the library left its curvature."""
+        counts, dampings = gpu.progress()
+        counts[_BLOCKS], counts[_FOLDS] = progress.curvature_blocks, progress.folds
+        counts[_KEPT], counts[_REFUSED], dampings[0] = progress.accepted, progress.rejected, progress.damping
+        counts[_INVERTED] = progress.folds > 0 and progress.inverted == self._inversions(progress) + 1
+        gpu.go_on(counts, dampings)
 
-def _note_curvature(preconditioner: Preconditioner, progress: _Progress) -> None:
-    kept = preconditioner.curvatures[0]
-    kept.damping, kept.probes, kept._damping_changes = progress.damping, progress.folds, progress.damping_changes
-    preconditioner._inverted_at = [progress.inverted - 1] if progress.inverted else None
+    def _inversions(self, progress: _Progress) -> int:
+        """How often the factors should have been inverted by now, as the library counts it."""
+        every = 1 if self._settled is None else self._settled.invert_every
+        return -(-progress.folds // every) + progress.damping_changes
 
 
 class _Stopped(Exception):
