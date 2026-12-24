@@ -1,7 +1,8 @@
 """A group that cannot form, or whose processes disagree, raises GroupError with a message that says why."""
 from __future__ import annotations
 
-from time import monotonic, sleep
+from threading import Event
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 import unittest
 
@@ -10,6 +11,9 @@ from harness import TIMEOUT, free_port, in_threads
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+# The seconds a group waits whose test needs that wait to end: more than those who do come take on a busy machine.
+PATIENCE = 3
 
 
 class JoiningTest(unittest.TestCase):
@@ -23,13 +27,13 @@ class JoiningTest(unittest.TestCase):
 
     def test_processes_of_groups_of_different_sizes_do_not_join(self) -> None:
         port = free_port()
-        outcomes = in_threads(2, lambda rank: ProcessGroup(rank, 2 if rank == 0 else 3, port=port, timeout=2))
+        outcomes = in_threads(2, lambda rank: ProcessGroup(rank, 2 if rank == 0 else 3, port=port, timeout=TIMEOUT))
         self.assertRegex(str(outcomes[0]), r"a process joined as one of 3 processes, but this group has 2")
         self.assertRegex(str(outcomes[1]), r"rank 0 refused: a process joined as one of 3 processes")
 
     def test_all_who_came_hear_that_others_did_not(self) -> None:
         port = free_port()
-        outcomes = in_threads(2, lambda rank: ProcessGroup(rank, 3, port=port, timeout=1, unix_sockets=False))
+        outcomes = in_threads(2, lambda rank: ProcessGroup(rank, 3, port=port, timeout=PATIENCE, unix_sockets=False))
         self.assertRegex(str(outcomes[1]), r"rank 0 refused: only 1 of the 2 other processes connected")
 
     def test_a_secret_must_be_the_same_everywhere(self) -> None:
@@ -39,7 +43,7 @@ class JoiningTest(unittest.TestCase):
             for unix_sockets in (False, True):
                 with self.subTest(other=other, unix_sockets=unix_sockets):
                     port = free_port()
-                    outcomes = in_threads(2, lambda rank: ProcessGroup(rank, 2, port=port, timeout=1, unix_sockets=unix_sockets,
+                    outcomes = in_threads(2, lambda rank: ProcessGroup(rank, 2, port=port, timeout=PATIENCE, unix_sockets=unix_sockets,
                                                                        secret=other if rank else secret))
                     self.assertRegex(str(outcomes[1]), pattern)
                     self.assertRegex(str(outcomes[0]), "turned another away: ")
@@ -60,7 +64,7 @@ class JoiningTest(unittest.TestCase):
         for unix_sockets in (False, True):
             with self.subTest(unix_sockets=unix_sockets):
                 port = free_port()
-                outcomes = in_threads(3, lambda rank: ProcessGroup(min(rank, 1), 3, port=port, timeout=2,
+                outcomes = in_threads(3, lambda rank: ProcessGroup(min(rank, 1), 3, port=port, timeout=PATIENCE,
                                                                    unix_sockets=unix_sockets))
                 self.assertTrue(any("two processes claimed rank 1" in str(outcome) for outcome in outcomes),
                                 outcomes)
@@ -103,42 +107,48 @@ class DisagreementTest(unittest.TestCase):
 
     def test_a_process_that_stops_during_a_gather_is_noticed_while_another_is_late(self) -> None:
         # Rank 0 hears from every process at once, so rank 2's closing ends the gather before the late rank 1 sends.
-        def work(group: ProcessGroup) -> tuple[float, float, GroupError | None] | None:
+        noticed = Event()
+
+        def work(group: ProcessGroup) -> tuple[bool, GroupError | None] | None:
             if group.rank == 2:
                 return None
-            if group.rank == 1:
-                sleep(1)
-            started = monotonic()
+            in_time = group.rank != 1 or noticed.wait(TIMEOUT / 2)
             try:
                 group._gathered(b"x" * group.rank, [0, 1, 2], "elisa_group_gather")
             except GroupError as error:
-                return started, monotonic(), error
-            return started, monotonic(), None
+                if group.rank == 0:
+                    noticed.set()
+                return in_time, error
+            return in_time, None
 
         outcomes = self.joined(3, work)
-        self.assertRegex(str(outcomes[0][2]), r"rank 2 closed its connection")
-        self.assertLess(outcomes[0][1], outcomes[1][0])
+        self.assertRegex(str(outcomes[0][1]), r"rank 2 closed its connection")
+        self.assertTrue(outcomes[1][0], "rank 0 did not notice before rank 1 came")
 
     def test_a_process_that_never_arrives_at_a_barrier_is_named_after_the_timeout(self) -> None:
-        # Rank 2 keeps its connection open but stays away for longer than the group's one-second timeout.
+        # Rank 2 keeps its connection open but stays away until rank 0 has given up.
         port = free_port()
+        over = Event()
 
         def run(rank: int) -> tuple[float, GroupError | None] | None:
-            with ProcessGroup(rank, 3, port=port, timeout=1, unix_sockets=self.UNIX_SOCKETS) as group:
+            with ProcessGroup(rank, 3, port=port, timeout=PATIENCE, unix_sockets=self.UNIX_SOCKETS) as group:
                 if rank == 2:
-                    sleep(3)
+                    over.wait(TIMEOUT * 2)
                     return None
                 started = monotonic()
                 try:
                     group.barrier()
                 except GroupError as error:
                     return monotonic() - started, error
+                finally:
+                    if rank == 0:
+                        over.set()
                 return monotonic() - started, None
 
         outcomes = in_threads(3, run)
         waited, error = outcomes[0]
         self.assertRegex(str(error), r"rank 2 did not answer before the timeout")
-        self.assertLess(waited, 2.5)
+        self.assertLess(waited, TIMEOUT)
 
     def test_a_gathered_part_of_another_size_is_named(self) -> None:
         # Rank 2 believes its part has 3 bytes; rank 0 expects 2.

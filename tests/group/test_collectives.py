@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from array import array
 import struct
-from time import monotonic, sleep
+from threading import Event
 from typing import TYPE_CHECKING, TypeVar
 import unittest
 
@@ -111,17 +111,18 @@ class CollectivesTest(unittest.TestCase):
         # Rank 2's bytes are far more than a connection buffers, so its send ends only once rank 0 reads them.
         # Rank 0 hears from every process at once, so it reads them while rank 1 is still away.
         counts = [0, 1, 32 * 1024 * 1024]
+        sent = Event()
 
-        def gather(group: ProcessGroup) -> tuple[float, float, bytes]:
-            if group.rank == 1:
-                sleep(1)
-            started = monotonic()
+        def gather(group: ProcessGroup) -> tuple[bool, bytes]:
+            read = group.rank != 1 or sent.wait(TIMEOUT / 2)
             gathered = group._gathered(bytes([65 + group.rank]) * counts[group.rank], counts, "elisa_group_gather")
-            return started, monotonic(), gathered
+            if group.rank == 2:
+                sent.set()
+            return read, gathered
 
         outcomes = self.collectively(3, gather)
-        self.assertEqual(outcomes[0][2], b"B" + b"C" * counts[2])
-        self.assertLess(outcomes[2][1], outcomes[1][0])
+        self.assertEqual(outcomes[0][1], b"B" + b"C" * counts[2])
+        self.assertTrue(outcomes[1][0], "rank 2's bytes were not read while rank 1 was away")
 
     def test_all_gather_gives_every_process_every_process_bytes(self) -> None:
         outcomes = self.collectively(3, lambda group: group.all_gather_bytes(

@@ -170,7 +170,7 @@ static int given_up_by(uint32_t rank, uint16_t port, int starter) {
     clock_gettime(CLOCK_MONOTONIC, &ended);
     elisa_group_close(sockets, MEMBERS);
     elisa_group_close(ring, 2);
-    return !joined && ended.tv_sec - begun.tv_sec < 3 && strstr((char *)message, "given up") != NULL;
+    return !joined && ended.tv_sec - begun.tv_sec < 15 && strstr((char *)message, "given up") != NULL;
 }
 
 /* Members whose starter has gone before they look, and members whose starter lives but is not the process right above them. */

@@ -51,17 +51,43 @@ static void loaded(const char *path, double *weights) {
     free(cells);
 }
 
-static void *cancelling(void *flag) {
-    pause_for(30);
-    __atomic_store_n((uint32_t *)flag, 1, __ATOMIC_RELEASE);
+/* A call to withdraw once rank 0 has kept the part of its work named PART, unless the call has ended before. */
+typedef struct {
+    char part[1300];
+    uint32_t cancelled, ended;
+} Withdrawal;
+
+static void *cancelling(void *given) {
+    Withdrawal *withdrawal = given;
+    FILE *kept = NULL;
+    while (kept == NULL && !__atomic_load_n(&withdrawal->ended, __ATOMIC_ACQUIRE)) {
+        kept = file_opened(withdrawal->part, "rb");
+        if (kept == NULL) pause_for(1);
+    }
+    if (kept != NULL) fclose(kept);
+    __atomic_store_n(&withdrawal->cancelled, 1, __ATOMIC_RELEASE);
     return NULL;
+}
+
+/* What the call for JOB answers when a thread withdraws it midway. */
+static int32_t withdrawn(const ElisaRidgeJob *job) {
+    Withdrawal withdrawal = {.ended = 0};
+    uint32_t lost = 0;
+    pthread_t thread;
+    ridge_part(withdrawal.part, sizeof withdrawal.part, job->checkpoint, MEMBERS, WIDTH, OUTPUTS, MANY, job->penalty);
+    REQUIRE(pthread_create(&thread, NULL, cancelling, &withdrawal) == 0);
+    int32_t status = elisa_ridge_train(job, &lost, &withdrawal.cancelled);
+    __atomic_store_n(&withdrawal.ended, 1, __ATOMIC_RELEASE);
+    REQUIRE(pthread_join(thread, NULL) == 0);
+    return status;
 }
 
 /* One call teaches a learner with processes of its own. */
 static void trained(const char *prefix, double *weights) {
     char rows[1200], checkpoint[1200];
     double other[WIDTH * OUTPUTS];
-    uint32_t lost = 9, cancelled = 0;
+    uint32_t lost = 9;
+    int32_t status = 0;
     snprintf(rows, sizeof rows, "%s-rows", prefix);
     snprintf(checkpoint, sizeof checkpoint, "%s-mödel", prefix);
     write_rows(rows, ROWS);
@@ -76,13 +102,13 @@ static void trained(const char *prefix, double *weights) {
     REQUIRE(elisa_ridge_train(&job, &lost, NULL) == 66 && strlen(elisa_ridge_status_text(66)) > 0);
     job.processes = 0;
     REQUIRE(elisa_ridge_train(&job, &lost, NULL) == 1);
-    /* A thread withdraws the running call, and another call goes on from the parts it kept. */
-    pthread_t thread;
+    /* A thread withdraws the running call, and another call goes on from the parts it kept. A call that ends before it
+       hears of that is made again. */
     write_rows(rows, MANY);
     job.penalty = 0.5;
     job.processes = MEMBERS;
-    REQUIRE(pthread_create(&thread, NULL, cancelling, &cancelled) == 0);
-    REQUIRE(elisa_ridge_train(&job, &lost, &cancelled) == 5 && pthread_join(thread, NULL) == 0);
+    for (int tries = 0; tries < 20 && status == 0; tries++) status = withdrawn(&job);
+    REQUIRE(status == 5);
     job.resume = 1;
     REQUIRE(elisa_ridge_train(&job, &lost, NULL) == 0);
     file_removed(rows);

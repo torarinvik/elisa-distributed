@@ -3,11 +3,13 @@ Each process writes what it reported to FOLDER/<rank>.json."""
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import signal
 import sys
 import threading
+import time
 from pathlib import Path
 from random import Random
 from typing import TYPE_CHECKING, Any
@@ -20,6 +22,7 @@ from elisa_le_distributed import (
     GroupError,
     ProcessGroup,
     _population,
+    _shared_fit,
 )
 
 if TYPE_CHECKING:
@@ -30,6 +33,8 @@ if TYPE_CHECKING:
     Losses = tuple[float, ...]
 
 COUNT, BATCH, WIDTHS, FRAMES = 5, 2, (3, 6, 2), 12
+# Where the arguments of `elisa_population_fit` have the losses, counted from 0.
+LOSSES = 16
 TIMING = {"dt": 0.1, "tau_m": 0.4, "tau_r": 0.3}
 CASES: tuple[dict[str, Any], ...] = (
     {}, {"optimizer": "adam", "eta": 0.01, "shuffle": True, "hold": 3, "seed": 8, "chunk_steps": 5},
@@ -84,13 +89,31 @@ def mixed(group: ProcessGroup) -> dict[str, Any]:
     return {"report": report[:3], "calls": calls}
 
 
+def interrupted_once_it_learns(function: Callable[..., int]) -> Callable[..., int]:
+    """`function`, the library's fit, during which this process is interrupted once a first pass has left its loss."""
+    def interrupting(*arguments: ctypes.Array[ctypes.c_double]) -> int:
+        losses = ctypes.cast(arguments[LOSSES], ctypes.POINTER(ctypes.c_double))
+
+        def interrupt() -> None:
+            while losses[0] == 0:
+                time.sleep(.001)
+            os.kill(os.getpid(), signal.SIGINT)
+
+        threading.Thread(target=interrupt, daemon=True).start()
+        return function(*arguments)
+
+    return interrupting
+
+
 def withdrawn(group: ProcessGroup) -> dict[str, Any]:
     """One process is interrupted in a long fit, and the others learn of it."""
     population = DistributedPopulation.from_widths(COUNT, BATCH, WIDTHS, group=group, seed=5)
-    if group.rank == 1:
-        threading.Timer(0.5, os.kill, (os.getpid(), signal.SIGINT)).start()
+    function = _shared_fit._function()
+    assert function is not None
+    learning = interrupted_once_it_learns(function) if group.rank == 1 else function
     try:
-        fitted(population, {}, epochs=1_000_000)
+        with patch.object(_shared_fit, "_function", lambda: learning):
+            fitted(population, {}, epochs=1_000_000)
     except (GroupError, KeyboardInterrupt) as error:
         return {"error": type(error).__name__, "message": str(error)}
     return {"error": None}

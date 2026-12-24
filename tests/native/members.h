@@ -180,4 +180,13 @@ static inline int failed_members(int size, unsigned port, const char *rest, int 
     return failed;
 }
 
+/* The name of the part of its work that rank 0 of PROCESSES ridge trainers keeps for CHECKPOINT, which says what it is a
+   part of. */
+static inline void ridge_part(char *name, size_t size, const char *checkpoint, int processes, int width, int outputs, int rows,
+                              double penalty) {
+    uint64_t bits;
+    memcpy(&bits, &penalty, sizeof bits);
+    snprintf(name, size, "%s.part-0-%d-%d-%d-%d-%llu", checkpoint, processes, width, outputs, rows, (unsigned long long)bits);
+}
+
 #endif

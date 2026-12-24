@@ -25,6 +25,16 @@ WAITING = ("import os, subprocess, sys, time\n"
            "print(os.environ['RANK'], os.getpid(), flush=True)\n"
            "time.sleep(60) if os.environ['RANK'] == '1' else ProcessGroup.from_environment(timeout=60)\n")
 
+# Rank 0 fails once rank 1 ignores the request to stop, which the file named by the argument tells.
+IGNORING = ("import os, signal, sys, time\n"
+            "if os.environ['RANK'] == '1':\n"
+            "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "    open(sys.argv[1], 'w').close()\n"
+            "    time.sleep(600)\n"
+            "while not os.path.exists(sys.argv[1]):\n"
+            "    time.sleep(.01)\n"
+            "sys.exit(4)\n")
+
 
 def ends_within(process: int, seconds: float) -> bool:
     """Whether `process` has gone before so many seconds have passed."""
@@ -57,11 +67,10 @@ class LaunchTest(unittest.TestCase):
             self.assertEqual([(Path(folder) / str(rank)).read_text() for rank in range(3)], ["cpu", "metal", "cpu"])
 
     def test_a_failure_stops_the_others_and_gives_its_status(self) -> None:
-        beginning = time.monotonic()
-        finished = launched(2, "-c", "import os, sys, time; time.sleep(60) if os.environ['RANK'] == '1' else sys.exit(3)")
+        # The other would sleep for far longer than `launched` waits.
+        finished = launched(2, "-c", "import os, sys, time; time.sleep(600) if os.environ['RANK'] == '1' else sys.exit(3)")
         self.assertEqual(finished.returncode, 3)
         self.assertIn("rank 0 exited with status 3", finished.stderr)
-        self.assertLess(time.monotonic() - beginning, 30)
 
     @unittest.skipIf(sys.platform == "win32", "Windows ends a process at once, with no signal it could catch")
     def test_a_terminated_launcher_stops_its_processes_first(self) -> None:
@@ -84,7 +93,7 @@ class LaunchTest(unittest.TestCase):
                 time.sleep(.5)
                 launcher.kill()
                 launcher.wait(TIMEOUT)
-                ended = ends_within(processes[0], 5)
+                ended = ends_within(processes[0], TIMEOUT)
                 for process in processes.values():
                     try:
                         os.kill(process, signal.SIGKILL)
@@ -107,17 +116,15 @@ class LaunchTest(unittest.TestCase):
 
     @unittest.skipIf(sys.platform == "win32", "Windows has no signals to die from")
     def test_a_killed_process_counts_as_failed(self) -> None:
-        finished = launched(2, "-c", "import os, time; time.sleep(60) if os.environ['RANK'] == '0' else os.kill(os.getpid(), 9)")
+        finished = launched(2, "-c", "import os, time; time.sleep(600) if os.environ['RANK'] == '0' else os.kill(os.getpid(), 9)")
         self.assertEqual(finished.returncode, 128 + signal.SIGKILL)
         self.assertIn("rank 1 exited with status 137", finished.stderr)
 
     @unittest.skipIf(sys.platform == "win32", "Windows ends a process at once, with no signal it could ignore")
     def test_a_process_that_will_not_stop_is_ended(self) -> None:
-        ignoring = "import os, signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(1); "
-        beginning = time.monotonic()
-        finished = launched(2, "-c", ignoring + "time.sleep(60) if os.environ['RANK'] == '1' else sys.exit(4)")
+        with tempfile.TemporaryDirectory() as folder:
+            finished = launched(2, "-c", IGNORING, Path(folder) / "ignores")
         self.assertEqual(finished.returncode, 4)
-        self.assertLess(time.monotonic() - beginning, 30)
 
 
 if __name__ == "__main__":

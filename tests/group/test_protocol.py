@@ -19,7 +19,7 @@ from unittest import mock
 
 from elisa_le_distributed import GroupError, ProcessGroup, _transport_library
 from elisa_le_distributed._transport_library import protocol_version
-from harness import free_port, in_threads
+from harness import TIMEOUT, free_port, in_threads
 
 MAGIC = 0x54444C45
 HEADER = struct.Struct("<IIQ")
@@ -64,7 +64,7 @@ def exactly(connection: socket.socket, count: int) -> bytes:
     return received
 
 
-def reached(port: int, seconds: float = 5) -> socket.socket:
+def reached(port: int, seconds: float = TIMEOUT) -> socket.socket:
     """A connection to `port` on this machine, tried until a process listens there."""
     deadline = time.monotonic() + seconds
     while True:
@@ -76,7 +76,7 @@ def reached(port: int, seconds: float = 5) -> socket.socket:
             time.sleep(.05)
 
 
-def over_tcp(rank: int, size: int, port: int, secret: str | None = None, timeout: float = 5) -> ProcessGroup:
+def over_tcp(rank: int, size: int, port: int, secret: str | None = None, timeout: float = TIMEOUT) -> ProcessGroup:
     """The process of rank `rank` of a group of `size` that meets over TCP, as the plain sockets standing in for
     the other side do."""
     return ProcessGroup(rank, size, port=port, timeout=timeout, unix_sockets=False, secret=secret)
@@ -127,7 +127,7 @@ class ProtocolTest(unittest.TestCase):
 
         def fake_rank_zero() -> bytes:
             with socket.create_server(("127.0.0.1", port)) as listener:
-                listener.settimeout(5)
+                listener.settimeout(TIMEOUT)
                 connection, _ = listener.accept()
                 with connection:
                     hello = exactly(connection, HEADER.size + VERSION.size + HELLO.size)
@@ -163,7 +163,7 @@ class ProtocolTest(unittest.TestCase):
                         operation, answer = message(connection)
                         return secured, operation, answer, proof(SECRET, WELCOMING, nonce, hello)
 
-                outcomes = in_threads(2, lambda rank: over_tcp(0, 2, port, SECRET, timeout=1) if rank == 0 else newcomer())
+                outcomes = in_threads(2, lambda rank: over_tcp(0, 2, port, SECRET, timeout=3) if rank == 0 else newcomer())
                 secured, operation, answer, expected = outcomes[1]
                 self.assertEqual(secured, 1)
                 if known == SECRET:
@@ -178,7 +178,7 @@ class ProtocolTest(unittest.TestCase):
 
         def fake_rank_zero() -> None:
             with socket.create_server(("127.0.0.1", port)) as listener:
-                listener.settimeout(5)
+                listener.settimeout(TIMEOUT)
                 connection, _ = listener.accept()
                 with connection:
                     connection.sendall(greeting(WELCOME_OPERATION, protocol_version(), WELCOME.pack(1, NONCE)))
@@ -197,7 +197,7 @@ class ProtocolTest(unittest.TestCase):
         def strangers_first() -> tuple[float, ...]:
             with reached(port) as speaking, reached(port) as silent, reached(port):
                 speaking.sendall(b"GET / HTTP/1.1\r\nHost: example\r\n\r\n")
-                silent.settimeout(5)
+                silent.settimeout(TIMEOUT)
                 with over_tcp(1, 2, port) as group:
                     return group.all_reduce_sum([1.0])
 

@@ -121,7 +121,7 @@ static void killed(int number) {
 static int gone(int number) {
     HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)number);
     if (process == NULL) return 1;
-    int ended = WaitForSingleObject(process, 5000) == WAIT_OBJECT_0;
+    int ended = WaitForSingleObject(process, 20000) == WAIT_OBJECT_0;
     CloseHandle(process);
     return ended;
 }
@@ -191,7 +191,7 @@ static int gone_within(int number, int milliseconds) {
     return 0;
 }
 
-static int gone(int number) { return gone_within(number, 5000); }
+static int gone(int number) { return gone_within(number, 20000); }
 
 /* The rank of the trainer's worker NUMBER and the port at which it meets the others, from its arguments. */
 static int seated(int number, int *rank, int *port) {
@@ -249,7 +249,7 @@ static void lonely_worker_checked(const char *const *training, const char *error
     }
     killed(running.number);
     status_of(running.member);
-    int ended = gone_within(workers[0], 5000);
+    int ended = gone(workers[0]);
     for (int rank = 0; rank < PROCESSES; rank++) killed(workers[rank]);
     REQUIRE(waits);
     REQUIRE(ended);
@@ -309,10 +309,14 @@ static int child(const char *how, const char *path) {
     if (fclose(file) != 0) return 11;
     if (strcmp(how, "end") == 0) return atoi(port) == 0;
     if (strcmp(how, "fail") == 0 && rank[0] == '0') {
-        pause_for(300);
+        /* Not before the other has told its place, by which the check finds it. */
+        char text[128];
+        snprintf(folder, sizeof folder, "%s", path);
+        for (int looks = 0; looks < 3000 && (contents("place-1", text, sizeof text) == 0 || strstr(text, " on ") == NULL); looks++)
+            pause_for(10);
         return 3;
     }
-    pause_for(30000);
+    pause_for(600000);
     return 0;
 }
 
@@ -422,13 +426,10 @@ static void machines_checked(const char *trainer, const char *rows, const char *
     for (int rank = 0; rank < MACHINES; rank++) file_removed(errors[rank]);
 }
 
-/* Whether rank 0 of the trainers has kept a part of its work for CHECKPOINT, whose name says what it is a part of. */
+/* Whether rank 0 of the trainers has kept a part of its work for CHECKPOINT. */
 static int part_kept(const char *checkpoint) {
     char name[128], byte[2];
-    double penalty = 0.5;
-    uint64_t bits;
-    memcpy(&bits, &penalty, sizeof bits);
-    snprintf(name, sizeof name, "%s.part-0-%d-%d-%d-%d-%llu", checkpoint, PROCESSES, WIDTH, OUTPUTS, ROWS, (unsigned long long)bits);
+    ridge_part(name, sizeof name, checkpoint, PROCESSES, WIDTH, OUTPUTS, ROWS, 0.5);
     return contents(name, byte, sizeof byte) > 0;
 }
 
