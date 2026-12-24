@@ -432,6 +432,45 @@ static int part_kept(const char *checkpoint) {
     return contents(name, byte, sizeof byte) > 0;
 }
 
+/* How often the trainer has said that it lost a process. */
+static int losses(void) {
+    static char text[65536];
+    int count = 0;
+    if (contents("errors", text, sizeof text) == 0) return 0;
+    for (const char *place = text; (place = strstr(place, "a process was lost")) != NULL; place++) count++;
+    return count;
+}
+
+/* Let some time pass before the next look at what a check waits for. After half a minute of looks, say what that was. */
+static void look_again(int looks, const char *awaited) {
+    if (looks == 6000) {
+        fprintf(stderr, "waited in vain for %s\n", awaited);
+        errors_shown();
+        exit(1);
+    }
+    pause_for(5);
+}
+
+/* Fit CHECKPOINT anew, and kill one worker once a part of the work is kept, and another once all have started again.
+   Whether both were lost: a fit may end sooner than that. */
+static int fitted_with_losses(const char *const *training, const char *errors, const char *checkpoint) {
+    char byte[2];
+    int worker = 0;
+    removed(checkpoint);
+    Running running = begun(training, errors);
+    for (int looks = 0; !part_kept(checkpoint) && contents(checkpoint, byte, sizeof byte) == 0; looks++)
+        look_again(looks, "the trainer to keep a part of its work");
+    if ((worker = child_of(running.number, 0)) != 0) killed(worker);
+    for (int looks = 0; losses() == 0 && contents(checkpoint, byte, sizeof byte) == 0; looks++)
+        look_again(looks, "the trainer to say that it lost a process");
+    worker = 0;
+    for (int looks = 0; worker == 0 && losses() == 1 && contents(checkpoint, byte, sizeof byte) == 0; looks++)
+        if ((worker = child_of(running.number, 0)) == 0) look_again(looks, "the trainer to start its workers again");
+    if (worker != 0) killed(worker);
+    REQUIRE(status_of(running.member) == 0);
+    return losses() == 2;
+}
+
 static void trainer_checked(const char *trainer, const char *library) {
     char rows[1400], whole[1400], lossy[1400], again[1400], errors[1400];
     path_of(rows, "rows ✓");
@@ -446,22 +485,13 @@ static void trainer_checked(const char *trainer, const char *library) {
     passed("a fit replaces its checkpoint");
 
     training[2] = lossy;
-    Running running = begun(training, errors);
-    int workers = 0;
-    for (int tries = 0; tries < 500 && workers < 2; tries++) {
-        int worker = child_of(running.number, workers);
-        if (worker != 0) {
-            pause_for(60);
-            killed(worker);
-            workers++;
-        }
-        pause_for(5);
-    }
-    REQUIRE(status_of(running.member) == 0);
-    REQUIRE(told("a process was lost"));
+    int two_killed = 0;
+    for (int tries = 0; tries < 20 && !two_killed; tries++) two_killed = fitted_with_losses(training, errors, "løssy");
+    REQUIRE(two_killed && "two workers killed during one of twenty fits");
     REQUIRE(alike("løssy", "whole"));
     passed("killed workers do not change a byte");
 
+    Running running;
     training[2] = again;
 #ifndef _WIN32
     lonely_worker_checked(training, errors);
