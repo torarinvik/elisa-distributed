@@ -111,8 +111,8 @@ module Ring:
         # Adds each value of `scratch` that has arrived and is not yet `added` to the value of `values` in its place.
         handler static Adding[Element](values: mutable view[Element], scratch: view[Element], added: mutable usize&) for Exchange::Arriving[Element]:
             def arrived(count: usize) -> void:
-                for position in added..<count:
-                    values[position] <- scratch[position] + values[position]
+                values[added:count] <-
+                    [received + value for received, value in scratch[added:count].zip(values[added:count])]
                 added <- count
 
         # A step of the second half: sends the total of chunk `leaving` to the right, and receives that of chunk `arriving` from the left in its place.

@@ -127,7 +127,7 @@ module Collectives:
             return try Wire::sent(group.sockets[0], 0, Wire::Operation.AllReduce, Memory::start_of[Element](values), Memory::bytes_of[Element](values)) if group.rank != 0
             for peer in 1..<group.sockets.len:
                 try Wire::received(group.sockets[peer], peer.u32(), Wire::Operation.AllReduce, Memory::start_of[Element](arrivals), Memory::bytes_of[Element](arrivals))
-                values[:] += [arrival for arrival in arrivals[0:values.len]]
+                values[:] += arrivals[0:values.len]
 
         # Every process's copy of rank 0's verdict on the counts that every process passed as `count`.
         def verdict_of(group: Group, count: u64, milliseconds: i32) -> Verdict error[Faults::Fault] can[Unsafe.PointerCast]:
