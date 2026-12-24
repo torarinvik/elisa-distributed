@@ -34,7 +34,7 @@ module SharedNetworks:
         # The same for a network's copy on a GPU, as `DeviceNetworks::trained` does it.
         def on_device(held: mutable DeviceNetwork&, place: SharedPlace, network_rule: NetworkRule, rule: BlockRule, lessons: BlockLessons, losses: mutable view[f64], message: mutable view[u8], cancelled: u32&?) -> void error[SharedError] can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic, BlockPauses]:
             network =
-                catch NetworkHandles::current(held.network):
+                catch DeviceNetworks::up_to_date(held.network, message):
                     owned: DenseNetworks::views(owned)
                     error _: raise SharedError.Shape
             shared = BlockRule{..rule, samples: place.samples}
