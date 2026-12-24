@@ -22,9 +22,9 @@ error Mishap:
 # A process's part of the group.
 struct Member:
     rank: u32
-    sockets: darray[i32]
-    ring: darray[i32]
-    message: darray[u8]
+    sockets: mutable darray[i32]
+    ring: mutable darray[i32]
+    message: mutable darray[u8]
 
 struct Rules:
     network: NetworkRule

@@ -20,8 +20,8 @@ module CommandLine:
             text: sview = argument[:]
             text == name
 
-        # TEXT followed by VALUE in decimal.
-        def digits(text: darray[u8], value: u64) -> darray[u8] can[Memory.Allocate, Abort.Panic]:
+        # TEXT followed by VALUE in decimal, in the same list: a caller that goes on from one TEXT twice gives each a `clone()`.
+        def digits(text: mutable darray[u8], value: u64) -> darray[u8] can[Memory.Allocate, Abort.Panic]:
             written: mutable darray[u8] = digits(text, value / 10) if value >= 10 else text
             written <- written.push((48 + value % 10).u8())
             written
