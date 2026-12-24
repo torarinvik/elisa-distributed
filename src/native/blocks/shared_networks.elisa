@@ -75,7 +75,7 @@ module SharedNetworks:
         # All that must be the same on every process.
         def words_of(network: DenseNetwork, network_rule: NetworkRule, rule: BlockRule, lessons: BlockLessons) -> darray[u64] can[Memory.Allocate, Abort.Panic]:
             steps = lessons.inputs.len.u64() / (network.counts[0] * NetworkLayout::width(network.counts, 0))
-            own: darray[u64] = [count for count in network.counts[1:network.counts.len]]
+            own: mutable darray[u64] = [count for count in network.counts[1:network.counts.len]]
             rates: darray[u64] = [f64_to_bits(rate) for rate in lessons.rates]
             own.extend(rates[:]).push(steps).extend(network_words(network_rule)[:]).extend(rule_words(rule)[:]).extend(curvature_words(rule.curvature)[:])
 
