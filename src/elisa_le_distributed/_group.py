@@ -1,12 +1,8 @@
 """The processes that train together, and the collectives they call on each other."""
 from __future__ import annotations
 
-import ipaddress
 import json
-import os
 import struct
-import sys
-import tempfile
 from array import array
 from ctypes import c_double, c_float, c_int, c_uint8, c_uint64, create_string_buffer
 from math import ceil
@@ -14,7 +10,7 @@ from operator import index
 from threading import Lock
 from typing import TYPE_CHECKING, Any, Final, Literal, TypeVar
 
-from ._environment import DEFAULT_PORT, listens_everywhere, placement_from_environment, secret_from_environment
+from ._environment import DEFAULT_PORT, place_and_openness, secret_from_environment
 from ._transport_library import transport
 
 if TYPE_CHECKING:
@@ -67,24 +63,13 @@ def _bytes_of(data: Buffer) -> bytes:
     return bytes(memoryview(data))
 
 
-def _is_loopback(address: str) -> bool:
-    """Whether `address` says that every process runs on this machine. The name of a machine never does, although it
-    may stand for a loopback address there, since it stands for another elsewhere."""
-    try:
-        return ipaddress.ip_address(address).is_loopback
-    except ValueError:
-        return address == "localhost"
-
-
 def _socket_prefix(address: str, port: int) -> bytes:
     """The start of the paths of the Unix-domain sockets that the processes of a group at `address` and `port` meet
-    through, or nothing where they meet over TCP: where `address` is not a loopback address, so that some process
-    may run on another machine, on Windows, and where the folder for temporary files has too long a path. The
-    user's number and the port make the paths differ between groups of this machine."""
-    if sys.platform == "win32" or not _is_loopback(address):
-        return b""
-    prefix = os.fsencode(os.path.join(tempfile.gettempdir(), f"elisa-{os.getuid()}-{port}"))
-    return prefix if len(prefix) <= _LONGEST_SOCKET_PREFIX else b""
+    through, or nothing where they meet over TCP, as the library decides: where `address` is not a loopback address, so
+    that some process may run on another machine, on Windows, and where the folder for temporary files has too long a path."""
+    named, prefix = address.encode(), create_string_buffer(_LONGEST_SOCKET_PREFIX)
+    length = transport().elisa_group_meeting_prefix(named, len(named), port, prefix, len(prefix))
+    return prefix.raw[:length]
 
 
 class ProcessGroup:
@@ -158,10 +143,10 @@ class ProcessGroup:
         """The group that RANK, WORLD_SIZE, MASTER_ADDR and MASTER_PORT describe, or a group of this process alone
         where they are unset. ELISA_GROUP_SECRET holds its secret, and ELISA_GROUP_EVERYWHERE=1 has its processes listen
         everywhere without one."""
-        placement = placement_from_environment(environment)
+        placement, everywhere = place_and_openness(environment)
         return cls(placement.rank, placement.size, placement.address, placement.port, timeout=timeout,
                    unix_sockets=unix_sockets, secret=secret_from_environment(environment),
-                   listen_everywhere=listens_everywhere(environment))
+                   listen_everywhere=everywhere)
 
     @property
     def rank(self) -> int:

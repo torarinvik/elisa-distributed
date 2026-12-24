@@ -59,6 +59,63 @@ static void member(uint32_t rank, uint16_t port, const char *prefix) {
     REQUIRE(!elisa_group_barrier(rank, sockets, MEMBERS, 20, message, sizeof message));
 }
 
+static int text(const char *left, const uint8_t *right) { return strcmp(left, (const char *)right) == 0; }
+
+/* A place from variables that a caller lists, or from the environment, and the shares of a whole. */
+static void places(void) {
+    uint8_t message[512] = {0}, address[64];
+    ElisaGroupPlace place;
+    const char listed[] = "OTHER=1\0RANK=3\0WORLD_SIZE=8\0LOCAL_RANK=1\0MASTER_ADDR=node-1\0MASTER_PORT=4000\0ELISA_GROUP_EVERYWHERE=1";
+    REQUIRE(elisa_group_place((const uint8_t *)listed, sizeof listed, &place, address, sizeof address, message, sizeof message));
+    REQUIRE(place.rank == 3 && place.size == 8 && place.local_rank == 1 && place.port == 4000 && place.everywhere == 1);
+    REQUIRE(text("node-1", address));
+    /* An environment without variables is a group of one. */
+    REQUIRE(elisa_group_place((const uint8_t *)"", 1, &place, address, sizeof address, message, sizeof message));
+    REQUIRE(place.rank == 0 && place.size == 1 && place.port == 29500 && place.everywhere == 0 && text("127.0.0.1", address));
+    static const char *wrong[][2] = {{"RANK=0", "WORLD_SIZE is missing"},
+                                     {"WORLD_SIZE=2", "RANK is missing"},
+                                     {"RANK=1\nWORLD_SIZE=2", "MASTER_ADDR is missing"},
+                                     {"RANK=one\nWORLD_SIZE=2\nMASTER_ADDR=a", "RANK must be a whole number"},
+                                     {"RANK=0\nWORLD_SIZE=1\nMASTER_PORT=65536", "MASTER_PORT must be a whole number from 1"},
+                                     {"RANK=2\nWORLD_SIZE=2\nMASTER_ADDR=a", "found RANK=2 and WORLD_SIZE=2"}};
+    for (size_t index = 0; index < sizeof wrong / sizeof *wrong; index++) {
+        char entries[96];
+        size_t length = strlen(wrong[index][0]) + 1;
+        for (size_t at = 0; at < length; at++) entries[at] = wrong[index][0][at] == '\n' ? 0 : wrong[index][0][at];
+        REQUIRE(!elisa_group_place((const uint8_t *)entries, length, &place, address, sizeof address, message, sizeof message));
+        REQUIRE(strstr((char *)message, wrong[index][1]) != NULL);
+    }
+    REQUIRE(!elisa_group_place((const uint8_t *)listed, sizeof listed, &place, address, 6, message, sizeof message));
+#ifndef _WIN32
+    setenv("RANK", "1", 1), setenv("WORLD_SIZE", "2", 1), setenv("MASTER_ADDR", "node-2", 1);
+    REQUIRE(elisa_group_place(NULL, 0, &place, address, sizeof address, message, sizeof message));
+    REQUIRE(place.rank == 1 && place.size == 2 && text("node-2", address));
+    unsetenv("RANK"), unsetenv("WORLD_SIZE"), unsetenv("MASTER_ADDR");
+#endif
+
+    for (uint64_t whole = 0; whole < 40; whole++)
+        for (uint32_t size = 1; size < 9; size++) {
+            uint64_t next = 0;
+            for (uint32_t rank = 0; rank < size; rank++) {
+                ElisaGroupShare share;
+                REQUIRE(elisa_group_share(whole, size, rank, &share));
+                REQUIRE(share.first == next && (share.count == whole / size || share.count == whole / size + 1));
+                for (; next < share.first + share.count; next++) REQUIRE(elisa_group_owner(whole, size, next) == rank);
+            }
+            REQUIRE(next == whole && elisa_group_owner(whole, size, whole) == size);
+        }
+    REQUIRE(!elisa_group_share(4, 2, 2, &(ElisaGroupShare){0}) && !elisa_group_share(4, 0, 0, &(ElisaGroupShare){0}));
+    /* The largest whole there is, whose shares must not overflow. */
+    ElisaGroupShare last;
+    REQUIRE(elisa_group_share(UINT64_MAX, UINT32_MAX, UINT32_MAX - 1, &last) && last.first + last.count == UINT64_MAX);
+    uint8_t prefix[87];
+#ifndef _WIN32
+    size_t length = elisa_group_meeting_prefix((const uint8_t *)"127.0.0.1", 9, 29500, prefix, sizeof prefix);
+    REQUIRE(length > 13 && prefix[0] == '/' && memcmp(prefix + length - 6, "-29500", 6) == 0);
+#endif
+    REQUIRE(elisa_group_meeting_prefix((const uint8_t *)"10.0.0.1", 8, 29500, prefix, sizeof prefix) == 0);
+}
+
 /* One member of one of several groups whose members are all threads of this process. */
 typedef struct {
     uint32_t rank;
@@ -230,6 +287,7 @@ int main(int count, char **arguments) {
     this_program = arguments[0];
 #endif
     if (elisa_distributed_abi_version() != 1 || elisa_group_protocol_version() == 0) return 1;
+    places();
     return failed_members(MEMBERS, port, "", -1) != 0 || groups_of_threads(port) || groups_over_tcp(test_port(100)) ||
            groups_with_starters(test_port(300));
 }

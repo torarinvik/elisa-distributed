@@ -1,5 +1,5 @@
 """What the processes of a group send each other while they train one network."""
-include "../group.elisa"
+include "../placement/joined_group.elisa"
 include "checkpoints/files.elisa"
 include "std:sha256.elisa"
 
@@ -39,6 +39,10 @@ module BlockGroups:
             sockets: view[i32]
             ring: view[i32]
             message: mutable view[u8]
+
+        # The seat of a process that has joined GROUP.
+        def seat_in(group: mutable JoinedGroup[Held]&, message: mutable view[u8]) -> Seat can[Abort.Panic]:
+            Seat{rank: group.rank, timeout: group.timeout, sockets: group.sockets[:], ring: group.ring[:], message: message}
 
         # Numbers the exchange works in, and how much of the batch is this process's.
         struct Scales:

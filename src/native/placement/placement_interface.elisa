@@ -1,0 +1,81 @@
+"""The C interface of a process's place in its group and of its share of the work."""
+include "./placement.elisa"
+include "./shares.elisa"
+include "../ports.elisa"
+
+# Where a process stands. The address of rank 0's machine is written apart.
+struct ElisaGroupPlace layout(c):
+    rank: u32
+    size: u32
+    local_rank: u32
+    port: u32
+    # Nonzero to listen on every address of this machine although there is no secret.
+    everywhere: u32
+
+# What a process has of the whole: where its run begins, and how many it has.
+struct ElisaGroupShare layout(c):
+    first: u64
+    count: u64
+
+module PlacementInterface:
+    private:
+        # Finds the variables among ENTRIES, each written as NAME=value and ended by a zero byte.
+        handler static Listed(entries: view[u8]) for Environment:
+            def variable(name: cstr) -> darray[u8]:
+                can Memory.Allocate, Abort.Panic:
+                    listed_value(entries, name[:])
+
+        # The value of NAME among ENTRIES, or nothing.
+        def listed_value(entries: view[u8], name: sview) -> darray[u8] can[Memory.Allocate, Abort.Panic]:
+            for place, byte in entries.enumerate() |start: usize = 0| -> []:
+                if byte == 0:
+                    return entries[start + name.len + 1:place].clone() if names(entries[start:place].sview(), name)
+                    start <- place + 1
+
+        def names(entry: sview, name: sview) -> bool can[Abort.Panic]:
+            entry.len > name.len and entry[name.len] == 61 and entry[0:name.len] == name
+
+        def written(found: Placements::Place, place: mutable ElisaGroupPlace&, address: mutable view[u8], message: mutable view[u8]) -> i32 can[Abort.Panic]:
+            return Messages::refusal(message, "there is no room for the address of rank 0 and a zero byte") if address.len <= found.address.count
+            address[0:found.address.count] <- found.address[:]
+            address[found.address.count] <- 0
+            place <- ElisaGroupPlace{rank: found.rank, size: found.size, local_rank: found.local_rank, port: found.port.u32(), everywhere: 1 if found.everywhere else 0}
+            1
+
+        def read(entries: view[u8]) -> Placements::Place error[PlaceError] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            if entries.len == 0:
+                can Environment with Placements::OfProcess():
+                    return try Placements::read()
+            can Environment with Listed(entries):
+                return try Placements::read()
+
+    public:
+        # The place that the variables among ENTRIES describe, or those of this process's own environment where there are no entries.
+        def place(entries: view[u8], place: mutable ElisaGroupPlace&, address: mutable view[u8], message: mutable view[u8]) -> i32 can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            catch read(entries):
+                found: written(found, place, address, message)
+                error reason: Messages::misplaced(message, reason)
+
+        # The run of RANK among SIZE processes, or 0 where there is no such rank.
+        def share(whole: u64, size: u32, rank: u32, share: mutable ElisaGroupShare&) -> i32:
+            return 0 if rank >= size
+            own = Shares::of(whole, size, rank)
+            share <- ElisaGroupShare{first: own.first, count: own.count}
+            1
+
+        # The rank that has the one at PLACE of the whole, or SIZE where none has.
+        def owner(whole: u64, size: u32, place: u64) -> u32:
+            Shares::owner(whole, size, place) if size > 0 and place < whole else size
+
+        # Writes how the paths of the group's Unix-domain sockets start, and answers their length: 0 where the processes meet over
+        # TCP, or where PREFIX has no room.
+        def meeting_prefix(address: view[u8], port: u16, prefix: mutable view[u8]) -> usize can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            found: darray[u8] = Ports::meeting_prefix(address, port)
+            return 0 if found.count > prefix.len
+            prefix[0:found.count] <- found[:]
+            found.count
+
+export fn elisa_group_place(entries: view[u8], place: mutable ElisaGroupPlace&, address: mutable view[u8], message: mutable view[u8]) -> i32 = PlacementInterface::place
+export fn elisa_group_share(whole: u64, size: u32, rank: u32, share: mutable ElisaGroupShare&) -> i32 = PlacementInterface::share
+export fn elisa_group_owner(whole: u64, size: u32, place: u64) -> u32 = PlacementInterface::owner
+export fn elisa_group_meeting_prefix(address: view[u8], port: u16, prefix: mutable view[u8]) -> usize = PlacementInterface::meeting_prefix

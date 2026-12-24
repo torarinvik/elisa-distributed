@@ -100,11 +100,6 @@ module RidgeTraining:
                 9: TrainError.Unlike
                 _: TrainError.Processes
 
-        # Where the rows of RANK begin when SIZE processes share them. The first ones take what is left over.
-        def bound(rows: usize, size: u32, rank: u32) -> usize:
-            left = rows % size.usize()
-            rank.usize() * (rows / size.usize()) + (rank.usize() if rank.usize() < left else left)
-
         # Begin with this part's share of the prior, or with what a lost process had saved.
         def begun(learner: RidgeLearner, options: TrainOptions&, shape: RowsHeader, own: TrainPart&) -> void error[TrainError] can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe.PointerCast]:
             return try resumed(learner, (&own.name[0]).cast[cstr], (own.last - own.first).u64()) if file_exists((&own.name[0]).cast[cstr])
@@ -281,7 +276,8 @@ module RidgeTraining:
                     name <- CommandLine::digits(name, value)
             name.extend("-kept" if options.rounding == Rounding.Kept else "")
             name <- name.push(0)
-            TrainPart{rank: rank, first: bound(shape.rows, options.processes, rank), last: bound(shape.rows, options.processes, rank + 1), name: name}
+            rows = Shares::of(shape.rows.u64(), options.processes, rank)
+            TrainPart{rank: rank, first: rows.first.usize(), last: (rows.first + rows.count).usize(), name: name}
 
         def resumed(learner: RidgeLearner, path: cstr, most: u64) -> void error[TrainError] can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe.PointerCast]:
             catch RidgeCheckpoints::resume(learner, path):

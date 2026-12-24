@@ -1,0 +1,124 @@
+"""
+Where a process stands in its group, as its environment says. The launcher of
+this package, PyTorch's launchers and training operators for Kubernetes all set
+the same variables:
+
+    RANK          this process's number, from 0
+    WORLD_SIZE    how many processes there are
+    LOCAL_RANK    its number among those of its own machine
+    MASTER_ADDR   the machine of rank 0, by its name or an IPv4 address
+    MASTER_PORT   the port where rank 0 listens, 29500 where nobody says
+
+A process that finds neither RANK nor WORLD_SIZE is a group of its own. This
+package's own variables are ELISA_GROUP_EVERYWHERE, which has the group listen
+on every address of its machines without a secret, ELISA_DEVICE, the device to
+train on, and ELISA_GROUP_SECRET, what only the group's processes know. The
+secret is read apart from the place, and no message ever holds it. A variable
+that is empty counts as one that is not there.
+"""
+include "std:elisacore_program.elisa"
+include "std:effects.elisa"
+include "../command_line.elisa"
+
+# Where the variables are looked up.
+effect Environment:
+    # The value of the variable NAME, or nothing where it has none.
+    def variable(name: cstr) -> darray[u8]
+
+const enum PlaceVariable of u32:
+    Rank = 0
+    WorldSize = 1
+    LocalRank = 2
+    Address = 3
+    Port = 4
+    Everywhere = 5
+
+error PlaceError:
+    # The variable is needed and is not there.
+    Missing(variable: PlaceVariable)
+    # The variable holds something else than a number it may have.
+    Wrong(variable: PlaceVariable)
+    # The group has no such rank.
+    Outside(rank: u32, size: u32)
+
+module Placements:
+    public:
+        # The port where rank 0 listens when nobody says, the one PyTorch's launchers use too.
+        const StandardPort: u16 = 29500
+
+        struct Place:
+            rank: u32
+            size: u32
+            local_rank: u32
+            port: u16
+            # Whether to listen on every address of this machine although there is no secret.
+            everywhere: bool
+            # The machine of rank 0.
+            address: darray[u8]
+
+        # Finds the variables in this process's own environment.
+        handler static OfProcess for Environment:
+            def variable(name: cstr) -> darray[u8]:
+                Program::variable(name) can Memory.Allocate, Abort.Panic, Unsafe.PointerCast
+
+        # The place that the variables describe.
+        def read() -> Place error[PlaceError] can[Environment, Memory.Allocate, Abort.Panic]:
+            ensure result.rank < result.size and result.port > 0 and result.address.count > 0
+            size = try size_of_group()
+            Place{
+                rank: try rank_below(size),
+                size: size,
+                local_rank: try number(PlaceVariable.LocalRank, 0, Largest, 0),
+                port: (try number(PlaceVariable.Port, 1, 65535, StandardPort.u32())).u16(),
+                everywhere: (try number(PlaceVariable.Everywhere, 0, Largest, 0)) != 0,
+                address: try address_for(size)}
+
+        # The device that this process trains on, or STANDARD where nobody names one.
+        def device(standard: sview) -> darray[u8] can[Environment, Memory.Allocate, Abort.Panic]:
+            named: darray[u8] = Environment.variable("ELISA_DEVICE")
+            named if named.count > 0 else [byte for byte in standard]
+
+        # What only the processes of the group know, or nothing where anyone who reaches it may join.
+        def secret() -> darray[u8] can[Environment]:
+            Environment.variable("ELISA_GROUP_SECRET")
+
+        def name_of(variable: PlaceVariable) -> cstr:
+            when variable:
+                PlaceVariable.Rank -> "RANK"
+                PlaceVariable.WorldSize -> "WORLD_SIZE"
+                PlaceVariable.LocalRank -> "LOCAL_RANK"
+                PlaceVariable.Address -> "MASTER_ADDR"
+                PlaceVariable.Port -> "MASTER_PORT"
+                PlaceVariable.Everywhere -> "ELISA_GROUP_EVERYWHERE"
+
+    private:
+        # As many digits as `CommandLine::count` reads.
+        const Largest: u32 = 999999999
+
+        # How many processes the group has. RANK and WORLD_SIZE come together or not at all.
+        def size_of_group() -> u32 error[PlaceError] can[Environment, Memory.Allocate, Abort.Panic]:
+            _ =
+                ranked = Environment.variable("RANK").count > 0
+                sized = Environment.variable("WORLD_SIZE").count > 0
+                return 1 if not ranked and not sized
+                raise PlaceError.Missing(PlaceVariable.WorldSize if ranked else PlaceVariable.Rank) if ranked != sized
+            try number(PlaceVariable.WorldSize, 0, Largest, 1)
+
+        def rank_below(size: u32) -> u32 error[PlaceError] can[Environment, Memory.Allocate, Abort.Panic]:
+            rank = try number(PlaceVariable.Rank, 0, Largest, 0)
+            raise PlaceError.Outside(rank, size) if rank >= size
+            rank
+
+        # The machine of rank 0, which only a process that is alone need not be told.
+        def address_for(size: u32) -> darray[u8] error[PlaceError] can[Environment, Memory.Allocate, Abort.Panic]:
+            address: darray[u8] = Environment.variable("MASTER_ADDR")
+            raise PlaceError.Missing(PlaceVariable.Address) if size > 1 and address.count == 0
+            address if address.count > 0 else [byte for byte in "127.0.0.1"]
+
+        # The number that VARIABLE holds, from LEAST to MOST, or STANDARD where it is not there.
+        def number(variable: PlaceVariable, least: u32, most: u32, standard: u32) -> u32 error[PlaceError] can[Environment, Memory.Allocate, Abort.Panic]:
+            written: darray[u8] = Environment.variable(name_of(variable))
+            return standard if written.count == 0
+            catch CommandLine::count(written[:].sview(), least.u64(), most.u64()):
+                number: number.u32()
+                error _: raise PlaceError.Wrong(variable)

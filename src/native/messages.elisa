@@ -16,6 +16,12 @@ module Messages:
             finish(message, append(message, 0, text))
             0
 
+        # Writes why a process does not know its place into `message` and returns zero, an entry point's failure. It names the
+        # variable, and no value but the two numbers.
+        def misplaced(message: mutable view[u8], reason: PlaceError) -> i32 can[Unsafe.PointerCast]:
+            finish(message, unplaced(message, reason))
+            0
+
     private:
         extern strerror(number: i32) -> u8&
 
@@ -49,6 +55,15 @@ module Messages:
                 Faults::Fault.SecretMissing: append(message, start, "one process was given no secret, while the other has the group's; give every process the same")
                 Faults::Fault.SecretUnexpected: append(message, start, "one process was given a secret, while the other has none; give every process the same")
                 Faults::Fault.NoRandomness: append(message, start, "the system gave no random bytes")
+
+        def unplaced(message: mutable view[u8], reason: PlaceError) -> usize can[Unsafe.PointerCast]:
+            match reason:
+                PlaceError.Missing(variable): append(message, named(message, variable), " is missing: every process of a group of more than one must know where rank 0 listens; under Slurm, set it to the first host of the job, for example MASTER_ADDR=$(scontrol show hostnames \"$SLURM_JOB_NODELIST\" | head -n 1)" if variable == PlaceVariable.Address else " is missing: RANK and WORLD_SIZE name a process's place together")
+                PlaceError.Wrong(variable): append(message, named(message, variable), " must be a whole number from 1 to 65535" if variable == PlaceVariable.Port else " must be a whole number of at most nine digits")
+                PlaceError.Outside(rank, size): with_number(message, append(message, with_number(message, append(message, 0, "RANK must lie from 0 below WORLD_SIZE, and WORLD_SIZE must be at least 1; found RANK="), rank.u64()), " and WORLD_SIZE="), size.u64())
+
+        def named(message: mutable view[u8], variable: PlaceVariable) -> usize:
+            append(message, 0, Placements::name_of(variable)[:])
 
         # "only F of the E other processes connected ...".
         def arrivals(message: mutable view[u8], start: usize, expected: u64, found: u64) -> usize:

@@ -55,6 +55,12 @@ def _declared(native: CDLL) -> CDLL:
     moves, and the room for a failure's message, a view too."""
     native.elisa_group_protocol_version.argtypes = []
     native.elisa_group_protocol_version.restype = c_uint32
+    native.elisa_group_place.argtypes = [*VIEW, c_void_p, *VIEW, *VIEW]
+    native.elisa_group_share.argtypes = [c_uint64, c_uint32, c_uint32, c_void_p]
+    native.elisa_group_owner.argtypes = [c_uint64, c_uint32, c_uint64]
+    native.elisa_group_owner.restype = c_uint32
+    native.elisa_group_meeting_prefix.argtypes = [*VIEW, c_uint16, *VIEW]
+    native.elisa_group_meeting_prefix.restype = c_size_t
     native.elisa_group_join.argtypes = [c_uint32, *VIEW, c_uint16, *VIEW, *VIEW, c_uint32, c_uint32, c_void_p, *VIEW,
                                         *VIEW, *VIEW, *VIEW]
     native.elisa_group_exchange_block.argtypes = [
@@ -76,7 +82,8 @@ def _declared(native: CDLL) -> CDLL:
     for name in ("elisa_group_sum_f32", "elisa_group_sum_f64"):
         getattr(native, name).argtypes = [c_uint32, *VIEW, *VIEW, c_uint32, c_uint32, *VIEW, *VIEW, *VIEW]
     for name in ("elisa_group_join", "elisa_group_barrier", "elisa_group_broadcast", "elisa_group_gather", "elisa_group_all_gather",
-                 "elisa_group_sum_f32", "elisa_group_sum_f64", "elisa_group_pair", "elisa_group_tree"):
+                 "elisa_group_sum_f32", "elisa_group_sum_f64", "elisa_group_pair", "elisa_group_tree", "elisa_group_place",
+                 "elisa_group_share"):
         getattr(native, name).restype = c_int
     return native
 

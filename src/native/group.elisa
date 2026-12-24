@@ -25,7 +25,9 @@ include "./address.elisa"
 include "./wire.elisa"
 include "./refusals.elisa"
 include "./authentication.elisa"
+include "./placement/placement.elisa"
 include "./messages.elisa"
+include "./placement/shares.elisa"
 include "./ring.elisa"
 include "./rendezvous.elisa"
 include "std:effects.elisa"
@@ -33,6 +35,7 @@ include "./hub.elisa"
 include "./collectives.elisa"
 include "./sums.elisa"
 include "./training.elisa"
+include "./placement/placement_interface.elisa"
 
 module Group:
     public:

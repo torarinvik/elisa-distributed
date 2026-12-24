@@ -19,6 +19,11 @@ struct SharedPlace:
 
 module SharedNetworks:
     public:
+        # The place of the process at SEAT, whose samples of a batch of so many follow those of the ranks before it.
+        def place_at(seat: BlockGroups::Seat, batch: u32) -> SharedPlace:
+            requires seat.rank.usize() < seat.sockets.len
+            SharedPlace{seat: seat, samples: SampleRange{first: Shares::of(batch.u64(), seat.sockets.len.u32(), seat.rank).first.u32(), whole: batch}}
+
         # Take a pass over the lessons at each of their rates, as `HostBlocks::trained` does. LOSSES receives the mean loss of each
         # pass over the whole batch. All stop before the next block once CANCELLED is set on any process, and keep the blocks before
         # it. After any other error the network is not usable on any process. Whoever watches the blocks sees them as `AddingUp` says.

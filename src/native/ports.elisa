@@ -2,6 +2,10 @@
 include "std:collections.elisa"
 include "std:elisacore_program.elisa"
 
+static if not ELISA_TARGET_OS_WINDOWS:
+    @link_name("getuid")
+    extern ports_user() -> u32
+
 error PortError:
     # Every port tried is in use.
     Taken
@@ -29,11 +33,43 @@ module Ports:
             prefix <- CommandLine::digits(prefix, port.u64())
             prefix if prefix.count <= Meeting::LONGEST_PREFIX else []
 
+        # How the paths of the Unix-domain sockets start through which the processes of a group at ADDRESS and PORT meet, or
+        # nothing where they meet over TCP: where a process may run on another machine, on Windows, and where the folder for
+        # temporary files has too long a path. The user's number and the port make the paths of different groups differ.
+        def meeting_prefix(address: view[u8], port: u16) -> darray[u8] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            return [] if not local_sockets() or not within_machine(address)
+            prefix: mutable darray[u8] = Program::temporary_folder()
+            prefix.extend("elisa-")
+            prefix <- CommandLine::digits(prefix, user_number())
+            prefix.extend("-")
+            prefix <- CommandLine::digits(prefix, port.u64())
+            prefix if prefix.count <= Meeting::LONGEST_PREFIX else []
+
     private:
+        # Whether ADDRESS says that every process runs on this machine. The name of a machine never does, although it may stand
+        # for a loopback address here, since it stands for another elsewhere.
+        def within_machine(address: view[u8]) -> bool can[Abort.Panic]:
+            return true if address.sview() == "localhost" or address.sview() == "::1"
+            written = Address::parsed(address)
+            written.valid and Meeting::is_loopback(written.host)
+
         static if ELISA_TARGET_OS_WINDOWS:
             def folder() -> darray[u8] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
                 Program::temporary_folder()
+
+            def local_sockets() -> bool:
+                false
+
+            def user_number() -> u64:
+                0
         static else:
+            # Whether the system has Unix-domain sockets that this package uses.
+            def local_sockets() -> bool:
+                true
+
+            def user_number() -> u64:
+                ports_user().u64()
+
             # Shorter than what TMPDIR names on macOS.
             def folder() -> darray[u8] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
                 [byte for byte in "/tmp/"]

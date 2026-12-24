@@ -1,13 +1,33 @@
 """Where a process stands in its group, from its environment, and which networks it trains."""
+import os
 import unittest
+from unittest import mock
 
-from elisa_le_distributed import (DEFAULT_PORT, Placement, device_from_environment, placement_from_environment,
-                                  shard_bounds)
+from elisa_le_distributed import (DEFAULT_PORT, Placement, ProcessGroup, device_from_environment,
+                                  placement_from_environment, shard_bounds)
 
 
 class PlacementTest(unittest.TestCase):
     def test_no_variables_make_a_group_of_one(self) -> None:
         self.assertEqual(placement_from_environment({}), Placement(0, 1, 0, "127.0.0.1", DEFAULT_PORT))
+
+    def test_an_empty_variable_counts_as_one_that_is_not_there(self) -> None:
+        self.assertEqual(placement_from_environment({"RANK": "", "WORLD_SIZE": "", "MASTER_PORT": ""}),
+                         Placement(0, 1, 0, "127.0.0.1", DEFAULT_PORT))
+
+    def test_this_process_has_its_own_environment_read(self) -> None:
+        own = {"RANK": "1", "WORLD_SIZE": "2", "MASTER_ADDR": "node-2", "MASTER_PORT": "4001", "LOCAL_RANK": ""}
+        with mock.patch.dict(os.environ, own):
+            self.assertEqual(placement_from_environment(), Placement(1, 2, 0, "node-2", 4001))
+
+    def test_no_message_and_no_text_holds_the_secret(self) -> None:
+        secret = {"ELISA_GROUP_SECRET": "known-to-the-group-only"}
+        self.assertNotIn("known-to", repr(placement_from_environment(secret)))
+        with self.assertRaises(ValueError) as refused:
+            placement_from_environment({**secret, "RANK": "one", "WORLD_SIZE": "2", "MASTER_ADDR": "a"})
+        self.assertNotIn("known-to", str(refused.exception))
+        with ProcessGroup.from_environment(environment=secret) as group:
+            self.assertNotIn("known-to", repr(group))
 
     def test_a_launchers_variables_are_read(self) -> None:
         environment = {"RANK": "3", "WORLD_SIZE": "8", "LOCAL_RANK": "1", "MASTER_ADDR": "node-1", "MASTER_PORT": "4000"}
@@ -22,7 +42,9 @@ class PlacementTest(unittest.TestCase):
         for environment, pattern in (({"RANK": "0"}, "WORLD_SIZE is missing"),
                                      ({"RANK": "2", "WORLD_SIZE": "2", "MASTER_ADDR": "a"}, "RANK must lie"),
                                      ({"RANK": "1", "WORLD_SIZE": "2"}, "MASTER_ADDR is missing"),
-                                     ({"RANK": "one", "WORLD_SIZE": "2"}, "RANK must be a whole number")):
+                                     ({"RANK": "one", "WORLD_SIZE": "2"}, "RANK must be a whole number"),
+                                     ({"MASTER_PORT": "65536"}, "MASTER_PORT must be a whole number from 1 to 65535"),
+                                     ({"ELISA_GROUP_EVERYWHERE": "yes"}, "ELISA_GROUP_EVERYWHERE must be a whole number")):
             with self.subTest(environment=environment), self.assertRaisesRegex(ValueError, pattern):
                 placement_from_environment(environment)
 

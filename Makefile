@@ -7,7 +7,7 @@ CORE ?= ../elisa-learn
 # Links the transports `make cross` builds for other systems: zig carries every system's C library.
 ZIG ?= zig
 
-NATIVE_SOURCES := $(filter-out src/native/ridge.elisa src/native/ridge_train.elisa src/native/launch.elisa,$(wildcard src/native/*.elisa))
+NATIVE_SOURCES := $(filter-out src/native/ridge.elisa src/native/ridge_train.elisa src/native/launch.elisa,$(wildcard src/native/*.elisa src/native/placement/*.elisa))
 # Python loads the transport with ctypes: a .dylib on macOS, a .dll on Windows and a .so elsewhere.
 ifeq ($(OS),Windows_NT)
   EXTENSION := .dll

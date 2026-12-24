@@ -328,12 +328,19 @@ whole network back.
 `SharedNetworks::on_processor` and `SharedNetworks::on_device` in
 [`shared_networks.elisa`](src/native/blocks/shared_networks.elisa) train a
 network of Elisa Learn's, or its copy on a GPU, with the other processes of a
-group. Each process makes the same network for its own samples:
+group. A process finds its place in the environment, joins, and makes the same
+network as the others for its own samples:
 
 ```elisa
-place = SharedPlace{seat: seat, samples: SampleRange{first: first, whole: batch}}
-try SharedNetworks::on_processor(learner, place, network_rule, block_rule, lessons, losses, null)
+group: mutable JoinedGroup[Held] = try JoinedGroups::from_environment(1800, message[:])
+samples = JoinedGroups::share(&group, batch.u64())    # where they begin, and how many
+shared = SharedNetworks::place_at(BlockGroups::seat_in(&group, message[:]), batch)
+try SharedNetworks::on_processor(learner, shared, network_rule, block_rule, lessons, losses, null)
+JoinedGroups::leave(move group)
 ```
+
+The files in [`placement/`](src/native/placement) hold a process's place, its
+share of the work and the joined group. They need nothing of Elisa Learn's.
 
 Whoever trains by other calls that pause after each block handles their effects
 with `AddingUp` and `Agreeing` of
@@ -540,7 +547,10 @@ Every process reads its place from these environment variables:
 
 They are the variables PyTorch's launchers use. Without `RANK` and
 `WORLD_SIZE`, a process forms a group of its own, so a distributed script
-also runs as a plain script.
+also runs as a plain script. A variable that is empty counts as one that is
+unset. An error names the variable that is missing or wrong.
+Programs in Elisa read the same place with `Placements::read`, and programs in C
+with `elisa_group_place`.
 
 A process that waits for its group gives up within about a second once the
 program that `ELISA_GROUP_PARENT` names has gone, however it went. Leave the
@@ -823,7 +833,7 @@ the core library has a backend for one.
 | Path | What it holds |
 | --- | --- |
 | `src/elisa_le_distributed/` | The Python library: process group, distributed population, launcher. Its `py.typed` tells type checkers to read its annotations; `make ridge` also writes the types of the ridge module. |
-| `src/native/` | The transport, the launcher and the ridge trainer, in Elisa. `group.elisa`, `launch.elisa` and `ridge_train.elisa` are their entry files. `fitting/` holds the fits of populations and ridge models, and `blocks/` the training of one network. |
+| `src/native/` | The transport, the launcher and the ridge trainer, in Elisa. `group.elisa`, `launch.elisa` and `ridge_train.elisa` are their entry files. `placement/` holds how a process finds its place and its share of the work, `fitting/` the fits of populations and ridge models, and `blocks/` the training of one network. |
 | `examples/` | Scripts to run through the launcher. |
 | `benchmarks/` | Timings of the transport, and of fits shared by more and more processes, and how far several processes' weights lie from one's. |
 | `tests/` | The tests: `group/` for the transport, `population/` for populations, `data_parallel/` for one network on many processes, `native/` for the C interfaces and the programs, `machines/` for groups of several machines, `windows/` for a run on Windows. |

@@ -75,10 +75,11 @@ module Ring:
             start: usize
             count: usize
 
-        # Chunk `chunk` of `count` values cut among `size` processes. The first `count % size` chunks hold one value more than the rest.
+        # Chunk `chunk` of `count` values cut among `size` processes, as `Shares` shares them out.
         def chunk_of(count: usize, size: usize, chunk: usize) -> Chunk:
             requires size > 0 and chunk < size
-            Chunk{start: chunk * (count / size) + (chunk if chunk < count % size else count % size), count: count / size + (1 if chunk < count % size else 0)}
+            part = Shares::of(count.u64(), size.u32(), chunk.u32())
+            Chunk{start: part.first.usize(), count: part.count.usize()}
 
         # The chunk numbered `distance` below the rank of `seat`, counted round the ring, of `count` values cut among the seat's group.
         def chunk_behind(count: usize, seat: Seat, distance: usize) -> Chunk:

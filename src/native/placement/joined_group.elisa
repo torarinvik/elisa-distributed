@@ -1,0 +1,63 @@
+"""
+A group that a program in Elisa has joined, with the connections it owns. A
+program that a launcher started calls `JoinedGroups::from_environment`, and one
+that knows its place by other means `JoinedGroups::join`. Every process calls
+`JoinedGroups::leave` when it has done its part. The others see its connections
+close.
+"""
+include "../group.elisa"
+include "./placement.elisa"
+include "../ports.elisa"
+
+error JoinError:
+    # The message says why.
+    Refused
+
+# A group is `Held` until `JoinedGroups::leave` consumes it.
+struct JoinedGroup[State]:
+    rank: u32
+    # How many seconds the group waits for one message.
+    timeout: u32
+    # One connection for each rank on the star, and those to the two neighbours on the ring.
+    sockets: mutable darray[i32]
+    ring: mutable darray[i32]
+
+module JoinedGroups:
+    public:
+        # Join as the environment of this process says, with the group's secret where it names one. Each stage ends within TIMEOUT
+        # seconds, and MESSAGE receives what went wrong, which never holds the secret.
+        def from_environment(timeout: u32, message: mutable view[u8]) -> JoinedGroup[Held] error[JoinError] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast, Thread.Sleep]:
+            can Environment with Placements::OfProcess():
+                secret: darray[u8] = Placements::secret()
+                catch Placements::read():
+                    place: return try join(&place, secret[:], timeout, message)
+                    error reason:
+                        _ = Messages::misplaced(message, reason)
+                        raise JoinError.Refused
+
+        # Meet the other processes at PLACE, each stage within TIMEOUT seconds. MESSAGE receives what went wrong.
+        def join(place: Placements::Place&, secret: view[u8], timeout: u32, message: mutable view[u8]) -> JoinedGroup[Held] error[JoinError] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast, Thread.Sleep]:
+            requires place.rank < place.size
+            group: mutable JoinedGroup[Held] = JoinedGroup[Held]{rank: place.rank, timeout: timeout, sockets: [-1 for _ in 0..<place.size], ring: [-1, -1]}
+            _ = |group|
+                meeting: darray[u8] = Ports::meeting_prefix(place.address[:], place.port)
+                ports: mutable darray[u64] = [0 for _ in 0..<place.size]
+                if Group::join(place.rank, place.address[:], place.port, meeting[:], secret, 1 if place.everywhere else 0, timeout, null, group.sockets[:], group.ring[:], ports[:], message) == 0:
+                    Group::close(group.sockets[:])
+                    Group::close(group.ring[:])
+                    raise JoinError.Refused
+            move group
+
+        # Close this process's connections.
+        def leave(group: mutable JoinedGroup[Held]) -> void can[Abort.Panic]:
+            Group::close(group.sockets[:])
+            Group::close(group.ring[:])
+            _ = move group
+
+        # How many processes the group has.
+        def size(group: JoinedGroup[Held]&) -> u32:
+            group.sockets.count.u32()
+
+        # What this process takes of WHOLE networks, samples or rows.
+        def share(group: JoinedGroup[Held]&, whole: u64) -> Shares::Share:
+            Shares::of(whole, size(group), group.rank)

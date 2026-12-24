@@ -1,0 +1,40 @@
+"""
+How work is shared out among the processes of a group: networks, samples or
+rows. Each process takes a run of neighbouring ones, in rank order. The runs
+cover the whole without overlapping, and differ in length by at most one: the
+first ranks take what is left over.
+"""
+
+module Shares:
+    public:
+        # The run of one process: where it begins, and how many it has.
+        struct Share:
+            first: u64
+            count: u64
+
+        # What the process of RANK takes of WHOLE. Where there is less than one for each process, the last ranks have none.
+        def of(whole: u64, size: u32, rank: u32) -> Share:
+            requires rank < size
+            # The first process begins at the start, each ends where the next one begins, and the last at the end.
+            ensure rank != 0 or result.first == 0
+            ensure result.first + result.count == beginning(whole, size, rank + 1)
+            ensure rank + 1 != size or result.first + result.count == whole
+            ensure result.count == whole / size.u64() or result.count == whole / size.u64() + 1
+            first = beginning(whole, size, rank)
+            Share{first: first, count: beginning(whole, size, rank + 1) - first}
+
+        # The rank of the process that has the one at PLACE.
+        def owner(whole: u64, size: u32, place: u64) -> u32:
+            requires size > 0 and place < whole
+            ensure result < size and beginning(whole, size, result) <= place and place < beginning(whole, size, result + 1)
+            each = whole / size.u64()
+            left = whole % size.u64()
+            return (place / (each + 1)).u32() if place < left * (each + 1)
+            ((place - left) / each).u32()
+
+    private:
+        # Where the run of RANK begins, or the end of the whole for the rank after the last.
+        def beginning(whole: u64, size: u32, rank: u32) -> u64:
+            requires size > 0 and rank <= size
+            left = whole % size.u64()
+            rank.u64() * (whole / size.u64()) + (rank.u64() if rank.u64() < left else left)

@@ -13,7 +13,7 @@ from elisa_learn._callers import own_methods
 from elisa_learn._workflow import _FITTED_BY, _fit_history
 
 from ._group import COLLECTIVES, ProcessGroup
-from ._shards import shard_bounds
+from ._shards import owner_of, shard_bounds
 from ._shared_fit import taken_together
 
 if TYPE_CHECKING:
@@ -226,8 +226,7 @@ class DistributedPopulation(PopulationFitting):
         """Network `position` of the whole population, as a MultilayerGLE on every process. The process that trains
         it sends it to the others."""
         position = range(self._count)[position]
-        owner = next(rank for rank in range(self._group.size)
-                     if position in shard_bounds(self._count, self._group.size, rank))
+        owner = owner_of(position, self._count, self._group.size)
         checkpoint = (self._local.state_dicts()[position - self._networks.start]
                       if self._group.rank == owner else None)
         return MultilayerGLE.from_state_dict(self._group.broadcast_object(checkpoint, root=owner), device=device)

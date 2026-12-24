@@ -93,8 +93,8 @@ When the address of rank 0 is a loopback address, such as `127.0.0.1`,
 every process of the group runs on this machine, and the processes meet
 through Unix-domain sockets rather than TCP. The launcher starts groups
 this way. Each socket's path starts with the same prefix, made of the
-folder for temporary files, the user's number and the group's port, such
-as `/tmp/elisa-501-29500`:
+folder for temporary files, which `TMPDIR` names where it is set, the
+user's number and the group's port, such as `/tmp/elisa-501-29500`:
 
 | Path | Who listens there |
 | --- | --- |
@@ -356,6 +356,9 @@ the interface as a pointer and a length.
 | --- | --- |
 | `elisa_distributed_abi_version` | The version of the C interface of this library and of the others that hold the transport. |
 | `elisa_group_protocol_version` | The version of the protocol this transport speaks. |
+| `elisa_group_place` | This process's place, from its environment or from variables that the caller lists as `NAME=value`, each ended by a zero byte. |
+| `elisa_group_share`, `elisa_group_owner` | Which run of a whole a rank has, and which rank has a given one of them. |
+| `elisa_group_meeting_prefix` | How the paths of the group's Unix-domain sockets start, or nothing where it meets over TCP. |
 | `elisa_group_join` | Join the group at a name or an IPv4 address, with a secret or none, until another thread sets the flag at `cancelled`, which may be null. The rest is as in `elisa_group_connect`. |
 | `elisa_group_connect` | Join the group without a secret, filling the star's sockets, the ring's two, and rank 0's table of ring ports. Its `local` view starts the paths of the Unix-domain sockets of a group on one machine, and is empty for TCP. |
 | `elisa_group_close` | Close every socket of a view. |
@@ -381,6 +384,10 @@ further ones as shared libraries.
 | `rendezvous.elisa` | How a group forms: greetings, checks, and the ring's links. |
 | `collectives.elisa` | Barrier, broadcast, gather, all-gather and the star's sum, and the check before a ring sum. |
 | `ring.elisa` | The ring's sum. |
+| `placement/placement.elisa` | A process's place, from its environment. |
+| `placement/shares.elisa` | Which run of networks, samples or rows each process takes. |
+| `placement/joined_group.elisa` | A group that a program in Elisa has joined, with the connections it owns. |
+| `placement/placement_interface.elisa` | The C interface of places and shares. |
 | `sums.elisa` | Which of the two routes a sum takes, and what a process lends it. |
 | `hub.elisa` | Rank 0 receiving from every other process at once. |
 | `wire.elisa` | The message header, greetings, and sending and receiving whole messages. |
