@@ -5,6 +5,10 @@ is given, and pauses where a block has left its gradient, a probe's, or the
 loss after a trusted step. There the processes add up what each of them found,
 so every one of them takes the same step.
 
+Whoever watches the blocks around that sees them after the sums, as they are for
+the whole batch, and may replace them. All processes go on alike only where each
+puts the same in their place. One that gives the training up ends it for all.
+
 A process that cannot go on still sends what the others wait for, with the
 news, so that nobody waits for it in vain.
 """
@@ -65,12 +69,12 @@ struct SharedRoom:
 
 # Around `BlockTraining`, or any training that pauses as it does.
 handler static AddingUp(run: SharedRun) for BlockPauses:
-    def watched() -> BlockWatch:
+    def watched() -> BlockWatch can[BlockPauses]:
         SharedTraining::watch(run)
 
-    def paused(pause: BlockPause, losses: mutable view[f64]) -> bool:
+    def paused(pause: BlockPause, losses: mutable view[f64]) -> bool can[BlockPauses]:
         can Unsafe.PointerCast, Memory.Allocate, Abort.Panic:
-            SharedTraining::met(run, pause, losses)
+            SharedTraining::met(run, pause, losses) and SharedTraining::shown(run, pause, losses)
 
 # All stop before the next block once CANCELLED is set on any process.
 handler static Agreeing(run: SharedRun, cancelled: u32&?) for Cancellation:
@@ -97,9 +101,13 @@ module SharedTraining:
             scales = BlockGroups::Scales{samples: counts[0].usize(), batch: rule.samples.whole.usize(), sums: room.sums[:], scratch: room.scratch[:]}
             SharedRun{seat: seat, scales: scales, numbers: room.numbers[:], parameters: HostLayers::parameters(counts), curvature: rule.curvature, divided: divided, losses: losses, standing: room.standing[:]}
 
-        # How much of a pause this process has to see.
-        def watch(run: SharedRun) -> BlockWatch:
-            BlockWatch.Pauses if alone(run) else BlockWatch.Numbers(run.numbers)
+        # How much of a pause this process has to see, for the others or for whoever watches here.
+        def watch(run: SharedRun) -> BlockWatch can[BlockPauses]:
+            return BlockWatch.Numbers(run.numbers) if not alone(run)
+            match BlockPauses.watched():
+                BlockWatch.Nobody: BlockWatch.Pauses
+                BlockWatch.Pauses: BlockWatch.Pauses
+                BlockWatch.Numbers(room): BlockWatch.Numbers(room)
 
         def alone(run: SharedRun) -> bool:
             run.seat.sockets.len == 1
@@ -118,6 +126,18 @@ module SharedTraining:
             run.standing[0].halt <- halt
             run.standing[0].agreed <- false
             goes_on(halt)
+
+        # Let whoever watches here see what `met` has left. False where that ends the training.
+        def shown(run: SharedRun, pause: BlockPause, losses: mutable view[f64]) -> bool can[Abort.Panic, BlockPauses]:
+            return true if not BlockWatching::somebody()
+            onward = BlockPauses.paused(pause, losses)
+            match pause.kind:
+                PauseKind.Gradient:
+                    noted(run, losses[0])
+                    # A block whose step is not taken does not count.
+                    run.standing[0].blocks <- run.standing[0].blocks - (0 if onward else 1)
+                _: pass
+            onward
 
         def flagged(cancelled: u32&?) -> bool:
             can Cancellation with Flagged(cancelled):
@@ -178,10 +198,14 @@ module SharedTraining:
             all value in values where value - value == 0.0
 
         def counted(run: SharedRun, loss: f64) -> void can[Abort.Panic]:
-            block = run.standing[0].blocks
+            run.standing[0].blocks <- run.standing[0].blocks + 1
+            noted(run, loss)
+
+        # Tell the caller the loss of the block that was counted last.
+        def noted(run: SharedRun, loss: f64) -> void can[Abort.Panic]:
+            block = run.standing[0].blocks - 1
             if block < run.losses.len:
                 run.losses[block] <- loss
-            run.standing[0].blocks <- block + 1
 
         # The gradient among a pause's numbers. A replay has none.
         def gradient_in(run: SharedRun, numbers: mutable view[f32]) -> mutable view[f32] can[Abort.Panic]:

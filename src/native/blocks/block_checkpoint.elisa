@@ -83,11 +83,14 @@ module BlockCheckpoints:
             raise SharedError.Format if not fits(work, batch, bytes)
             try blocks_restored(seat, work, bytes, first, batch)
             _ =
+                state = work.learner.network.cells
+                try did(GpuBlocks::read(work, state))
                 own: mutable darray[f32] = [0.0.f32() for _ in 0..<BlockStates::count(work.layout, samples(work))]
                 _ = |own|
                     everyone = numbers_in(bytes, state_start(work.layout), BlockStates::count(work.layout, batch))
                     BlockStates::cut(work.layout, batch, first, samples(work), everyone[:], own[:])
-                try did(GpuBlocks::write(work, own[:]))
+                BlockStates::unpack(work.layout, samples(work), own[:], state)
+                try did(GpuBlocks::write(work, state))
             _ =
                 layers = work.layout
                 for index in 0..<layers.len |layers|:
@@ -111,13 +114,12 @@ module BlockCheckpoints:
 
         # This process's state. The others wait for it even where its device fails, so all of them hear of that first.
         def own_bytes(seat: BlockGroups::Seat, work: GpuWork) -> darray[u8] error[SharedError] can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
-            own: mutable darray[f32] = [0.0.f32() for _ in 0..<BlockStates::count(work.layout, samples(work))]
-            read = Verdict.Fine if GpuBlocks::read(work, own[:]) else Verdict.Failed
+            read = Verdict.Fine if GpuBlocks::read(work, work.learner.network.cells) else Verdict.Failed
             catch BlockGroups::agreed(seat, read):
                 _:
-                    _ = |own|
+                    own =
                         features = left_in_blocks(work, features_start(work), BlockStates::features(work.layout, samples(work)))
-                        own <- own.extend(features[:])
+                        BlockStates::packed_state(work.layout, samples(work), work.learner.network.cells).extend(features[:])
                     bytes_of(own[:])
                 error reason: raise (reason if read == Verdict.Fine else SharedError.Device)
 

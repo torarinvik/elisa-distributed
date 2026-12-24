@@ -30,6 +30,8 @@ struct Rules:
     network: NetworkRule
     block: BlockRule
     descent: Descent
+    # Whether someone watches the blocks and halves every gradient.
+    halved: bool
 
 struct Frames:
     inputs: darray[f32]
@@ -39,6 +41,20 @@ struct Frames:
 enum Holder:
     Processor
     Device(handle: uintptr)
+
+# Takes half of every gradient that waits for its step.
+handler static Halving(room: mutable view[f32], parameters: usize) for BlockPauses:
+    def watched() -> BlockWatch:
+        BlockWatch.Numbers(room)
+
+    def paused(pause: BlockPause, losses: mutable view[f64]) -> bool:
+        can Abort.Panic:
+            match pause.kind:
+                PauseKind.Gradient:
+                    numbers: mutable view[f32] = pause.numbers[0:parameters]
+                    numbers[:] <- [number * 0.5 for number in numbers]
+                _: pass
+        true
 
 def number_in(name: cstr) -> u32 can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
     text: darray[u8] = Program::variable(name)
@@ -72,8 +88,9 @@ def rules(number: usize) -> Rules can[Abort.Panic]:
     rows = DenseNetworks::rule_for_rows(0.0, descent)
     Rules{
         network: NetworkRule{..rows, dt: 0.1, tau_m: 0.4, tau_r: 0.3},
-        block: BlockRule{..zero, boundary: BlockLayout::Boundary.Calibrated, forgetting: 0.99, curvature: curved if number >= 2 else zero.curvature},
-        descent: descent
+        block: BlockRule{..zero, boundary: BlockLayout::Boundary.Calibrated, forgetting: 0.99, curvature: curved if number == 2 or number == 3 else zero.curvature},
+        descent: descent,
+        halved: number == 4
     }
 
 def frames(samples: SampleRange, count: usize) -> Frames can[Memory.Allocate]:
@@ -110,16 +127,30 @@ def learned_alone(network: DenseNetwork, rules: Rules, lessons: BlockLessons, lo
     values: mutable darray[f64] = [0.0 for _ in 0..<(try BlockLearners::values(network.counts, 1, rules.block))]
     learner = BlockLearner{network: network, progress: progress[:], values: values[:]}
     try BlockLearners::begin(learner, rules.block)
+    room: mutable darray[f32] = room_for(network, rules)
     can Cancellation with Uncancelled():
-        can BlockPauses with Unwatched():
-            try HostBlocks::trained(learner, rules.network, rules.block, lessons, losses)
+        if rules.halved:
+            can BlockPauses with Halving(room[:], HostLayers::parameters(network.counts)):
+                try HostBlocks::trained(learner, rules.network, rules.block, lessons, losses)
+        else:
+            can BlockPauses with Unwatched():
+                try HostBlocks::trained(learner, rules.network, rules.block, lessons, losses)
+
+def room_for(network: DenseNetwork, rules: Rules) -> darray[f32] can[Memory.Allocate, Abort.Panic]:
+    [0.0 for _ in 0..<BlockTraining::numbers(network.counts, rules.block, 1)]
 
 def learned_here(network: DenseNetwork, place: SharedPlace, rules: Rules, lessons: BlockLessons, losses: mutable view[f64], cancelled: u32&?) -> void error[BlockError, SharedError] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
     progress: mutable darray[u64] = [0 for _ in 0..<BlockProgress::Count]
     values: mutable darray[f64] = [0.0 for _ in 0..<(try BlockLearners::values(network.counts, 1, rules.block))]
     learner = BlockLearner{network: network, progress: progress[:], values: values[:]}
     try BlockLearners::begin(learner, rules.block)
-    try SharedNetworks::on_processor(learner, place, rules.network, rules.block, lessons, losses, cancelled)
+    room: mutable darray[f32] = room_for(network, rules)
+    if rules.halved:
+        can BlockPauses with Halving(room[:], HostLayers::parameters(network.counts)):
+            try SharedNetworks::on_processor(learner, place, rules.network, rules.block, lessons, losses, cancelled)
+    else:
+        can BlockPauses with Unwatched():
+            try SharedNetworks::on_processor(learner, place, rules.network, rules.block, lessons, losses, cancelled)
 
 # Learn with the others. Answers the weights, or none where the group refused or stopped.
 def together(member: mutable Member&, holder: Holder, rules: Rules, rates: view[f64], losses: mutable view[f64], cancelled: u32&?) -> darray[f32] error[Mishap] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic]:
@@ -151,9 +182,19 @@ def learned_there(own: OwnedNetwork, device: uintptr, place: SharedPlace, rules:
             error _: raise Mishap.Refused
     defer block:
         DeviceNetworks::released(copy)
-    catch SharedNetworks::on_device(DeviceNetworks::lying_at(copy), place, rules.network, rules.block, lessons, losses, message[:], cancelled):
+    catch learned_on(DeviceNetworks::lying_at(copy), place, rules, lessons, losses, message[:], cancelled):
         _: try weights_of(network)
         error _: []
+
+def learned_on(held: mutable DeviceNetwork&, place: SharedPlace, rules: Rules, lessons: BlockLessons, losses: mutable view[f64], message: mutable view[u8], cancelled: u32&?) -> void error[SharedError] can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+    counts = DeviceNetworks::counts(held)
+    room: mutable darray[f32] = [0.0 for _ in 0..<BlockTraining::numbers(counts, rules.block, 1)]
+    if rules.halved:
+        can BlockPauses with Halving(room[:], HostLayers::parameters(counts)):
+            try SharedNetworks::on_device(held, place, rules.network, rules.block, lessons, losses, message, cancelled)
+    else:
+        can BlockPauses with Unwatched():
+            try SharedNetworks::on_device(held, place, rules.network, rules.block, lessons, losses, message, cancelled)
 
 def weights_of(network: u64) -> darray[f32] error[Mishap] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic]:
     catch NetworkHandles::current(network):
@@ -197,9 +238,9 @@ def learns(member: mutable Member&, holder: Holder, rate: f64, stop: u32) -> boo
 
 # The number of the first test that fails, or zero.
 def failing(member: mutable Member&, holder: Holder) -> i32 error[Mishap] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic]:
-    for number in 0..<4 |rates: f64[2] = [0.02, 0.01]|:
+    for number in 0..<5 |rates: f64[2] = [0.02, 0.01]|:
         return number.i32() + 1 if not try learns_as_one(member, holder, rules(number), rates[:])
-    return 5 if not try ends_together(member, holder)
+    return 6 if not try ends_together(member, holder)
     0
 
 def on_device(member: mutable Member&, name: cstr, folder: cstr) -> i32 error[Mishap] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic, Blocking.IO, SharedLibrary.Load]:

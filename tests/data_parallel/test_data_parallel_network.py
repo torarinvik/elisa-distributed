@@ -124,13 +124,14 @@ class ProcessorNetworkTest(unittest.TestCase):
 class DeviceNetworkTest(ProcessorNetworkTest):
     device = DEVICE or "cpu"
 
-    def test_the_library_gives_the_bits_that_python_gives(self) -> None:
+    def test_the_library_gives_the_bits_that_python_gives_also_with_a_hook(self) -> None:
         for settings in scenario.SETTINGS:
             with self.subTest(settings=settings):
-                python, native = (self.run_workers(2, step, settings, self.folder(f"{step}-{settings}"))
-                                  for step in ("hooked", "native"))
-                for one, other in zip(python, native):
-                    self.assertEqual((one["returned"], one["parameters"]), (other["returned"], other["parameters"]))
+                python, hooked, native = (self.run_workers(2, step, settings, self.folder(f"{step}-{settings}"))
+                                          for step in ("python", "hooked", "native"))
+                for one, *others in zip(python, hooked, native):
+                    for other in others:
+                        self.assertEqual((one["returned"], one["parameters"]), (other["returned"], other["parameters"]))
 
 
 class ProcessorEndingTest(unittest.TestCase):
@@ -232,7 +233,6 @@ class ProcessorTest(unittest.TestCase):
             network = self.network(group)
             before = network.state_dict()
             refused: tuple[tuple[dict[str, Any], type[Exception], str], ...] = (
-                ({"before_step": scenario.unmoved}, ValueError, "pauses the blocks of a GPU"),
                 ({"matrix_precision": "half"}, ValueError, "single precision"),
                 ({"tape_precision": "half"}, ValueError, "CUDA or ROCm"),
                 ({"eta": float("nan")}, ValueError, "eta"),
@@ -255,10 +255,9 @@ class ProcessorTest(unittest.TestCase):
 
         def run(rank: int) -> float:
             with ProcessGroup(rank, 2, port=port, timeout=TIMEOUT) as group:
-                hook = scenario.unmoved if rank == 1 else None
+                settings = dict(scenario.SETTINGS["momentum"], matrix_precision=("single", "half")[rank])
                 try:
-                    return self.network(group).train_blocks(inputs, targets, before_step=hook,
-                                                            **scenario.SETTINGS["momentum"])
+                    return self.network(group).train_blocks(inputs, targets, **settings)
                 finally:
                     group.barrier()
 
@@ -266,6 +265,43 @@ class ProcessorTest(unittest.TestCase):
         self.assertIsInstance(asked, ValueError)
         self.assertIsInstance(other, GroupError)
         self.assertRegex(str(other), r"ranks \[1\] train on the processor")
+
+    def test_a_hook_sees_and_replaces_the_whole_batch_s_gradient_on_the_processor(self) -> None:
+        """Half of every gradient at one rate moves the network as the whole at half the rate."""
+        (inputs, targets), port = scenario.frames(0, 10), free_port()
+        plain = {**scenario.SETTINGS["momentum"], "momentum": 0.0, "eta": 0.05}
+
+        def run(rank: int) -> tuple[list[float], list[float]]:
+            with ProcessGroup(rank, 2, port=port, timeout=TIMEOUT) as group:
+                hooked, slower = self.network(group), self.network(group)
+                hooked.train_blocks(inputs, targets, before_step=scenario.halving, **plain)
+                slower.train_blocks(inputs, targets, **{**plain, "eta": 0.025})
+                one, other = ([value for layer in each.state_dict()["layers"] for value in layer["weights"]]
+                              for each in (hooked, slower))
+                return one, other
+
+        for outcome in in_threads(2, run):
+            self.assertIsInstance(outcome, tuple)
+            for one, other in zip(*outcome):
+                self.assertAlmostEqual(one, other, places=6)
+
+    def test_an_exception_of_a_hook_ends_the_call_of_all(self) -> None:
+        (inputs, targets), port = scenario.frames(0, 10), free_port()
+
+        def leaves(pause: BlockPause) -> None:
+            raise LookupError(pause.kind)
+
+        def run(rank: int) -> float:
+            with ProcessGroup(rank, 2, port=port, timeout=TIMEOUT) as group:
+                try:
+                    return self.network(group).train_blocks(inputs, targets, before_step=leaves if rank == 1 else None,
+                                                            **scenario.SETTINGS["momentum"])
+                finally:
+                    group.barrier()
+
+        other, own = in_threads(2, run)
+        self.assertIsInstance(own, LookupError)
+        self.assertIsInstance(other, GroupError)
 
     def test_a_group_does_not_mix_the_processor_with_a_gpu(self) -> None:
         port = free_port()

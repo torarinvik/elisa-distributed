@@ -204,25 +204,28 @@ class DataParallelNetwork:
         thread may set, ends that call before its next block on every
         process, with a `TrainingCancelled`.
 
-        `before_step`, where given on any process, is called with each
+        `before_step`, on every process that passes one, is called with each
         block's `BlockPause`, which holds the whole batch's gradient and
-        losses. Python then runs the blocks, as it does where the device
-        does not keep the curvature. Only a GPU's blocks can pause: on the
-        processor the library takes every call, and `before_step` is refused.
+        losses. What it replaces there must be the same on every process.
+        An exception that it raises ends the call on all of them. Python
+        runs the blocks where the GPU does not keep the curvature.
         """
         for name in ("first_sample", "whole_batch"):
             if name in settings:
                 raise TypeError(f"{name} is set by the DataParallelNetwork from this process's share of the batch")
         if before_step is not None and not callable(before_step):
             raise TypeError("before_step must be a function that takes a BlockPause")
-        prepared, mistake = self._prepared(inputs, targets, settings) if before_step is None else (None, None)
+        # One process alone on a GPU pauses in Elisa Learn, where a hook also reaches the device's memory.
+        by_itself = before_step is not None and self._group.size == 1 and self.device != "cpu"
+        prepared, mistake = (None, None) if by_itself else self._prepared(inputs, targets, settings)
         way = (_shared_blocks.LIBRARY if prepared is not None
                else _shared_blocks.UNABLE if self.device == "cpu" else _shared_blocks.PYTHON)
         ways = _shared_blocks.ways(self._group, way)
         if _shared_blocks.UNABLE in ways:
-            raise self._unable(way, ways, before_step, mistake)
+            raise self._unable(way, ways, mistake)
         if prepared is not None and _shared_blocks.PYTHON not in ways:
-            return self._shared.train(*prepared, cancelled=Cancellation() if cancelled is None else cancelled)
+            return self._shared.train(*prepared, cancelled=Cancellation() if cancelled is None else cancelled,
+                                      before_step=before_step)
         if cancelled is not None:
             raise ValueError("cancelled needs the library to take the blocks on every process")
 
@@ -253,14 +256,11 @@ class DataParallelNetwork:
             return None, mistake
         return (None if how is None else (how, frames[0], wanted[0], frames[1])), None
 
-    def _unable(self, way: bytes, ways: list[bytes], before_step: Callable[[BlockPause], None] | None,
-                mistake: Exception | None) -> Exception:
+    def _unable(self, way: bytes, ways: list[bytes], mistake: Exception | None) -> Exception:
         """Why a process on the processor cannot take a call, for this process to raise."""
         if way != _shared_blocks.UNABLE:
             ranks = [rank for rank, found in enumerate(ways) if found == _shared_blocks.UNABLE]
             return GroupError(f"ranks {ranks} train on the processor and could not take this call")
-        if before_step is not None:
-            return ValueError("before_step pauses the blocks of a GPU; the processor's run in the library")
         return mistake or TypeError("train_blocks was given settings that it does not know, or lacks some that it needs")
 
     def _frames(self, values: Frames, name: Literal["inputs", "targets"]

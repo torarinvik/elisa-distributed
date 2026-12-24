@@ -43,14 +43,19 @@ def frames(first: int, steps: int) -> tuple[list[list[list[float]]], list[list[l
 
 
 def unmoved(pause: BlockPause) -> None:
-    """A hook that changes nothing, which only Python can call."""
+    """A hook that changes nothing."""
+
+
+def halving(pause: BlockPause) -> None:
+    """Halves every gradient that waits for its step."""
+    if pause.kind == "gradient":
+        pause.set_gradient([value / 2 for value in pause.gradient()])
 
 
 def trained(model: MultilayerGLE | DataParallelNetwork, settings: str, calls: Sequence[int] = CALLS, first: int = 0,
             after_call: Callable[[int], None] | None = None) -> dict[str, list[float]]:
     """Train `model` for the steps `calls` lists, from step `first` on, and return each block's loss and each
-    call's. `after_call(number)` runs after each call. The processor's blocks do not pause to tell their losses, so
-    there every block is a call."""
+    call's. `after_call(number)` runs after each call."""
     blocks: list[float] = []
     returned: list[float] = []
 
@@ -59,15 +64,8 @@ def trained(model: MultilayerGLE | DataParallelNetwork, settings: str, calls: Se
             blocks.append(pause.losses[0])
 
     for number, steps in enumerate(calls):
-        if model.device == "cpu":
-            length = SETTINGS[settings]["block"]
-            found = [model.train_blocks(*frames(start, length), **SETTINGS[settings])
-                     for start in range(first, first + steps, length)]
-            blocks.extend(found)
-            returned.append(sum(found) / len(found))
-        else:
-            inputs, targets = frames(first, steps)
-            returned.append(model.train_blocks(inputs, targets, before_step=seen, **SETTINGS[settings]))
+        inputs, targets = frames(first, steps)
+        returned.append(model.train_blocks(inputs, targets, before_step=seen, **SETTINGS[settings]))
         first += steps
         if after_call is not None:
             after_call(number)
