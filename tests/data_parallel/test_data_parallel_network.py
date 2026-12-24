@@ -22,6 +22,8 @@ from harness import TESTS, TIMEOUT, block_device, free_port, in_threads, launche
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
+    from elisa_learn import BlockPause
+
 WORKER = TESTS / "data_parallel" / "worker.py"
 DEVICE = block_device()
 # How far, relative to the loss, a block's loss may lie from the one process's: the sums are rounded otherwise.
