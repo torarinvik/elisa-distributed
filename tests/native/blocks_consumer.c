@@ -227,6 +227,18 @@ static int32_t trained(Part *part, const Case *given, uint32_t first, double *lo
     return trained_before(part, given, first, losses, eta, cancelled, NULL);
 }
 
+/* The same for the first STEPS steps, with the whole batch's inputs and only this process's targets. */
+static int32_t trained_on_own_targets(Part *part, const Case *given, double *losses) {
+    static float own[STEPS * BATCH * OUTPUTS];
+    const size_t row = part->plan.samples * OUTPUTS;
+    double mean = NAN;
+    for (size_t step = 0; step < STEPS; step++)
+        memcpy(own + step * row, targets + (step * BATCH + part->plan.first_sample) * OUTPUTS, row * sizeof *own);
+    return elisa_blocks_train(&part->device, part->layers, WORDS, &part->plan, &given->rule, &given->curvature, &part->progress, inputs,
+                              STEPS * BATCH * INPUTS, own, STEPS * row, losses, BLOCKS, &mean, NULL, &part->seat, message,
+                              sizeof message);
+}
+
 /* The network's weights and state, for the whole batch. */
 static float *collected(Part *part, size_t *size) {
     uint64_t counts[COUNTS];
@@ -285,6 +297,9 @@ static void learned_together(int device, const Case *given, uint32_t rank, uint3
     Part one = placed(device, given->moments, 0, 1, none, ring), part = placed(device, given->moments, rank, size, sockets, ring),
          other = placed(device, given->moments, rank, size, sockets, ring);
     REQUIRE(trained(&one, given, 0, whole, 0, NULL) == 0 && trained(&part, given, 0, shared, 0, NULL) == 0);
+    Part apart = placed(device, given->moments, rank, size, sockets, ring);
+    REQUIRE(trained_on_own_targets(&apart, given, again) == 0 && memcmp(shared, again, sizeof shared) == 0);
+    removed(&apart);
     for (int block = 0; block < BLOCKS; block++) REQUIRE(fabs(whole[block] - shared[block]) <= 1e-4 * whole[block]);
     REQUIRE(shared[BLOCKS - 1] != shared[0] && part.progress.steps == STEPS);
     REQUIRE(!given->curvature.trust || part.progress.accepted + part.progress.rejected == BLOCKS);

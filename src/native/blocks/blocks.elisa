@@ -17,7 +17,8 @@ batch. Pass the state to `elisa_gpu_create_compiled` or `elisa_learn_processor_c
 and fill in `device`.
 
 `train` takes the frames of the whole batch or of this process's samples alone,
-one step after another. `losses` receives each block's loss before its step,
+one step after another, and the inputs and targets each in its own way.
+`losses` receives each block's loss before its step,
 and `mean` the loss of the frames. With no room for losses a single process
 hands all of its blocks to the device at once, which is faster and possible
 for plain steps only. `progress` starts as zeroes but for the damping, is the
@@ -193,7 +194,6 @@ module BlockInterface:
         def refusal(share: BlockShares::Share, rule: ElisaBlockRule&, curvature: ElisaBlockCurvature&, plan: ElisaBlockPlan&, inputs: usize, targets: usize) -> i32 can[Memory.Allocate, Abort.Panic]:
             return Shape if not BlockSettings::planned(plan) or shaped(share, plan) != Success
             return Shape if not frames_fit(inputs, plan, share.layers[0].inputs) or not frames_fit(targets, plan, share.layers[share.layers.len - 1].outputs)
-            return Shape if undivided(inputs, plan, share.layers[0].inputs) != undivided(targets, plan, share.layers[share.layers.len - 1].outputs)
             return Setting if not BlockSettings::valid(rule, curvature)
             return Setting if curvature.kind != BlockCurvature.None and not BlockShares::curves(share)
             Success if keeps_moments(share.layers, rule) else Shape
@@ -204,8 +204,9 @@ module BlockInterface:
             return Shape if not BlockStates::valid(share.layers, share.samples, plan.state.usize())
             Shape if plan.samples != plan.batch and not BlockStates::divisible(share.layers) else Success
 
-        # This process's samples of every frame, where FRAMES hold the whole batch's.
+        # This process's samples of every frame, where FRAMES hold the whole batch's, and nothing where they are its own already.
         def own_part(frames: view[f32], plan: ElisaBlockPlan&, width: usize) -> darray[f32] can[Memory.Allocate, Abort.Panic]:
+            return [] if not undivided(frames.len, plan, width.u32())
             row = plan.batch.usize() * width
             [value for step in 0..<plan.steps.usize() for value in frames[step * row + plan.first_sample.usize() * width:step * row + (plan.first_sample + plan.samples).usize() * width]]
 
@@ -385,11 +386,9 @@ module BlockInterface:
                 refused = refusal(share, rule, curvature, plan, inputs.len, targets.len)
                 try begun(share, seat, plan, Shape if refused == Success and not losses_fit(losses.len, plan, curvature, seat.sockets.len.u64(), caller.watcher != null) else refused, words[:])
             rules = Rules{network: BlockSettings::network_rule(rule), block: BlockSettings::block_rule(plan, rule, curvature)}
-            if undivided(inputs.len, plan, share.layers[0].inputs):
-                own_inputs = own_part(inputs, plan, share.layers[0].inputs.usize())
-                own_targets = own_part(targets, plan, share.layers[share.layers.len - 1].outputs.usize())
-                return try trained(share, seat, plan, rules, progress, own_inputs[:], own_targets[:], losses, caller)
-            try trained(share, seat, plan, rules, progress, inputs, targets, losses, caller)
+            own_inputs = own_part(inputs, plan, share.layers[0].inputs.usize())
+            own_targets = own_part(targets, plan, share.layers[share.layers.len - 1].outputs.usize())
+            try trained(share, seat, plan, rules, progress, inputs if own_inputs.count == 0 else own_inputs[:], targets if own_targets.count == 0 else own_targets[:], losses, caller)
 
         def saved_by_all(share: BlockShares::Share, seat: BlockGroups::Seat, plan: ElisaBlockPlan&, progress: ElisaBlockProgress&, path: cstr) -> void error[SharedError] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic, Blocking.IO]:
             shares =

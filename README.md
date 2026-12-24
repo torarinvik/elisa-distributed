@@ -215,8 +215,9 @@ with ProcessGroup.from_environment() as group:
 
 `inputs` and `targets` hold frames of the whole batch, as
 `MultilayerGLE.train_blocks` takes them, and each process keeps its own
-samples; frames of this process's samples alone work too. The losses each
-call returns are the whole batch's, on every process.
+samples; frames of this process's samples alone work too, for the inputs,
+the targets or both. The losses each call returns are the whole batch's, on
+every process.
 
 The network learns as one trained on the whole batch in a single process:
 the tests train for 20 blocks, with plain steps, with Gauss-Newton steps

@@ -268,6 +268,43 @@ class ProcessorTest(unittest.TestCase):
         self.assertIsInstance(other, GroupError)
         self.assertRegex(str(other), r"ranks \[1\] train on the processor")
 
+    def test_frames_may_come_whole_or_as_a_process_s_own_in_any_form(self) -> None:
+        """The inputs and the targets each in their own way, and nothing but this process's samples is read of a list."""
+        given, port = scenario.frames(0, 10), free_port()
+
+        def one_buffer(frames: list[list[list[float]]]) -> memoryview[float]:
+            packed = array("f", [value for frame in frames for row in frame for value in row])
+            return memoryview(packed).cast("B").cast("f", (len(frames), len(frames[0]), len(frames[0][0])))
+
+        def run(rank: int) -> list[tuple[float, list[float]]]:
+            own = samples_of(scenario.BATCH, 2, rank)
+
+            def shared(frames: list[list[list[float]]]) -> list[list[list[float]]]:
+                return [frame[own.start:own.stop] for frame in frames]
+
+            def others_missing(frames: list[list[list[float]]]) -> list[list[Any]]:
+                return [[row if place in own else None for place, row in enumerate(frame)] for frame in frames]
+
+            def matrices(frames: list[list[list[float]]]) -> list[memoryview[float]]:
+                return [memoryview(one_buffer([frame]).tobytes()).cast("f", (len(frame), len(frame[0]))) for frame in frames]
+
+            forms: tuple[Callable[[list[list[list[float]]]], Any], ...] = (
+                list, shared, others_missing, matrices, one_buffer, lambda frames: one_buffer(shared(frames)))
+            found = []
+            with ProcessGroup(rank, 2, port=port, timeout=TIMEOUT) as group:
+                for place, form in enumerate(forms):
+                    for other in (form, forms[place - 1]):
+                        network = self.network(group)
+                        loss = network.train_blocks(form(given[0]), other(given[1]), **scenario.SETTINGS["momentum"])
+                        found.append((loss, [value for layer in network.state_dict()["layers"] for value in layer["weights"]]))
+            return found
+
+        for outcome in in_threads(2, run):
+            self.assertIsInstance(outcome, list)
+            self.assertEqual(len(outcome), 12)
+            for found in outcome:
+                self.assertEqual(found, outcome[0])
+
     def test_a_hook_sees_and_replaces_the_whole_batch_s_gradient_on_the_processor(self) -> None:
         """Half of every gradient at one rate moves the network as the whole at half the rate."""
         (inputs, targets), port = scenario.frames(0, 10), free_port()

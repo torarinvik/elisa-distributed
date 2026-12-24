@@ -262,7 +262,7 @@ class DataParallelNetwork:
                                      "`make blocks`")
         try:
             frames, wanted = self._frames(inputs, "inputs"), self._frames(targets, "targets")
-            if frames[1] == 0 or wanted[1:] != frames[1:]:
+            if frames[1] == 0 or wanted[1] != frames[1]:
                 raise ValueError("inputs and targets must hold the same number of frames, and at least one")
             how = self._shared.prepared(settings)
         except (TypeError, ValueError, OverflowError, RuntimeError, ImportError) as mistake:
@@ -277,21 +277,23 @@ class DataParallelNetwork:
         return mistake or TypeError("train_blocks was given settings that it does not know, or lacks some that it needs")
 
     def _frames(self, values: Frames, name: Literal["inputs", "targets"]
-                ) -> tuple[Packed, int, int]:
-        """`values` packed, how many frames they are and how many samples each has: the whole batch's or this
-        process's."""
+                ) -> tuple[Packed, int]:
+        """`values` packed and how many frames they are. Of single frames only this process's samples are packed. One
+        buffer with the whole batch's is lent as it is, and the library takes this process's from it."""
         layers = self._local._layers
         width = layers[0].inputs if name == "inputs" else layers[-1].outputs
         shape = getattr(values, "shape", None)
         if shape is None or len(shape) != 3:
             steps: list[Frame] = list(values)  # type: ignore[arg-type]  # numbers of a flat memoryview have no len()
             values, samples = steps, len(steps[0]) if steps else 0
+            if samples == self._batch:
+                values, samples = self._share(steps, name), len(self._samples)
         else:
             samples = shape[1]
         if samples not in (self._batch, len(self._samples)):
             raise ValueError(f"{name} holds frames of {samples} samples")
         packed = _sequence_buffer(values, samples, width, name, borrow=True)
-        return packed, len(packed) // (samples * width), samples
+        return packed, len(packed) // (samples * width)
 
     def evaluate(self, inputs: Frames, targets: Frames, **settings: Unpack[EvaluationSettings]) -> float:
         """The whole batch's loss with learning off, as `MultilayerGLE.evaluate` gives it."""
