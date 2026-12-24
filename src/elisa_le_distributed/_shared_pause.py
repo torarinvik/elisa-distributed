@@ -19,6 +19,7 @@ from ctypes import (
 from typing import TYPE_CHECKING, Final, cast
 
 from elisa_learn._gpu_training._pause import _KINDS, paused
+from elisa_learn._layers import _cpu_backend
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -40,6 +41,13 @@ class Watcher(Structure):
     _fields_ = [("context", c_void_p), ("paused", _PAUSED)]
 
 
+def _finite(values: array[float], name: str) -> memoryview[float]:
+    """The numbers, none of which may be infinite or not a number, since every process would learn from them."""
+    if not _cpu_backend().finite_fp32_bits(memoryview(values).cast("B").cast("I")):
+        raise ValueError(f"{name} must hold finite numbers")
+    return memoryview(values)
+
+
 class _Numbers:
     """The whole batch's numbers in the library's memory, read and replaced as a `BlockPause` does those of a device."""
 
@@ -53,13 +61,13 @@ class _Numbers:
         return array("f", self._gradient)
 
     def set_gradient(self, values: array[float], _network: int = 0) -> None:
-        self._gradient[:] = memoryview(values)
+        self._gradient[:] = _finite(values, "gradient")
 
     def calibration(self, _network: int = 0) -> array[float]:
         return array("f", self._calibration)
 
     def set_calibration(self, values: array[float], _network: int = 0) -> None:
-        self._calibration[:] = memoryview(values)
+        self._calibration[:] = _finite(values, "calibration")
 
     def block_memory(self) -> tuple[int, ...]:
         raise RuntimeError("the processes added up their gradients on the host; use gradient() and set_gradient()")

@@ -393,6 +393,27 @@ class ProcessorTest(unittest.TestCase):
             for one, other in zip(*outcome):
                 self.assertAlmostEqual(one, other, places=6)
 
+    def test_a_hook_cannot_put_what_is_no_number_in_place(self) -> None:
+        (inputs, targets), port = scenario.frames(0, 10), free_port()
+
+        def spoils(pause: BlockPause) -> None:
+            values = pause.gradient()
+            values[-1] = float("nan")
+            pause.set_gradient(values)
+
+        def run(rank: int) -> float:
+            with ProcessGroup(rank, 2, port=port, timeout=TIMEOUT) as group:
+                try:
+                    return self.network(group).train_blocks(inputs, targets, before_step=spoils if rank == 1 else None,
+                                                            **scenario.SETTINGS["momentum"])
+                finally:
+                    group.barrier()
+
+        other, own = in_threads(2, run)
+        self.assertIsInstance(own, ValueError)
+        self.assertIn("finite", str(own))
+        self.assertIsInstance(other, GroupError)
+
     def test_an_exception_of_a_hook_ends_the_call_of_all(self) -> None:
         (inputs, targets), port = scenario.frames(0, 10), free_port()
 
