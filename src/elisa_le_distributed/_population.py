@@ -9,8 +9,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, overload
 
 from elisa_learn import DeviceChunk, GLEPopulation, MultilayerGLE, PopulationFitting
-from elisa_learn._workflow import _fit_history
+from elisa_learn._callers import own_methods
+from elisa_learn._workflow import _FITTED_BY, _fit_history
 
+from ._group import COLLECTIVES, ProcessGroup
 from ._shards import shard_bounds
 from ._shared_fit import taken_together
 
@@ -22,7 +24,6 @@ if TYPE_CHECKING:
     from elisa_learn.networks._dense_network import Fitted
     from typing_extensions import Buffer, Self, Unpack
 
-    from ._group import ProcessGroup
     from ._types import (Checkpoint, EvaluationSettings, FilePath, FitSettings, LayerShape, NetworkOptions,
                          ObservedPlan, Packed, PopulationBlockSettings, PopulationFrames, PopulationMetrics,
                          PopulationSequences, PopulationStep, SequenceSettings, TrainingSettings)
@@ -264,7 +265,9 @@ class DistributedPopulation(PopulationFitting):
         """The history of every pass, taken in one native call on each process, or None where Python has to take
         them on all."""
         def prepared() -> Callable[..., Fitted[tuple[float, ...]]] | None:
-            if type(self) is not DistributedPopulation or not {"train", "evaluate"}.isdisjoint(vars(self)):
+            # What a caller has put in place of a method, here or in the group, is called pass by pass.
+            if (type(self) is not DistributedPopulation or not _FITTED_BY.isdisjoint(vars(self))
+                    or not isinstance(self._group, ProcessGroup) or own_methods(self._group, ProcessGroup, COLLECTIVES)):
                 return None
             own = self._own(lessons[0], "inputs"), self._own(lessons[1], "targets")
             held = (None if validation is None

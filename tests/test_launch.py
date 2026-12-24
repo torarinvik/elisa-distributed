@@ -114,6 +114,24 @@ class LaunchTest(unittest.TestCase):
             self.assertEqual(launcher.returncode, 2, options)
             self.assertIn("usage: launch --processes N", errors)
 
+    def test_a_program_that_calls_the_launcher_goes_on(self) -> None:
+        program = ("import sys; from elisa_le_distributed import launch; "
+                   "print(launch.main(['--processes', '2', '-c', 'import sys; sys.exit(3)']), launch.main(['--processes', '2', '-c', '']))")
+        finished = subprocess.run([sys.executable, "-c", program], env=environment(), capture_output=True, text=True,
+                                  timeout=TIMEOUT * 6)
+        self.assertEqual((finished.returncode, finished.stdout.split()), (0, ["3", "0"]), finished.stderr)
+
+    @unittest.skipIf(sys.platform == "win32", "Windows has no signals to pass on")
+    def test_a_program_that_calls_the_launcher_passes_a_request_to_stop_on(self) -> None:
+        program = ("from elisa_le_distributed import launch; "
+                   "print(launch.main(['--processes', '2', '-c', 'import time; print(1, flush=True); time.sleep(600)']))")
+        with subprocess.Popen([sys.executable, "-c", program], env=environment(), stdout=subprocess.PIPE, text=True) as caller:
+            assert caller.stdout is not None
+            self.assertEqual([caller.stdout.readline().strip() for _ in range(2)], ["1", "1"])
+            caller.terminate()
+            rest, _ = caller.communicate(timeout=TIMEOUT)
+        self.assertEqual((caller.returncode, rest.strip()), (0, str(128 + signal.SIGTERM)))
+
     @unittest.skipIf(sys.platform == "win32", "Windows has no signals to die from")
     def test_a_killed_process_counts_as_failed(self) -> None:
         finished = launched(2, "-c", "import os, time; time.sleep(600) if os.environ['RANK'] == '0' else os.kill(os.getpid(), 9)")

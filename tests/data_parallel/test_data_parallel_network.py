@@ -326,6 +326,40 @@ class ProcessorTest(unittest.TestCase):
                 self.network(group, device="rocm")
 
 
+class OwnMethodsTest(unittest.TestCase):
+    """What a caller puts in place of a method is called, or refused with what to do instead."""
+
+    def test_a_group_with_sums_of_its_own_is_refused(self) -> None:
+        class Summing(ProcessGroup):
+            def all_reduce_sum_into(self, *arguments: Any, **settings: Any) -> None:
+                super().all_reduce_sum_into(*arguments, **settings)
+
+        with Summing(0, 1, port=free_port()) as group, self.assertRaisesRegex(TypeError, "before_step"):
+            DataParallelNetwork.from_widths(scenario.BATCH, scenario.WIDTHS, group=group, seed=scenario.SEED)
+
+    def test_a_way_of_training_put_on_local_is_called_or_refused(self) -> None:
+        inputs, targets = scenario.frames(0, 8)
+        calls: list[int] = []
+        with ProcessGroup(0, 1, port=free_port()) as group:
+            for device in filter(None, ("cpu", DEVICE)):
+                network = DataParallelNetwork.from_widths(scenario.BATCH, scenario.WIDTHS, group=group, seed=scenario.SEED,
+                                                          device=device)
+                method = network.local.train_blocks
+
+                def counted(*lessons: Any, _method: Callable[..., float] = method, **settings: Any) -> float:
+                    calls.append(1)
+                    return _method(*lessons, **settings)
+
+                network.local.train_blocks = counted  # type: ignore[method-assign]
+                with self.subTest(device=device):
+                    if device == "cpu":
+                        with self.assertRaisesRegex(TypeError, "put it on the DataParallelNetwork"):
+                            network.train_blocks(inputs, targets, block=4, eta=.05, dt=.1, tau_m=.4, tau_r=.3)
+                    else:
+                        network.train_blocks(inputs, targets, block=4, eta=.05, dt=.1, tau_m=.4, tau_r=.3)
+                        self.assertTrue(calls)
+
+
 class SharingTest(unittest.TestCase):
     """How a network and its batch are shared, which needs no GPU."""
 

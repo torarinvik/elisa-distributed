@@ -8,6 +8,7 @@ import json
 import os
 import signal
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -16,6 +17,8 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 from elisa_learn import DenseGLE, MultilayerGLE
+
+from harness import free_port
 
 from elisa_le_distributed import (
     DistributedPopulation,
@@ -138,8 +141,38 @@ def diverging(group: ProcessGroup) -> dict[str, Any]:
     return {"messages": messages}
 
 
+def heeding(group: ProcessGroup) -> dict[str, Any]:
+    """How often fits call what a caller has put in place of a method, on the population and in its group, and how many
+    of them the library took."""
+    report, calls = {}, []
+    for name in ("train", "evaluate", "reset_state", "save", "state_dicts", "load_state_dicts"):
+        population = DistributedPopulation.from_widths(COUNT, BATCH, WIDTHS, group=group, seed=5)
+        method = getattr(population, name)
+
+        def called(*arguments: object, _name: str = name, _method: Callable[..., object] = method, **settings: object) -> object:
+            calls.append(_name)
+            return _method(*arguments, **settings)
+
+        setattr(population, name, called)
+        with tempfile.TemporaryDirectory() as folder:
+            _, natively = fitted(population, {"held": True, "restore_best": True}, epochs=2, checkpoint=Path(folder) / "kept")
+        report[name] = calls.count(name), natively
+
+    class Counting(ProcessGroup):
+        def all_gather_bytes(self, payload: bytes) -> list[bytes]:
+            calls.append("all_gather_bytes")
+            return super().all_gather_bytes(payload)
+
+    with Counting(0, 1, port=free_port()) as alone:
+        population = DistributedPopulation.from_widths(COUNT, BATCH, WIDTHS, group=alone, seed=5)
+        calls.clear()
+        _, natively = fitted(population, {}, epochs=2)
+        report["all_gather_bytes"] = calls.count("all_gather_bytes"), natively
+    return report
+
+
 if __name__ == "__main__":
     with ProcessGroup.from_environment(timeout=30) as members:
         case, folder = {"alike": alike, "mixed": mixed, "withdrawn": withdrawn, "different": different,
-                        "diverging": diverging}[sys.argv[1]], Path(sys.argv[2])
+                        "diverging": diverging, "heeding": heeding}[sys.argv[1]], Path(sys.argv[2])
         (folder / f"{members.rank}.json").write_text(json.dumps(case(members)))

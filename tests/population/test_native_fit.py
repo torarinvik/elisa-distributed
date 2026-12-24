@@ -58,6 +58,13 @@ class NativeFitTest(unittest.TestCase):
             self.assertEqual(report["error"], "GroupError")
             self.assertIn("different plans", report["message"])
 
+    def test_methods_of_the_callers_own_are_called(self) -> None:
+        for report in self.reports("heeding", 2):
+            for name, (calls, natively) in report.items():
+                with self.subTest(method=name):
+                    self.assertGreater(calls, 0)
+                    self.assertEqual(natively, 0)
+
     def test_divergence_is_reported_alike(self) -> None:
         for report in self.reports("diverging", 2):
             self.assertEqual(len(report["messages"]), 2)

@@ -39,6 +39,9 @@ _LENGTH: Final = struct.Struct("<Q")
 # the star's single round trip beats the ring's 2 × (size − 1) steps.
 RING_THRESHOLD: Final = 64 * 1024
 _SUM_METHODS: Final = ("auto", "star", "ring")
+# What a group does for its processes, which a caller may have a version of its own of.
+COLLECTIVES: Final = ("barrier", "broadcast_bytes", "gather_bytes", "all_gather_bytes", "all_reduce_sum", "all_reduce_sum_into",
+                      "broadcast_object", "gather_objects", "all_gather_objects")
 # The longest start of a Unix-domain socket's path the transport takes: room for the names it adds to it.
 _LONGEST_SOCKET_PREFIX: Final = 87
 # The numbers a sum adds, by their buffer format: the C type and the suffix of the transport's entry points.

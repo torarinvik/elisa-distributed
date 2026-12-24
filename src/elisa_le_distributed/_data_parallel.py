@@ -10,11 +10,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
 from elisa_learn import MultilayerGLE, available_devices
+from elisa_learn._callers import refuse_own
 from elisa_learn._layers import _sequence_buffer
 from elisa_learn._library_binding import Cancellation
 
 from . import _shared_blocks
-from ._group import GroupError
+from ._group import GroupError, ProcessGroup
 from ._shards import shard_bounds
 
 if TYPE_CHECKING:
@@ -24,7 +25,6 @@ if TYPE_CHECKING:
     from elisa_learn import BlockPause
     from typing_extensions import Self, TypeGuard, Unpack
 
-    from ._group import ProcessGroup
     from ._types import (BatchArray, BlockSettings, Checkpoint, EvaluationSettings, FilePath, Frame, Frames, LayerState,
                          NetworkOptions, Packed)
 
@@ -89,6 +89,14 @@ def _is_batch_array(values: Frames) -> TypeGuard[BatchArray]:
     return shape is not None and len(shape) == 3 and not isinstance(values, memoryview)
 
 
+def _asked_for_sums(group: ProcessGroup) -> ProcessGroup:
+    """`group`, unless it adds in a way of its own, which the library would not follow."""
+    refuse_own(group, ProcessGroup, ("all_reduce_sum_into",),
+               "a DataParallelNetwork adds gradients in the library, over the connections of a ProcessGroup, and "
+               "before_step sees and may replace each sum")
+    return group
+
+
 class DataParallelNetwork:
     """One `MultilayerGLE` that every process of a group trains together, each on its share of every batch.
 
@@ -122,7 +130,7 @@ class DataParallelNetwork:
         `device`, the network's own by default."""
         _shared_blocks.check_threads(threads)
         checkpoint = network.state_dict()
-        self._group, self._batch = group, checkpoint["layers"][0]["batch"]
+        self._group, self._batch = _asked_for_sums(group), checkpoint["layers"][0]["batch"]
         self._samples = samples_of(self._batch, group.size, group.rank)
         fingerprints = group.all_gather_objects(_fingerprint(checkpoint))
         differing = [rank for rank, fingerprint in enumerate(fingerprints) if fingerprint != fingerprints[0]]
@@ -215,8 +223,10 @@ class DataParallelNetwork:
                 raise TypeError(f"{name} is set by the DataParallelNetwork from this process's share of the batch")
         if before_step is not None and not callable(before_step):
             raise TypeError("before_step must be a function that takes a BlockPause")
-        # One process alone on a GPU pauses in Elisa Learn, where a hook also reaches the device's memory.
-        by_itself = before_step is not None and self._group.size == 1 and self.device != "cpu"
+        # One process alone on a GPU pauses in Elisa Learn, where a hook also reaches the device's memory. A way of
+        # training that a caller has given `local` is asked for each block.
+        by_itself = self.device != "cpu" and (before_step is not None and self._group.size == 1
+                                              or "train_blocks" in vars(self._local))
         prepared, mistake = (None, None) if by_itself else self._prepared(inputs, targets, settings)
         way = (_shared_blocks.LIBRARY if prepared is not None
                else _shared_blocks.UNABLE if self.device == "cpu" else _shared_blocks.PYTHON)
@@ -244,6 +254,9 @@ class DataParallelNetwork:
                   ) -> tuple[Prepared | None, Exception | None]:
         """What the library takes for a call, or None, and the mistake that kept this process from it, or None. What
         the library takes is how, both kinds of frames and the number of steps."""
+        if "train_blocks" in vars(self._local):
+            return None, TypeError("on the processor the library trains the network and would not call the train_blocks "
+                                   "that was put on `local`: put it on the DataParallelNetwork instead")
         if not _shared_blocks.available():
             return None, ImportError("training on the processor needs the library of shared blocks: build it with "
                                      "`make blocks`")
