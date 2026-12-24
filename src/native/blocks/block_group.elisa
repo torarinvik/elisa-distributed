@@ -49,14 +49,13 @@ module BlockGroups:
 
         # How many numbers `Scales.scratch` holds where a block has COUNT to add up.
         def scratch_for(seat: Seat, count: usize) -> usize:
-            return (count + seat.sockets.len - 1) / seat.sockets.len if rounds(count)
-            count if seat.rank == 0 or rounds(count) else 0
+            SumRoutes::room(SumRoute.Quickest, seat.rank, seat.sockets.len.u32(), count, size_of(f64))
 
         # Put the sums of all processes in place of this one's numbers, and the mean of their losses in place of its loss. Every
         # process gives as many of them. False where the group is lost.
         def combined(seat: Seat, scales: Scales, gradient: mutable view[f32], calibration: mutable view[f32], loss: mutable view[f64]) -> bool can[Unsafe.PointerCast, Abort.Panic]:
             count = gradient.len + 2 * (calibration.len / 3) + 1
-            Group::exchange_block(seat.rank, seat.sockets, seat.ring, seat.timeout, 1 if rounds(count) else 0, scales.samples, scales.batch, gradient, calibration, loss, scales.sums[0:count], scales.scratch[0:scratch_for(seat, count)], seat.message) != 0
+            Group::exchange_block(seat.rank, seat.sockets, seat.ring, seat.timeout, 1 if SumRoutes::taken(SumRoute.Quickest, count.u64() * size_of(f64).u64()) == SumRoute.Ring else 0, scales.samples, scales.batch, gradient, calibration, loss, scales.sums[0:count], scales.scratch[0:scratch_for(seat, count)], seat.message) != 0
 
         # The worst verdict of any process.
         def verdict_of(seat: Seat, own: Verdict) -> Verdict can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
@@ -121,12 +120,7 @@ module BlockGroups:
             raise SharedError.Parted if verdict_of(seat, own) != Verdict.Fine
 
     private:
-        # From this many bytes on a sum goes round the ring rather than through rank 0.
-        const RingBytes: usize = 65536
         const Introduction: usize = 7
-
-        def rounds(count: usize) -> bool:
-            count * 8 >= RingBytes
 
         def refused(seat: Seat, text: sview) -> SharedError:
             _ = Messages::refusal(seat.message, text)

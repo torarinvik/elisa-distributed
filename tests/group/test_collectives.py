@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, TypeVar
 import unittest
 
 from elisa_le_distributed import GroupError, ProcessGroup
-from elisa_le_distributed._group import RING_THRESHOLD
+from group.test_ring import RING_BYTES
 from harness import TIMEOUT, free_port, in_threads
 
 if TYPE_CHECKING:
@@ -43,7 +43,7 @@ class CollectivesTest(unittest.TestCase):
     def test_block_exchange_weights_means_and_preserves_calibration_ownership(self) -> None:
         def exchange(group: ProcessGroup) -> float:
             share = 3 - group.rank
-            for width in (1, RING_THRESHOLD // 8):
+            for width in (1, RING_BYTES // 8):
                 gradient = array("f", [1 + group.rank]) * width
                 calibration = array("f", [1, 2, 3, 0, 1, 0.25])
                 loss = group._exchange_block(share, 5, gradient, calibration, 1 + group.rank)
@@ -59,7 +59,7 @@ class CollectivesTest(unittest.TestCase):
     def test_block_workspace_reuses_only_the_active_prefix_and_closes(self) -> None:
         def exchange(group: ProcessGroup) -> None:
             empty = array("f")
-            width = RING_THRESHOLD // 8
+            width = RING_BYTES // 8
             gradient = array("f", [group.rank + 1]) * width
             group._exchange_block(1, 2, gradient, empty, 1.0)
             sums, scratch = group._block_sums, group._block_scratch

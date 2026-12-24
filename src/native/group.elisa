@@ -31,6 +31,7 @@ include "./rendezvous.elisa"
 include "std:effects.elisa"
 include "./hub.elisa"
 include "./collectives.elisa"
+include "./sums.elisa"
 include "./training.elisa"
 
 module Group:
@@ -154,6 +155,15 @@ module Group:
                 value: SUCCEEDED
                 error fault: Messages::failure(message, fault)
 
+        """
+        Replaces each of `values` by its sum over every process, by `route`, the
+        same bits on every process. Every process asks for the same route, and
+        lends `room` for as many values as `SumRoutes::room` says.
+        """
+        def sum[Element](rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, route: SumRoute, values: mutable view[Element], room: mutable view[Element], message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
+            return ring_sum[Element](rank, sockets, ring, timeout, values, room, message) if SumRoutes::taken(route, Memory::bytes_of[Element](values).u64()) == SumRoute.Ring
+            star_sum[Element](rank, sockets, values, room, message)
+
         # Each left subtree receives one factor from its right subtree.
         # Root edges use the star. Other edges form disjoint leftward
         # paths on the ring, with retired ranks forwarding the message.
@@ -189,12 +199,28 @@ module Group:
         def ring_sum_f64(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, values: mutable view[f64], scratch: mutable view[f64], message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
             ring_sum[f64](rank, sockets, ring, timeout, values, scratch, message)
 
+        def sum_f32(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, route: u32, values: mutable view[f32], room: mutable view[f32], message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
+            return Messages::refusal(message, NO_ROUTE) if not known(route)
+            sum[f32](rank, sockets, ring, timeout, route.SumRoute(), values, room, message)
+
+        def sum_f64(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, route: u32, values: mutable view[f64], room: mutable view[f64], message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
+            return Messages::refusal(message, NO_ROUTE) if not known(route)
+            sum[f64](rank, sockets, ring, timeout, route.SumRoute(), values, room, message)
+
+        # The number of the route that a sum of so many BYTES takes, or nought where ROUTE is none.
+        def sum_route(route: u32, bytes: u64) -> u32:
+            SumRoutes::taken(route.SumRoute(), bytes).u32() if known(route) else 0
+
+        # What `SumRoutes::room` says, or nought where ROUTE is none or RANK is not in a group of SIZE.
+        def sum_room(route: u32, rank: u32, size: u32, count: usize, width: usize) -> usize:
+            SumRoutes::room(route.SumRoute(), rank, size, count, width) if known(route) and rank < size else 0
+
         # One collective per training pause, round the ring unless `use_ring` is nought. Both routes use the same FP64 wire format.
         def exchange_block(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, use_ring: u32, share: usize, batch: usize, gradient: mutable view[f32], calibration: mutable view[f32], loss: mutable view[f64], sums: mutable view[f64], scratch: mutable view[f64], message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
             return Messages::refusal(message, "invalid training shard") if share == 0 or share > batch
             return Messages::refusal(message, "invalid training block") if calibration.len % 3 != 0 or loss.len != 1
             return Messages::refusal(message, "invalid training workspace") if sums.len <= gradient.len or sums.len - gradient.len - 1 != 2 * (calibration.len / 3)
-            can Training::Reduction with BlockSum(rank, sockets, ring, timeout, use_ring != 0, scratch, message):
+            can Training::Reduction with BlockSum(rank, sockets, ring, timeout, SumRoute.Star if use_ring == 0 else SumRoute.Ring, scratch, message):
                 return Training::exchange(share, batch, rank == 0, gradient, calibration, loss, sums)
 
         # The version of the C interface, which every library that holds the transport shares. It grows when a function or a structure changes, and not when one is added.
@@ -293,15 +319,17 @@ module Group:
         const LOOKUP_SECONDS: u32 = 5
         # The pause between two lookups of a name nobody knows yet.
         const LOOKUP_MICROSECONDS: u64 = 500000
+        const NO_ROUTE: sview = "the route of a sum must be 0 for the quickest, 1 for the star or 2 for the ring"
         const NOT_CONNECTED: sview = "the group is not connected, or has been closed"
         const LENGTHS_MISFIT: sview = "lengths must hold one length per process, this process's own the length of its bytes, and the gathered bytes must have room for all of them"
 
-        handler static BlockSum(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, use_ring: bool, scratch: mutable view[f64], message: mutable view[u8]) for Training::Reduction:
+        handler static BlockSum(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, route: SumRoute, scratch: mutable view[f64], message: mutable view[u8]) for Training::Reduction:
             def sum(values: mutable view[f64]) -> i32:
-                if use_ring:
-                    ring_sum[f64](rank, sockets, ring, timeout, values, scratch, message) can Unsafe.PointerCast
-                else:
-                    star_sum[f64](rank, sockets, values, scratch, message) can Unsafe.PointerCast
+                Group::sum[f64](rank, sockets, ring, timeout, route, values, scratch, message) can Unsafe.PointerCast
+
+        # Whether a caller's number names a route.
+        def known(route: u32) -> bool:
+            route <= SumRoute.Ring.u32()
 
         # Checks on the star that every process sums as many values, then sums them round the ring.
         def summed_round_ring[Element](group: Collectives::Group, links: Ring::Links, values: mutable view[Element], scratch: mutable view[Element]) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
@@ -340,6 +368,10 @@ export fn elisa_group_star_sum_f32(rank: u32, sockets: view[i32], values: mutabl
 export fn elisa_group_star_sum_f64(rank: u32, sockets: view[i32], values: mutable view[f64], arrivals: mutable view[f64], message: mutable view[u8]) -> i32 = Group::star_sum_f64
 export fn elisa_group_ring_sum_f32(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, values: mutable view[f32], scratch: mutable view[f32], message: mutable view[u8]) -> i32 = Group::ring_sum_f32
 export fn elisa_group_ring_sum_f64(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, values: mutable view[f64], scratch: mutable view[f64], message: mutable view[u8]) -> i32 = Group::ring_sum_f64
+export fn elisa_group_sum_route(route: u32, bytes: u64) -> u32 = Group::sum_route
+export fn elisa_group_sum_room(route: u32, rank: u32, size: u32, count: usize, width: usize) -> usize = Group::sum_room
+export fn elisa_group_sum_f32(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, route: u32, values: mutable view[f32], room: mutable view[f32], message: mutable view[u8]) -> i32 = Group::sum_f32
+export fn elisa_group_sum_f64(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, route: u32, values: mutable view[f64], room: mutable view[f64], message: mutable view[u8]) -> i32 = Group::sum_f64
 export fn elisa_group_exchange_block(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, use_ring: u32, share: usize, batch: usize, gradient: mutable view[f32], calibration: mutable view[f32], loss: mutable view[f64], sums: mutable view[f64], scratch: mutable view[f64], message: mutable view[u8]) -> i32 = Group::exchange_block
 export fn elisa_group_tree(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, stride: u32, local: view[f64], incoming: mutable view[f64], message: mutable view[u8]) -> i32 = Group::tree
 export fn elisa_group_pair(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, local: view[f64], incoming: mutable view[f64], message: mutable view[u8]) -> i32 = Group::pair

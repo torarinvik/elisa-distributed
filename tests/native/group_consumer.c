@@ -33,6 +33,22 @@ static void member(uint32_t rank, uint16_t port, const char *prefix) {
     REQUIRE(all[0] == 10 && all[1] == 11 && all[2] == 12);
     REQUIRE(elisa_group_star_sum_f64(rank, sockets, MEMBERS, values, 2, arrivals, rank == 0 ? 2 : 0, message, sizeof message));
     REQUIRE(values[0] == 6.0 && values[1] == 1.5);
+    /* The library picks the route by the bytes, and says how many values each process lends. */
+    REQUIRE(elisa_group_sum_route(0, 65535) == 1 && elisa_group_sum_route(0, 65536) == 2 && elisa_group_sum_route(3, 1) == 0);
+    for (uint32_t route = 0; route < 3; route++) {
+        static double many[8192], lent[8192];
+        for (size_t count = 5; count <= 8192; count += 8187) {
+            size_t room = elisa_group_sum_room(route, rank, MEMBERS, count, sizeof *many);
+            int by_ring = route == 2 || (route == 0 && count == 8192);
+            REQUIRE(room == (by_ring ? (count + 2) / 3 : rank == 0 ? count : 0));
+            for (size_t index = 0; index < count; index++) many[index] = (double)index * (rank + 1);
+            REQUIRE(elisa_group_sum_f64(rank, sockets, MEMBERS, ring, 2, 20, route, many, count, lent, room, message, sizeof message));
+            for (size_t index = 0; index < count; index++) REQUIRE(many[index] == 6.0 * (double)index);
+        }
+    }
+    REQUIRE(elisa_group_sum_room(1, 3, 3, 5, 8) == 0);
+    REQUIRE(!elisa_group_sum_f64(rank, sockets, MEMBERS, ring, 2, 20, 3, values, 2, arrivals, 2, message, sizeof message) &&
+            strstr((char *)message, "route") != NULL);
     REQUIRE(elisa_group_tree(rank, sockets, MEMBERS, ring, 2, 20, 2, local, 2, incoming, 2, message, sizeof message));
     REQUIRE(rank != 0 || (incoming[0] == 2.0 && incoming[1] == 7.0));
     /* A refused call says why and leaves the group usable. */

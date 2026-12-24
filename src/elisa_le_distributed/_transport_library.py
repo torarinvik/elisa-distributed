@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import sys
-from ctypes import CDLL, c_int, c_size_t, c_uint16, c_uint32, c_void_p
+from ctypes import CDLL, c_int, c_size_t, c_uint16, c_uint32, c_uint64, c_void_p
 from pathlib import Path
 from threading import Lock
 from typing import Final
@@ -67,14 +67,16 @@ def _declared(native: CDLL) -> CDLL:
     native.elisa_group_broadcast.argtypes = [c_uint32, *VIEW, c_uint32, *VIEW, *VIEW]
     for name in ("elisa_group_gather", "elisa_group_all_gather"):
         getattr(native, name).argtypes = [c_uint32, *VIEW, c_uint32, *VIEW, *VIEW, *VIEW, *VIEW]
-    for name in ("elisa_group_star_sum_f32", "elisa_group_star_sum_f64"):
-        getattr(native, name).argtypes = [c_uint32, *VIEW, *VIEW, *VIEW, *VIEW]
+    native.elisa_group_sum_route.argtypes = [c_uint32, c_uint64]
+    native.elisa_group_sum_route.restype = c_uint32
+    native.elisa_group_sum_room.argtypes = [c_uint32, c_uint32, c_uint32, c_size_t, c_size_t]
+    native.elisa_group_sum_room.restype = c_size_t
     native.elisa_group_tree.argtypes = [c_uint32, *VIEW, *VIEW, c_uint32, c_uint32, *VIEW, *VIEW, *VIEW]
-    for name in ("elisa_group_ring_sum_f32", "elisa_group_ring_sum_f64", "elisa_group_pair"):
-        getattr(native, name).argtypes = [c_uint32, *VIEW, *VIEW, c_uint32, *VIEW, *VIEW, *VIEW]
+    native.elisa_group_pair.argtypes = [c_uint32, *VIEW, *VIEW, c_uint32, *VIEW, *VIEW, *VIEW]
+    for name in ("elisa_group_sum_f32", "elisa_group_sum_f64"):
+        getattr(native, name).argtypes = [c_uint32, *VIEW, *VIEW, c_uint32, c_uint32, *VIEW, *VIEW, *VIEW]
     for name in ("elisa_group_join", "elisa_group_barrier", "elisa_group_broadcast", "elisa_group_gather", "elisa_group_all_gather",
-                 "elisa_group_star_sum_f32", "elisa_group_star_sum_f64",
-                 "elisa_group_ring_sum_f32", "elisa_group_ring_sum_f64", "elisa_group_pair", "elisa_group_tree"):
+                 "elisa_group_sum_f32", "elisa_group_sum_f64", "elisa_group_pair", "elisa_group_tree"):
         getattr(native, name).restype = c_int
     return native
 

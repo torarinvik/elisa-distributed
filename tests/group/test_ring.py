@@ -6,13 +6,14 @@ from typing import TYPE_CHECKING, Literal
 import unittest
 
 from elisa_le_distributed import GroupError, ProcessGroup
-from elisa_le_distributed._group import RING_THRESHOLD
 from harness import TIMEOUT, free_port, in_threads
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
 
 Method = Literal["auto", "star", "ring"]
+# The bytes from which "auto" takes the ring.
+RING_BYTES = 64 * 1024
 METHODS: tuple[Method, ...] = ("auto", "star", "ring")
 
 
@@ -81,7 +82,7 @@ class RingSumTest(unittest.TestCase):
         def values_of(length: int) -> Callable[[int], list[float]]:
             return lambda rank: [1e16 if rank == 0 else 1.0] * length
 
-        for length, route in ((3, "star"), (RING_THRESHOLD // 8, "ring")):
+        for length, route in ((3, "star"), (RING_BYTES // 8 - 1, "star"), (RING_BYTES // 8, "ring")):
             with self.subTest(length=length):
                 results = {method: bits(self.summed(3, values_of(length), method=method)[0][0])
                            for method in METHODS}

@@ -363,6 +363,8 @@ the interface as a pointer and a length.
 | `elisa_group_broadcast` | Broadcast bytes from a root. |
 | `elisa_group_gather` | Gather bytes on rank 0, waiting at most `timeout` seconds at a time for any part. |
 | `elisa_group_all_gather` | Gather bytes on every process, with the same timeout. |
+| `elisa_group_sum_f32`, `_f64` | Sum by a route: 0 for whichever suits the number of bytes, 1 for the star, 2 for the ring. Every process asks for the same one. |
+| `elisa_group_sum_room`, `elisa_group_sum_route` | How many values a process lends such a sum to receive others' into, and which route a number of bytes takes. |
 | `elisa_group_star_sum_f32`, `_f64` | Sum through the star; rank 0 also lends a buffer for what arrives. |
 | `elisa_group_ring_sum_f32`, `_f64` | Sum round the ring; every process lends a buffer for one chunk. |
 
@@ -379,6 +381,7 @@ further ones as shared libraries.
 | `rendezvous.elisa` | How a group forms: greetings, checks, and the ring's links. |
 | `collectives.elisa` | Barrier, broadcast, gather, all-gather and the star's sum, and the check before a ring sum. |
 | `ring.elisa` | The ring's sum. |
+| `sums.elisa` | Which of the two routes a sum takes, and what a process lends it. |
 | `hub.elisa` | Rank 0 receiving from every other process at once. |
 | `wire.elisa` | The message header, greetings, and sending and receiving whole messages. |
 | `exchange.elisa` | Sending to one process while receiving from another. |

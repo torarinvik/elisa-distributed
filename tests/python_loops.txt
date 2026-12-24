@@ -2,8 +2,8 @@
 17 78 src/elisa_le_distributed/_data_parallel.py
 1 13 src/elisa_le_distributed/_environment.py
 7 21 src/elisa_le_distributed/_group.py
-19 53 src/elisa_le_distributed/_population.py
+17 43 src/elisa_le_distributed/_population.py
 1 15 src/elisa_le_distributed/_ridge_library.py
-4 57 src/elisa_le_distributed/_shared_blocks.py
-4 20 src/elisa_le_distributed/_transport_library.py
-5 94 src/elisa_le_distributed/ridge.py
+3 37 src/elisa_le_distributed/_shared_blocks.py
+3 23 src/elisa_le_distributed/_transport_library.py
+5 55 src/elisa_le_distributed/ridge.py

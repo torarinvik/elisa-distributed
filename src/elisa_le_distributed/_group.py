@@ -35,10 +35,8 @@ _MESSAGE_BYTES: Final = 1024
 DEFAULT_TIMEOUT: Final = 1800.0
 # How a length crosses between processes: eight bytes, little-endian.
 _LENGTH: Final = struct.Struct("<Q")
-# From this many bytes on, `all_reduce_sum_into` passes a sum round the ring rather than through rank 0: below it,
-# the star's single round trip beats the ring's 2 × (size − 1) steps.
-RING_THRESHOLD: Final = 64 * 1024
-_SUM_METHODS: Final = ("auto", "star", "ring")
+# The library's numbers for the routes of a sum.
+_SUM_ROUTES: Final = {"auto": 0, "star": 1, "ring": 2}
 # What a group does for its processes, which a caller may have a version of its own of.
 COLLECTIVES: Final = ("barrier", "broadcast_bytes", "gather_bytes", "all_gather_bytes", "all_reduce_sum", "all_reduce_sum_into",
                       "broadcast_object", "gather_objects", "all_gather_objects")
@@ -261,13 +259,13 @@ class ProcessGroup:
         0 moves every byte. "ring" passes the numbers round the ring in
         2 × (size − 1) steps that each move 1/size of them, so each process
         moves about twice the buffer, however many processes there are.
-        "auto", the default, takes the ring from RING_THRESHOLD bytes on.
+        "auto", the default, takes the ring from 64 KiB on.
         Each route adds every number in a fixed order, so runs of a group of
         the same size give the same bits; the two orders differ, so the two
         routes may differ in the last bits.
         """
-        if method not in _SUM_METHODS:
-            raise ValueError(f"method must be one of {', '.join(_SUM_METHODS)}, not {method!r}")
+        if method not in _SUM_ROUTES:
+            raise ValueError(f"method must be one of {', '.join(_SUM_ROUTES)}, not {method!r}")
         view = memoryview(buffer)
         kind = view.format.lstrip("@=<")
         if kind not in _NUMBERS or view.readonly or not view.c_contiguous:
@@ -278,21 +276,17 @@ class ProcessGroup:
         number, suffix = _NUMBERS[kind]
         count = view.nbytes // view.itemsize
         values = (number * count).from_buffer(view) if count else None
-        if method == "ring" or (method == "auto" and view.nbytes >= RING_THRESHOLD):
-            scratch = (number * -(-count // self._size))() if count else None
-            self._called(f"elisa_group_ring_sum_{suffix}", self._ring, 2, self._timeout, *_view(values),
-                         *_view(scratch))
-        else:
-            arrivals = (number * count)() if count and self.is_root else None
-            self._called(f"elisa_group_star_sum_{suffix}", *_view(values), *_view(arrivals))
+        route = _SUM_ROUTES[method]
+        room = (number * transport().elisa_group_sum_room(route, self._rank, self._size, count, view.itemsize))()
+        self._called(f"elisa_group_sum_{suffix}", self._ring, 2, self._timeout, route, *_view(values), *_view(room))
         return buffer
 
     def _exchange_block(self, share: int, batch: int, gradient: array[float], calibration: array[float], loss: float
                         ) -> float:
         """Lend a paused block and contiguous FP64 workspace for one native reduction."""
         count = len(gradient) + 2 * (len(calibration) // 3) + 1
-        use_ring = count * 8 >= RING_THRESHOLD
-        room = -(-count // self._size) if use_ring else count if self.is_root else 0
+        use_ring = transport().elisa_group_sum_route(_SUM_ROUTES["auto"], 8 * count) == _SUM_ROUTES["ring"]
+        room = transport().elisa_group_sum_room(_SUM_ROUTES["auto"], self._rank, self._size, count, 8)
         gradients = (c_float * len(gradient)).from_buffer(gradient)
         statistics = (c_float * len(calibration)).from_buffer(calibration)
         with self._lock:

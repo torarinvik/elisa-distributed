@@ -1,0 +1,31 @@
+"""
+The two routes by which the processes of a group add up their values. The star
+sums them on rank 0 and sends the totals back, one round trip in which rank 0
+moves every byte. The ring passes them round all processes, which each move the
+same share. The routes add in different orders, so all processes of a group must
+take the same one, and they do when they ask here with the same number of bytes.
+"""
+
+# How a sum travels between processes.
+const enum SumRoute of u32:
+    # Whichever of the two suits the number of bytes.
+    Quickest = 0
+    Star = 1
+    Ring = 2
+
+module SumRoutes:
+    public:
+        # From this many bytes on, the star's single round trip no longer makes up for every byte passing through rank 0.
+        const RingBytes: u64 = 65536
+
+        # The route that a sum of so many BYTES takes where the caller asks for ROUTE.
+        def taken(route: SumRoute, bytes: u64) -> SumRoute:
+            return route if route != SumRoute.Quickest
+            SumRoute.Ring if bytes >= RingBytes else SumRoute.Star
+
+        # How many values the process of RANK lends a sum of COUNT values, of WIDTH bytes each, to receive others' into: one chunk on
+        # the ring, all of them on rank 0 of the star, and none elsewhere.
+        def room(route: SumRoute, rank: u32, size: u32, count: usize, width: usize) -> usize:
+            requires rank < size
+            return Ring::chunk_room(count, size) if taken(route, count.u64() * width.u64()) == SumRoute.Ring
+            count if rank == 0 else 0
