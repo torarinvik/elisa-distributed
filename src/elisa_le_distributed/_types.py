@@ -101,6 +101,7 @@ class _Alignment(_Descent, total=False):
     pal_decay: float | None
     pal_seed: SupportsIndex
     threads: SupportsIndex | None
+    timed: bool
 
 
 class TrainingSettings(_Alignment):

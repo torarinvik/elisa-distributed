@@ -150,7 +150,8 @@ class DistributedPopulation(PopulationFitting):
 
     @property
     def device_metrics(self) -> PopulationMetrics | None:
-        """This process's GPU time and device memory for its last chunk, or None on the CPU."""
+        """This process's GPU time for its last chunk or fit, each phase's where the call was `timed`, and its device memory, or None
+        on the CPU."""
         return self._local.device_metrics
 
     def train(self, inputs: PopulationFrames | DeviceChunk, targets: PopulationFrames | DeviceChunk,
