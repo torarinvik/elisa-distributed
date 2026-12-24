@@ -21,8 +21,8 @@ module SharedNetworks:
     public:
         # Take a pass over the lessons at each of their rates, as `HostBlocks::trained` does. LOSSES receives the mean loss of each
         # pass over the whole batch. All stop before the next block once CANCELLED is set on any process, and keep the blocks before
-        # it. After any other error the network is not usable on any process.
-        def on_processor(learner: BlockLearner, place: SharedPlace, network_rule: NetworkRule, rule: BlockRule, lessons: BlockLessons, losses: mutable view[f64], cancelled: u32&?) -> void error[SharedError] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+        # it. After any other error the network is not usable on any process. Whoever watches the blocks sees them as `AddingUp` says.
+        def on_processor(learner: BlockLearner, place: SharedPlace, network_rule: NetworkRule, rule: BlockRule, lessons: BlockLessons, losses: mutable view[f64], cancelled: u32&?) -> void error[SharedError] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic, BlockPauses]:
             shared = BlockRule{..rule, samples: place.samples}
             try met(place, learner.network, network_rule, shared, lessons)
             room: mutable SharedRoom = SharedTraining::room(place.seat, learner.network.counts, shared)
@@ -32,7 +32,7 @@ module SharedNetworks:
                 error reason: raise SharedTraining::failed(run, reason)
 
         # The same for a network's copy on a GPU, as `DeviceNetworks::trained` does it.
-        def on_device(held: mutable DeviceNetwork&, place: SharedPlace, network_rule: NetworkRule, rule: BlockRule, lessons: BlockLessons, losses: mutable view[f64], message: mutable view[u8], cancelled: u32&?) -> void error[SharedError] can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+        def on_device(held: mutable DeviceNetwork&, place: SharedPlace, network_rule: NetworkRule, rule: BlockRule, lessons: BlockLessons, losses: mutable view[f64], message: mutable view[u8], cancelled: u32&?) -> void error[SharedError] can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic, BlockPauses]:
             network =
                 catch NetworkHandles::current(held.network):
                     owned: DenseNetworks::views(owned)
@@ -46,12 +46,12 @@ module SharedNetworks:
                 error reason: raise SharedTraining::failed(run, reason)
 
     private:
-        def taught_here(run: SharedRun, learner: BlockLearner, network_rule: NetworkRule, rule: BlockRule, lessons: BlockLessons, losses: mutable view[f64], cancelled: u32&?) -> void error[BlockError] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+        def taught_here(run: SharedRun, learner: BlockLearner, network_rule: NetworkRule, rule: BlockRule, lessons: BlockLessons, losses: mutable view[f64], cancelled: u32&?) -> void error[BlockError] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic, BlockPauses]:
             can Cancellation with Agreeing(run, cancelled):
                 can BlockPauses with AddingUp(run):
                     try HostBlocks::trained(learner, network_rule, rule, lessons, losses)
 
-        def taught_there(run: SharedRun, held: mutable DeviceNetwork&, network_rule: NetworkRule, rule: BlockRule, lessons: BlockLessons, losses: mutable view[f64], message: mutable view[u8], cancelled: u32&?) -> void error[BlockError] can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+        def taught_there(run: SharedRun, held: mutable DeviceNetwork&, network_rule: NetworkRule, rule: BlockRule, lessons: BlockLessons, losses: mutable view[f64], message: mutable view[u8], cancelled: u32&?) -> void error[BlockError] can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic, BlockPauses]:
             can Cancellation with Agreeing(run, cancelled):
                 can BlockPauses with AddingUp(run):
                     try DeviceNetworks::trained(held, network_rule, rule, lessons, losses, message)

@@ -188,10 +188,9 @@ copies of the network would drift apart.
 `make blocks CORE=../elisa-learn` builds the library, written in Elisa, that
 takes all blocks of a call on each process. The processor needs it. On a GPU
 it gives the same bits as when Python runs the blocks one by one. Python still
-does so there where a process passes `before_step`, where any process lacks the
-library, and where the GPU does not keep a Gauss-Newton step's matrices, as with
-a `damping_floor` below 0.001. The processor refuses `before_step` and half
-precision, and takes any `damping_floor`.
+does so there where any process lacks the library, and where the GPU does not
+keep a Gauss-Newton step's matrices, as with a `damping_floor` below 0.001. The
+processor refuses half precision, and takes any `damping_floor`.
 
 The training itself is Elisa Learn's. Where it pauses after a pass of a block, a
 static handler reduces gradients, calibration
@@ -199,7 +198,10 @@ statistics and loss together in FP64 over the same star or ring as a regular
 sum. Every rank fits gains from the
 rounded statistics. Only rank 0 carries the sums into the next block,
 so earlier samples count once. Replay exchanges just the loss. The
-optional `before_step` hook runs after the exchange.
+optional `before_step` hook runs after the exchange, on every kind of device. A
+program in Elisa watches its blocks there by a handler of `BlockPauses` around
+`SharedNetworks::on_processor` or `on_device`, and one in C calls
+`elisa_blocks_train_watched`.
 
 ```python
 from elisa_le_distributed import DataParallelNetwork, ProcessGroup

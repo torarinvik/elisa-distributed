@@ -184,19 +184,47 @@ static void removed(Part *part) {
         elisa_learn_processor_destroy(part->device.trainer);
 }
 
-/* Train on STEPS steps from FIRST on, and leave each block's loss in LOSSES. */
-static int32_t trained(Part *part, const Case *given, uint32_t first, double *losses, double eta, uint32_t *cancelled) {
+/* What a caller saw of its blocks, by kind, and how it has a hand in them: it multiplies every gradient, and gives up at a block. */
+typedef struct {
+    uint64_t seen[3], gives_up_at;
+    float share;
+} Watch;
+
+static int32_t looked(void *context, uint32_t kind, uint64_t block, uint64_t steps, float *numbers, uint64_t count, uint64_t gradient,
+                      double *loss) {
+    Watch *watch = context;
+    REQUIRE(kind < 3 && steps > 0 && steps <= LENGTH && isfinite(*loss) && gradient <= count && (gradient > 0) == (kind < 2));
+    watch->seen[kind]++;
+    for (uint64_t place = 0; kind == 0 && place < gradient; place++) numbers[place] *= watch->share;
+    return block == watch->gives_up_at;
+}
+
+/* Train on STEPS steps from FIRST on, and leave each block's loss in LOSSES. WATCH may be NULL. */
+static int32_t trained_before(Part *part, const Case *given, uint32_t first, double *losses, double eta, uint32_t *cancelled, Watch *watch) {
     ElisaBlockRule rule = given->rule;
     ElisaBlockCurvature curvature = given->curvature;
     size_t steps = part->plan.steps;
     double mean = NAN;
     if (eta != 0) rule.eta = eta;
-    int32_t status = elisa_blocks_train(&part->device, part->layers, WORDS, &part->plan, &rule, &curvature, &part->progress,
-                                        inputs + first * BATCH * INPUTS, steps * BATCH * INPUTS,
-                                        targets + first * BATCH * OUTPUTS, steps * BATCH * OUTPUTS, losses,
-                                        (steps + LENGTH - 1) / LENGTH, &mean, cancelled, &part->seat, message, sizeof message);
+    const float *sources = inputs + first * BATCH * INPUTS, *wanted = targets + first * BATCH * OUTPUTS;
+    size_t blocks = (steps + LENGTH - 1) / LENGTH;
+    int32_t status;
+    if (watch == NULL) {
+        status = elisa_blocks_train(&part->device, part->layers, WORDS, &part->plan, &rule, &curvature, &part->progress, sources,
+                                    steps * BATCH * INPUTS, wanted, steps * BATCH * OUTPUTS, losses, blocks, &mean, cancelled,
+                                    &part->seat, message, sizeof message);
+    } else {
+        ElisaBlockWatcher watcher = {.context = watch, .paused = looked};
+        status = elisa_blocks_train_watched(&part->device, part->layers, WORDS, &part->plan, &rule, &curvature, &part->progress, sources,
+                                            steps * BATCH * INPUTS, wanted, steps * BATCH * OUTPUTS, losses, blocks, &mean, &watcher,
+                                            cancelled, &part->seat, message, sizeof message);
+    }
     REQUIRE(status != 0 || isfinite(mean));
     return status;
+}
+
+static int32_t trained(Part *part, const Case *given, uint32_t first, double *losses, double eta, uint32_t *cancelled) {
+    return trained_before(part, given, first, losses, eta, cancelled, NULL);
 }
 
 /* The network's weights and state, for the whole batch. */
@@ -288,6 +316,35 @@ static void learned_together(int device, const Case *given, uint32_t rank, uint3
     removed(&one);
     removed(&part);
     removed(&other);
+}
+
+/* Half of every gradient moves a network as far as half the rate, alone and together, and a watcher that gives up ends the call. */
+static void watched(int device, uint32_t rank, uint32_t size, int32_t *sockets, int32_t *ring) {
+    int32_t none[1] = {-1};
+    Case plain = cases[0];
+    plain.rule.weight_decay = 0;
+    for (int alone = 0; alone < 2; alone++) {
+        Watch halving = {.gives_up_at = UINT64_MAX, .share = 0.5f}, looking = {.gives_up_at = UINT64_MAX, .share = 1}, leaving = {.gives_up_at = 2, .share = 1};
+        const uint32_t own = alone ? 0 : rank, all = alone ? 1 : size;
+        int32_t *seats = alone ? none : sockets;
+        double losses[BLOCKS], expected[BLOCKS];
+        Part part = placed(device, 0, own, all, seats, ring), other = placed(device, 0, own, all, seats, ring);
+        REQUIRE(trained_before(&part, &plain, 0, losses, 0, NULL, &halving) == 0);
+        REQUIRE(trained(&other, &plain, 0, expected, plain.rule.eta / 2, NULL) == 0);
+        for (int block = 0; block < BLOCKS; block++) REQUIRE(fabs(losses[block] - expected[block]) <= 1e-6 * expected[block]);
+        REQUIRE(halving.seen[0] == BLOCKS && halving.seen[1] == 0 && halving.seen[2] == 0);
+        removed(&part);
+        part = placed(device, 0, own, all, seats, ring);
+        REQUIRE(trained_before(&part, &cases[TRUSTED], 0, losses, 0, NULL, &looking) == 0);
+        REQUIRE(looking.seen[0] == BLOCKS && looking.seen[1] == (BLOCKS + 1) / 2 && looking.seen[2] == BLOCKS);
+        /* Rank 0 alone looks, and nobody goes on once it has left. */
+        const int leaves = own == 0;
+        REQUIRE(trained_before(&other, &plain, 0, losses, 0, NULL, leaves ? &leaving : NULL) == (leaves ? 5 : 13));
+        REQUIRE(other.progress.steps == STEPS + 2 * LENGTH || !leaves);
+        removed(&part);
+        removed(&other);
+    }
+    REQUIRE(elisa_group_barrier(rank, sockets, size, 20, message, sizeof message));
 }
 
 typedef struct {
@@ -455,6 +512,7 @@ static void member(uint32_t rank, uint16_t port, const char *prefix, int purpose
         stumbling(device, rank, size, sockets, ring);
     } else {
         for (size_t place = 0; place < CASES; place++) learned_together(device, &cases[place], rank, size, sockets, ring, path);
+        watched(device, rank, size, sockets, ring);
         ended_together(device, rank, size, sockets, ring);
         if (rank == 0) file_removed(path);
     }

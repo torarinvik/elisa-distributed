@@ -38,12 +38,14 @@ from elisa_learn._library_binding import Cancellation, flag, lent
 from elisa_learn._network import MultilayerGLE
 
 from ._group import _MESSAGE_BYTES, GroupError
+from ._shared_pause import Watcher, watcher
 from ._transport_library import VIEW, checked, library_path
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
     from ctypes import CDLL, Array, c_char, c_int
 
+    from elisa_learn import BlockPause
     from elisa_learn._gpu_training._gpu import GPUTraining
     from elisa_learn.networks._block_learner import BlockPlan
     from typing_extensions import Buffer
@@ -145,6 +147,8 @@ def _library() -> CDLL | None:
     network = [POINTER(_Device), *VIEW, POINTER(_Plan)]
     signatures = {"train": [*network, POINTER(_Rule), POINTER(_Curvature), POINTER(_Progress), *VIEW, *VIEW, *VIEW,
                             POINTER(c_double), POINTER(c_uint32), POINTER(_Seat), *VIEW],
+                  "train_watched": [*network, POINTER(_Rule), POINTER(_Curvature), POINTER(_Progress), *VIEW, *VIEW, *VIEW,
+                                    POINTER(c_double), POINTER(Watcher), POINTER(c_uint32), POINTER(_Seat), *VIEW],
                   "save": [*network, POINTER(_Progress), c_char_p, POINTER(_Seat), *VIEW],
                   "resume": [*network, POINTER(_Progress), c_char_p, POINTER(_Seat), *VIEW],
                   "saved": [c_char_p, *VIEW, POINTER(_Seat), *VIEW]}
@@ -264,22 +268,34 @@ class SharedBlocks:
         return self._settled
 
     def train(self, how: tuple[_Rule, _Curvature, int], inputs: Buffer, targets: Buffer, steps: int,
-              cancelled: Cancellation) -> float:
-        """Train on `steps` steps of frames, of the whole batch or of this process's samples, and return their loss."""
+              cancelled: Cancellation, before_step: Callable[[BlockPause], None] | None = None) -> float:
+        """Train on `steps` steps of frames, of the whole batch or of this process's samples, and return their loss.
+
+        `before_step` sees every block once the processes have added up what they found.
+        """
         rule, curvature, length = how
         plan, before = self._plan(steps, length), self._model._steps
         # One process hands plain steps to its device all at once.
-        blocks = 0 if self._group.size == 1 and not curvature.kind else -(-steps // length)
+        at_once = self._group.size == 1 and not curvature.kind and before_step is None
+        blocks = 0 if at_once else -(-steps // length)
+        errors: list[BaseException] = []
         losses, mean = (c_double * blocks)(), c_double()
 
         def call(network: tuple[object, ...], progress: _Progress, seat: _Seat, message: Array[c_char]) -> int:
-            return _built().elisa_blocks_train(
-                *network, byref(plan), byref(rule), byref(curvature), byref(progress), *_lent(inputs), *_lent(targets),
-                losses, blocks, byref(mean), flag(cancelled), byref(seat), message, _MESSAGE_BYTES)
+            given = (*network, byref(plan), byref(rule), byref(curvature), byref(progress), *_lent(inputs), *_lent(targets),
+                     losses, blocks, byref(mean))
+            rest = flag(cancelled), byref(seat), message, _MESSAGE_BYTES
+            if before_step is None:
+                return _built().elisa_blocks_train(*given, *rest)
+            seen = watcher(before_step, self._group, self._trainer._lock, len(self._own), errors)
+            return _built().elisa_blocks_train_watched(*given, byref(seen), *rest)
 
         try:
-            self._called(call, cancelled)
+            # A hook runs on the caller's thread, where a signal such as Ctrl-C reaches it.
+            self._called(call, cancelled, aside=before_step is None)
         except _Stopped as stopped:
+            if errors:
+                raise errors[0] from None
             if stopped.status == _CANCELLED:
                 raise TrainingCancelled(self._model._steps - before) from None
             raise stopped.explained(self._group) from None
@@ -329,8 +345,11 @@ class SharedBlocks:
         return _Plan(steps=steps, length=min(length, _LARGEST_COUNT - 1), batch=self._batch,
                      first_sample=self._own.start, samples=len(self._own), state=self._state)
 
-    def _called(self, work: Work, cancelled: Cancellation) -> None:
-        """Do `work` with the network's device, the progress so far, the group's seat and room for a message."""
+    def _called(self, work: Work, cancelled: Cancellation, *, aside: bool = True) -> None:
+        """Do `work` with the network's device, the progress so far, the group's seat and room for a message.
+
+        Work taken `aside` has a thread of its own.
+        """
         trainer, message, progress = self._trainer, ctypes.create_string_buffer(_MESSAGE_BYTES), self._progress()
         device = _Device(trainer._handle, *(_address(trainer._library, f"elisa_gpu_{name}") for name in _ENTRIES))
         on_processor = isinstance(trainer, ProcessorTraining)
@@ -346,7 +365,7 @@ class SharedBlocks:
 
         status = 0
         try:
-            status = finished(lambda: self._group._lent(seated), cancelled)
+            status = finished(lambda: self._group._lent(seated), cancelled) if aside else self._group._lent(seated)
         finally:
             self._note(progress)
             if on_processor:
