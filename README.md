@@ -70,17 +70,25 @@ a fit of others is refused on all of them.
 A population needs the library that `make population CORE=../elisa-learn` builds,
 and raises an `ImportError` without it. The library brings every network's
 losses together and takes all passes of a `fit` in one native call on each
-process. Passes with a `callback`, `score`, `checkpoint` or
-`verbose` between them, on a GPU, or fewer than ten chunks still go through
-Python, with the same results. The library would not call a `train`, `evaluate` or
-other method of your own, so `fit` refuses a population that has one with a
-`TypeError`: use `callback` or `score`, or call `train` in a loop of your own.
+process, on the processor or a GPU. A `callback`, `score`, `schedule` or
+`checkpoint` is asked or written between the passes, at the same time on every
+process, and may use the group itself. Rank 0 writes the checkpoint. A callback
+that ends the fit on one process ends it on all. A fit whose
+settings Elisa Learn's library does not take goes through Python, which names
+a setting that is wrong. The library would not call a `train`, `evaluate` or other method of your own, so
+`fit` refuses a population that has one with a `TypeError`: use `callback` or
+`score`, or call `train` in a loop of your own.
 When one process is interrupted or fails, the others end the fit
 with a `GroupError` that says so. So they do in `train`, `evaluate` and the other
 calls that report on every network.
 
-A C program makes the same call, `elisa_population_fit`, over the
-networks of Elisa Learn's library.
+In Elisa, `PopulationFit::observed` of
+[`population_fit.elisa`](src/native/fitting/population_fit.elisa) fits the
+networks on the processor and `observed_on` a copy of them on a GPU, with a
+handler of `Observation` between the passes, as
+[`watched_population.elisa`](tests/native/watched_population.elisa) does. A C
+program calls `elisa_population_fit`, or `elisa_population_fit_observed` with
+functions of its own between the passes.
 [`population.elisa`](src/native/fitting/population.elisa) is the contract, and
 [`population_consumer.c`](tests/native/population_consumer.c) a complete
 program.

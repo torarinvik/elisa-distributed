@@ -146,15 +146,7 @@ extend SharedPopulations:
 
         # How writing the file went, on rank 0.
         def stored(own: PopulationShare, seat: BlockGroups::Seat, form: PopulationFile, path: cstr) -> FileState error[SharedError] can[Abort.Panic, Memory{Allocate,Release}, Blocking.IO, Unsafe.PointerCast]:
-            networks: mutable OwnedNetwork =
-                moments = try moments_in_common(own, seat)
-                return try stored_alike(own, seat, form, path) if own.networks.counts[4] == moments
-                try widened(own, moments)
-            try stored_alike(PopulationShare{..own, networks: DenseNetworks::views(&networks)}, seat, form, path)
-
-        # The same where the networks of every process keep as many moments.
-        def stored_alike(own: PopulationShare, seat: BlockGroups::Seat, form: PopulationFile, path: cstr) -> FileState error[SharedError] can[Abort.Panic, Memory{Allocate,Release}, Blocking.IO, Unsafe.PointerCast]:
-            whole: mutable OwnedNetwork = try collected(own, seat)
+            whole: mutable OwnedNetwork = try brought(own, seat)
             return FileState.Whole if seat.rank != 0
             catch written(DenseNetworks::views(&whole), form, path):
                 _: FileState.Whole
@@ -170,6 +162,15 @@ extend SharedPopulations:
             SharedPopulation{networks: move networks, first: share.first, whole: (found.steps.count / 2).u64()}
 
     public:
+        # The whole population on rank 0, and its counts alone on the others. Networks that keep fewer moments of their gradients
+        # than others get zeros for the missing ones.
+        def brought(own: PopulationShare, seat: BlockGroups::Seat) -> OwnedNetwork error[SharedError] can[Abort.Panic, Memory.Allocate, Unsafe.PointerCast]:
+            networks: mutable OwnedNetwork =
+                moments = try moments_in_common(own, seat)
+                return try collected(own, seat) if own.networks.counts[4] == moments
+                try widened(own, moments)
+            try collected(PopulationShare{..own, networks: DenseNetworks::views(&networks)}, seat)
+
         # Write all networks to PATH, replacing a file there in one step. Every process returns once it is written. Where some
         # networks keep fewer moments of their gradients than others, the file has zeros for the missing ones. The networks stay
         # as they are.

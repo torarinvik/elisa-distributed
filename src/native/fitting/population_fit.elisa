@@ -7,10 +7,14 @@ best pass, alike.
 A process that cannot go on says so in place of its losses, and the others
 then end their fits too. What a process sends is a verdict and then, first of
 all, its number of networks and a digest of the plan, and after each pass one
-loss for each network. All of it travels as 64-bit words, the lowest byte first.
-A process without networks hears the losses of the others, and so knows when the
-fit ends.
+loss for each network. A process without networks hears the losses of the others,
+and so knows when the fit ends. Where something comes between the passes, the
+processes then also tell each other whether they go on, and rank 0 keeps the file of
+all networks. All of it but the networks travels as 64-bit words, the lowest byte first.
 """
+include "std:sha256.elisa"
+include "blocks/device_fitting.elisa"
+include "../populations/population_files.elisa"
 
 module PopulationFit:
     public:
@@ -20,6 +24,17 @@ module PopulationFit:
             timeout: u32
             sockets: view[i32]
             message: mutable view[u8]
+
+        # What the processes of one fit know of each other.
+        struct Membership:
+            place: Place
+            digest: view[u64]
+            # Receives each process's number of networks.
+            shares: mutable view[u64]
+            # Receives why the fit ended elsewhere, or that the others have heard why it ended here.
+            worst: mutable view[u64]
+            # Whether anything comes between the passes, so that the processes have to agree on how they go on.
+            watched: bool
 
     private:
         const Fine: u64 = 0
@@ -32,6 +47,8 @@ module PopulationFit:
         const Steps: usize = 2
         # Where they say how many moments of the gradient it keeps.
         const Moments: usize = 4
+        # A verdict, and whether the fit ends after this pass.
+        const Opinion: usize = 2
 
         def spelled(words: view[u64]) -> darray[u8] can[Memory.Allocate, Abort.Panic]:
             [((word >> (8 * place).u64()) & 255).u8() for word in words for place in 0..<8]
@@ -91,16 +108,39 @@ module PopulationFit:
                 gathered(place, sent[:], lengths[:])
             words.count > 0 and noted(place, words[:], shares, worst, losses)
 
-        # SHARES receives each process's number of networks, and WORST why the fit ended elsewhere.
-        handler static Processes(place: Place, digest: view[u64], shares: mutable view[u64], worst: mutable view[u64]) for Companions:
-            def everyone(own: usize) -> usize:
-                can Memory.Allocate, Abort.Panic, Unsafe.PointerCast:
-                    return 0 if not introduced(place, Fine, own.u64(), digest, shares, worst)
-                everywhere(shares)
+        # Tell the others how this process would go on, and answer how all of them do.
+        def settled(membership: Membership, own: FitObserver::Verdict) -> FitObserver::Verdict can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            words =
+                sent: u64[Opinion] = [Withdrawn if own == FitObserver::Verdict.GivenUp else Fine, word_of(own == FitObserver::Verdict.Ended)]
+                lengths: darray[u64] = [Opinion.u64() for _ in membership.shares]
+                gathered(membership.place, sent[:], lengths[:])
+            if words.count == 0:
+                membership.worst[0] <- Failed
+                return FitObserver::Verdict.GivenUp
+            return FitObserver::Verdict.GivenUp if not going_on(membership.place, (words[index * Opinion] if words[index * Opinion] > found else found for index in 0..<membership.shares.len with found: u64 = Fine), membership.worst)
+            FitObserver::Verdict.Ended if any index, word in words.enumerate() where index % Opinion == 1 and word != 0 else FitObserver::Verdict.Onward
 
-            def assembled(own: view[f64], losses: mutable view[f64]) -> bool:
-                can Memory.Allocate, Abort.Panic, Unsafe.PointerCast:
-                    reported(place, Fine, own, shares, worst, losses)
+        # Which of all networks `Shares` gives the process of RANK.
+        def given_to(membership: Membership, rank: u32) -> Shares::Share:
+            Shares::of(everywhere(membership.shares).u64(), membership.shares.len.u32(), rank)
+
+        # Bring every process's networks to rank 0, those of rank 0 first. Each process has the networks that `Shares` gives it.
+        def brought(membership: Membership, network: DenseNetwork) -> Gathering::Gathered can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            place = membership.place
+            return Gathering::Gathered{keeper: Gathering::Keeper.Itself, counts: [], cells: []} if place.sockets.len == 1
+            nobody = Gathering::Gathered{keeper: Gathering::Keeper.Nobody, counts: [], cells: []}
+            if any rank, share in membership.shares.enumerate() where share != given_to(membership, rank.u32()).count:
+                _ = refused(place, "a file of all networks needs each process to have those that Shares gives it")
+                return nobody
+            own = PopulationShare{networks: network, first: given_to(membership, place.rank).first, whole: everywhere(membership.shares).u64()}
+            catch SharedPopulations::brought(own, BlockGroups::Seat{rank: place.rank, timeout: place.timeout, sockets: place.sockets, ring: place.sockets[0:0], message: place.message}):
+                networks: Gathering::Gathered{keeper: Gathering::Keeper.ForAll if place.rank == 0 else Gathering::Keeper.Elsewhere, counts: networks.counts.clone(), cells: networks.cells.clone()}
+                error _: nobody
+
+        # What the processes of an observed fit must bring alike.
+        def watched_agreement(network: DenseNetwork, plan: NetworkFitting::FitPlan, record: NetworkFitting::FitRecord, memory: NetworkFitting::FitMemory) -> darray[u64] can[Memory.Allocate, Abort.Panic]:
+            more: u64[5] = [word_of(record.validation.len > 0), 1, word_of(memory.scores.len > 0), record.passes[0] if memory.resumed else 0, record.passes[1] if memory.resumed else 0]
+            digest_of(network, plan, more[:])
 
         def word_of(answer: bool) -> u64:
             1 if answer else 0
@@ -113,13 +153,18 @@ module PopulationFit:
                 error _: network
             [count for index, count in whole.counts.enumerate() if index != Steps and index != Steps + 1 and index != Moments]
 
-        # What must be the same everywhere: the plan and the shape of the networks.
-        def digest_of(shape: view[u64], plan: NetworkFitting::FitPlan, validated: bool) -> darray[u64] can[Memory.Allocate, Abort.Panic]:
+        # The bits of the plan's seed above the lowest 64.
+        def above_of(plan: NetworkFitting::FitPlan) -> darray[u64] can[Memory.Allocate]:
+            above = get plan.seed_above else return []
+            [word.u64() for word in above]
+
+        # What must be the same everywhere: the plan, MORE about it, and the shape of the networks.
+        def digest_of(network: DenseNetwork, plan: NetworkFitting::FitPlan, more: view[u64]) -> darray[u64] can[Memory.Allocate, Abort.Panic]:
             digest =
                 words =
                     rates: mutable darray[u64] = [f64_to_bits(rate) for rate in plan.rates]
-                    settings: u64[9] = [plan.chunk.u64(), plan.copies.u64(), word_of(plan.shuffled), plan.hold.u64(), plan.seed, word_of(plan.rested), plan.patience, f64_to_bits(plan.margin), word_of(validated)]
-                    rates.extend(settings[:]).extend(shape)
+                    settings: u64[10] = [plan.chunk.u64(), plan.copies.u64(), word_of(plan.shuffled), plan.hold.u64(), plan.seed, word_of(plan.below), word_of(plan.rested), plan.patience, f64_to_bits(plan.margin), word_of(plan.restored)]
+                    rates.extend(settings[:]).extend(above_of(plan)[:]).extend(more).extend(shape_of(network)[:])
                 Sha256::digest(spelled(words[:])[:])
             [word_at(digest[:], 8 * index) for index in 0..<Digest]
 
@@ -132,62 +177,99 @@ module PopulationFit:
                 losses: mutable darray[f64] = [0.0 for _ in 0..<everywhere(shares)]
                 _ = reported(place, verdict, none[:], shares, worst, losses[:])
 
-        # Hear the losses of a pass, which this process has no part in.
-        def heard(losses: mutable view[f64]) -> void error[FitError] can[Memory.Allocate, Abort.Panic, Companions]:
-            none: darray[f64] = []
-            raise FitError.Parted if not Companions.assembled(none[:], losses)
-
-        # The fit of a process without networks. It takes the course that the losses of the others give it, as they do.
-        def followed(plan: NetworkFitting::FitPlan, record: NetworkFitting::FitRecord) -> void error[FitError] can[Memory.Allocate, Abort.Panic, Cancellation, Companions]:
-            _ =
-                networks = Companions.everyone(0)
-                raise FitError.Parted if networks == 0
-                raise FitError.Shape if not FitCourse::plan_valid(plan, record, 0, networks, plan.hold, record.validation.len > 0)
-            record.passes[:] <- [0 for _ in record.passes]
-            for pass_number in 0..<plan.rates.len |record|:
-                break if FitCourse::exhausted(plan, record)
-                raise FitError.Cancelled if Cancellation.requested()
-                record.seconds[pass_number] <-
-                    started = monotonic_microseconds() can Time.Read
-                    try listened(plan, record, pass_number)
-                    ((monotonic_microseconds() can Time.Read) - started).f64() / 1000000.0
-                _ = FitCourse::judged(plan, record, record.validation[0:0], pass_number)
-
-        # Hear all that the others tell of a pass.
-        def listened(plan: NetworkFitting::FitPlan, record: NetworkFitting::FitRecord, pass_number: usize) -> void error[FitError] can[Memory.Allocate, Abort.Panic, Companions]:
-            try heard(FitCourse::pass_of(record.losses, plan.rates.len, pass_number))
-            record.passes[0] <- pass_number.u64() + 1
-            raise FitError.Diverged if any loss in FitCourse::pass_of(record.losses, plan.rates.len, pass_number) where not FitCourse::finite(loss)
-            if record.validation.len > 0:
-                try heard(FitCourse::pass_of(record.validation, plan.rates.len, pass_number))
-
+        # Take the passes with the networks here, or follow those of the others.
         def taken(network: DenseNetwork, rule: NetworkRule, plan: NetworkFitting::FitPlan, lessons: NetworkFitting::Lessons, held_out: NetworkFitting::Lessons, record: NetworkFitting::FitRecord) -> void error[FitError] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast, Cancellation, Companions]:
             return try NetworkFitting::fit(network, rule, plan, lessons, held_out, record) if network.cells.len > 0
             raise FitError.Shape if lessons.inputs.len + lessons.targets.len + held_out.inputs.len + held_out.targets.len > 0
-            try followed(plan, record)
+            try NetworkFitting::followed(network, rule, plan, record)
+
+        def watched(network: DenseNetwork, rule: NetworkRule, plan: NetworkFitting::FitPlan, lessons: NetworkFitting::Lessons, held_out: NetworkFitting::Lessons, record: NetworkFitting::FitRecord, memory: NetworkFitting::FitMemory) -> void error[FitError] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast, Cancellation, Companions, Observation]:
+            return try NetworkFitting::observed(network, rule, plan, lessons, held_out, record, memory) if network.cells.len > 0
+            raise FitError.Shape if lessons.inputs.len + lessons.targets.len + held_out.inputs.len + held_out.targets.len > 0
+            try NetworkFitting::watched(network, rule, plan, record, memory)
 
     public:
+        # The networks of the other processes, for a fit that MEMBERSHIP describes.
+        handler static Processes(membership: Membership) for Companions:
+            def everyone(own: usize) -> usize:
+                can Memory.Allocate, Abort.Panic, Unsafe.PointerCast:
+                    return 0 if not introduced(membership.place, Fine, own.u64(), membership.digest, membership.shares, membership.worst)
+                everywhere(membership.shares)
+
+            def assembled(own: view[f64], losses: mutable view[f64]) -> bool:
+                can Memory.Allocate, Abort.Panic, Unsafe.PointerCast:
+                    reported(membership.place, Fine, own, membership.shares, membership.worst, losses)
+
+            def agreed(own: FitObserver::Verdict) -> FitObserver::Verdict:
+                return own if not membership.watched
+                can Memory.Allocate, Abort.Panic, Unsafe.PointerCast:
+                    settled(membership, own)
+
+            def gathered(network: DenseNetwork) -> Gathering::Gathered:
+                can Memory.Allocate, Abort.Panic, Unsafe.PointerCast:
+                    brought(membership, network)
+
+        # The words that all processes must bring alike to a fit of PLAN. MORE says what else must be the same.
+        def agreement(network: DenseNetwork, plan: NetworkFitting::FitPlan, more: view[u64]) -> darray[u64] can[Memory.Allocate, Abort.Panic]:
+            digest_of(network, plan, more)
+
+        # Why a fit ended, once the others know that it did, where REASON is what ended it here.
+        def parted(membership: Membership, reason: FitError) -> FitError can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            match reason:
+                FitError.Parted:
+                    FitError.Cancelled if membership.worst[0] == Withdrawn else FitError.Parted
+                FitError.Diverged:
+                    reason
+                _:
+                    # Where the processes agreed to end the fit, nobody waits for a word any more.
+                    withdrawn(membership.place, Withdrawn if reason == FitError.Cancelled or reason == FitError.Refused else Failed, membership.digest, membership.shares, membership.worst) if membership.worst[0] == Fine
+                    reason
+
         # `NetworkFitting::fit` over the networks of all processes. RECORD has room for all of their losses. A process may have no
         # networks, and then has no lessons: its NETWORK has the counts of the others' and no cells.
         # Every process makes this call at the same time, with the same plan.
         def fit(place: Place, network: DenseNetwork, rule: NetworkRule, plan: NetworkFitting::FitPlan, lessons: NetworkFitting::Lessons, held_out: NetworkFitting::Lessons, record: NetworkFitting::FitRecord) -> void error[FitError] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast, Cancellation]:
             digest =
-                shape = shape_of(network)
-                digest_of(shape[:], plan, record.validation.len > 0)
+                more: u64[2] = [word_of(record.validation.len > 0), 0]
+                agreement(network, plan, more[:])
             shares: mutable darray[u64] = [0 for _ in place.sockets]
             worst: mutable u64[1] = [Fine]
-            can Companions with Processes(place, digest[:], shares[:], worst[:]):
+            membership = Membership{place: place, digest: digest[:], shares: shares[:], worst: worst[:], watched: false}
+            can Companions with Processes(membership):
                 catch taken(network, rule, plan, lessons, held_out, record):
                     _:
                         pass
                     error reason:
-                        match reason:
-                            FitError.Parted:
-                                raise FitError.Cancelled if worst[0] == Withdrawn
-                            FitError.Diverged:
-                                pass
-                            FitError.Cancelled:
-                                withdrawn(place, Withdrawn, digest[:], shares[:], worst[:])
-                            _:
-                                withdrawn(place, Failed, digest[:], shares[:], worst[:])
-                        raise reason
+                        raise parted(membership, reason)
+
+        # `NetworkFitting::observed` over the networks of all processes, on this processor. RECORD and the scores in MEMORY
+        # have room for all networks, and the best networks in MEMORY are those of this process. Every process's observer is
+        # asked at the same time. Where one gives the fit up or ends it, it ends for all.
+        def observed(place: Place, network: DenseNetwork, rule: NetworkRule, plan: NetworkFitting::FitPlan, lessons: NetworkFitting::Lessons, held_out: NetworkFitting::Lessons, record: NetworkFitting::FitRecord, memory: NetworkFitting::FitMemory) -> void error[FitError] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast, Cancellation, Observation]:
+            digest: darray[u64] = watched_agreement(network, plan, record, memory)
+            shares: mutable darray[u64] = [0 for _ in place.sockets]
+            worst: mutable u64[1] = [Fine]
+            membership = Membership{place: place, digest: digest[:], shares: shares[:], worst: worst[:], watched: true}
+            can Companions with Processes(membership):
+                catch watched(network, rule, plan, lessons, held_out, record, memory):
+                    _:
+                        pass
+                    error reason:
+                        raise parted(membership, reason)
+
+        # The same where this process has its networks as a copy on a GPU, as `DeviceNetworks::fitted` fits them. Other
+        # processes may have theirs elsewhere. CANCELLED is the address of a flag, or zero.
+        def observed_on(place: Place, held: mutable DeviceNetwork&, rule: NetworkRule, plan: NetworkFitting::FitPlan, lessons: NetworkFitting::Lessons, held_out: NetworkFitting::Lessons, record: NetworkFitting::FitRecord, memory: NetworkFitting::FitMemory, message: mutable view[u8], cancelled: uintptr) -> void error[FitError] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast, Unsafe.IndirectCall, Cancellation, Observation]:
+            digest: darray[u64] =
+                catch DeviceNetworks::up_to_date(held.network, message):
+                    owned: watched_agreement(DenseNetworks::views(owned), plan, record, memory)
+                    error _: raise FitError.Shape
+            shares: mutable darray[u64] = [0 for _ in place.sockets]
+            worst: mutable u64[1] = [Fine]
+            membership = Membership{place: place, digest: digest[:], shares: shares[:], worst: worst[:], watched: true}
+            can Companions with Processes(membership):
+                catch DeviceNetworks::fitted(held, rule, plan, lessons, held_out, record, memory, message, cancelled):
+                    _:
+                        pass
+                    error reason:
+                        raise parted(membership, reason)

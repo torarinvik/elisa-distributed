@@ -47,6 +47,102 @@ static float *fitted(uint32_t rank, const int32_t *sockets, size_t size, uint64_
     return network;
 }
 
+/* What `watched` sees: the pass after which to answer with an ending, that answer, and how often it was called. */
+typedef struct {
+    uint64_t last;
+    int32_t answer;
+    uint64_t calls;
+    double rate;
+} Watching;
+
+/* Halves the rate from the third pass on, scores every network by the pass, and ends the fit after pass `last`. */
+static int32_t watched(void *context, uint64_t pass, uint32_t stage, double *values, uint64_t count) {
+    Watching *watching = context;
+    watching->calls++;
+    if (stage == 1 && pass > 1) values[0] = watching->rate / 2;
+    for (uint64_t index = 0; stage == 2 && index < count; index++) values[index] = (double)pass;
+    return stage == 4 && pass == watching->last ? watching->answer : 0;
+}
+
+/* As `fitted`, with `watched` between the passes and the networks kept at `path` after each best one. */
+static float *observed(uint32_t rank, const int32_t *sockets, size_t size, uint64_t first, uint64_t last, double *losses,
+                       double *scores, uint64_t *passes, Watching *watching, const char *path, int32_t expected) {
+    uint64_t counts[COUNTS], widths[] = {INPUTS, HIDDEN, 1}, activations[] = {1, 0}, extras[] = {0, 0};
+    ElisaLearnNetworkRule rule = {.dt = 0.1, .tau_m = 0.4, .tau_r = 0.3, .threads = 1};
+    ElisaLearnFitPlan plan = {.copies = 1, .hold = 1, .rested = 1, .shuffled = 1};
+    ElisaLearnFitObserver observer = {.context = watching, .watch = watched, .network_path = (const uint8_t *)path,
+                                      .hold = 1, .stages = 7, .text = 2};
+    ElisaLearnFitPlace place = {0};
+    double rates[PASSES], seconds[PASSES];
+    uint8_t refusal[256];
+    size_t own = last - first, frame = STEPS * BATCH;
+    REQUIRE(elisa_learn_network_describe(counts, COUNTS, BATCH, widths, 3, activations, 2, extras, 2, 0) == 0);
+    size_t cells = own * elisa_learn_network_cells(counts, COUNTS);
+    float *network = calloc(cells, sizeof *network);
+    REQUIRE(network != NULL && elisa_learn_network_begin(counts, COUNTS, network, cells, 1 + 2 * first) == 0);
+    for (size_t pass = 0; pass < PASSES; pass++) rates[pass] = watching->rate;
+    REQUIRE(elisa_population_fit_observed(
+                0, 0, counts, COUNTS, network, cells, &rule, &plan, &observer, rates, PASSES, inputs + first * frame * INPUTS,
+                own * frame * INPUTS, targets + first * frame, own * frame, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+                losses, PASSES * NETWORKS, NULL, 0, scores, PASSES * NETWORKS, seconds, PASSES, passes, 2, NULL, 0, NULL,
+                0, &place, refusal, sizeof refusal, &cancelled, rank, sockets, size, 20, message,
+                sizeof message) == expected);
+    return network;
+}
+
+/* Whether the files hold the same bytes, of which there are some. */
+static int same_files(const char *one, const char *other) {
+    FILE *left = fopen(one, "rb"), *right = fopen(other, "rb");
+    int first = 0, second = 0;
+    long count = 0;
+    REQUIRE(left != NULL && right != NULL);
+    while (first == second && first != EOF) {
+        first = fgetc(left);
+        second = fgetc(right);
+        count++;
+    }
+    fclose(left);
+    fclose(right);
+    return first == second && count > 100;
+}
+
+/* What comes between the passes on one process ends the fit on both, and rank 0 keeps the networks of both. */
+static void watching(uint32_t rank, const int32_t *sockets, uint64_t first, uint64_t last) {
+    const int32_t alone[1] = {-1};
+    double whole[PASSES * NETWORKS], shared[PASSES * NETWORKS], one_scores[PASSES * NETWORKS], scores[PASSES * NETWORKS];
+    uint64_t one_passes[2], passes[2];
+    char kept[64], file[64];
+    snprintf(kept, sizeof kept, "build/population_alone.%u.json", rank);
+    snprintf(file, sizeof file, "build/population_shared.%u.json", rank);
+    remove(file);
+    cancelled = 0;
+    Watching ends = {.last = 7, .answer = 1, .rate = 0.05}, goes_on = {.last = PASSES, .rate = 0.05};
+    float *one = observed(0, alone, 1, 0, NETWORKS, whole, one_scores, one_passes, &ends, kept, 0);
+    float *part = observed(rank, sockets, MEMBERS, first, last, shared, scores, passes, rank == 1 ? &ends : &goes_on, file, 0);
+    REQUIRE(passes[0] == 8 && passes[1] == 8 && one_passes[0] == 8 && goes_on.calls + (rank == 1) * 24 == 24);
+    REQUIRE(memcmp(whole, shared, 8 * NETWORKS * sizeof *whole) == 0);
+    REQUIRE(memcmp(one_scores, scores, 8 * NETWORKS * sizeof *scores) == 0);
+    REQUIRE(memcmp(one + first * cells_of_one, part, (last - first) * cells_of_one * sizeof *part) == 0);
+    if (rank == 0) {
+        REQUIRE(same_files(kept, file));
+    } else {
+        FILE *none = fopen(file, "rb");
+        REQUIRE(none == NULL);
+    }
+    free(one);
+    free(part);
+    /* A process that gives up ends the fit of both, and the others hear of it at once. */
+    Watching leaves = {.last = 2, .answer = 2, .rate = 0.05};
+    free(observed(rank, sockets, MEMBERS, first, last, shared, scores, passes, rank == 1 ? &leaves : &goes_on, NULL, 5));
+    REQUIRE(passes[0] == 3 && strstr((char *)message, "withdrew") != NULL);
+    /* A file that rank 0 cannot write ends it too. */
+    free(observed(rank, sockets, MEMBERS, first, last, shared, scores, passes, &goes_on, "build/missing/file.json",
+                  rank == 0 ? 6 : 5));
+    REQUIRE(passes[0] == 1 && elisa_group_barrier(rank, sockets, MEMBERS, 20, message, sizeof message));
+    remove(kept);
+    remove(file);
+}
+
 /* Cancels the fit once its first pass has left a loss. However slow the machine is, the fit then runs already. */
 static void *cancelling(void *losses) {
     while (__atomic_load_n((const uint64_t *)losses, __ATOMIC_ACQUIRE) == 0) pause_for(1);
@@ -102,6 +198,7 @@ static void member(uint32_t rank, uint16_t port, const char *prefix) {
     free(fitted(rank, sockets, MEMBERS, first, last, many, 0.05, MANY, 5));
     REQUIRE(many[0] > 0 && (rank == 0 || pthread_join(thread, NULL) == 0));
     REQUIRE(elisa_group_barrier(rank, sockets, MEMBERS, 20, message, sizeof message));
+    watching(rank, sockets, first, last);
     free(many);
     free(one);
     free(part);

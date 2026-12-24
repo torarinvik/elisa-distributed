@@ -24,13 +24,13 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Sequence
     from typing import SupportsIndex
 
-    from elisa_learn import FitHistory
+    from elisa_learn import FitHistory, HeldOutScore
     from elisa_learn.networks._dense_network import Fitted
     from typing_extensions import Buffer, Self, Unpack
 
     from ._group import ProcessGroup
-    from ._types import (Checkpoint, EvaluationSettings, FilePath, FitSettings, LayerShape, NetworkOptions,
-                         ObservedPlan, Packed, PopulationBlockSettings, PopulationFrames, PopulationMetrics,
+    from ._types import (BetweenPasses, Checkpoint, EvaluationSettings, FilePath, FitPlan, FitSettings, LayerShape,
+                         NetworkOptions, Packed, PopulationBlockSettings, PopulationFrames, PopulationMetrics,
                          PopulationSequences, PopulationStep, SequenceSettings, TrainingSettings)
 
     # Every network's inputs and targets.
@@ -232,8 +232,9 @@ class DistributedPopulation(PopulationFitting):
         function is called on every process with this population and
         returns one number for each of this process's networks, those
         `networks` names, for example from `predict`; the processes then
-        share them. A `callback` sees every network's losses and must decide
-        alike on every process.
+        share them. A `callback` sees every network's losses, and when it ends
+        the fit on one process, the fit ends on all. If it raises on one, the
+        others raise a GroupError.
 
         The library that `make population` builds takes the passes. It
         would not call a `train`, `evaluate` or other method of your own,
@@ -293,20 +294,36 @@ class DistributedPopulation(PopulationFitting):
         """This process's networks' packed inputs and targets and how many frames they hold, for `fit`."""
         return self._local._sequences(self._own(inputs, "inputs"), self._own(targets, "targets"))
 
+    _library_observes = True
+
     def _native_fit(self, lessons: Lessons, sequences: tuple[Sequence[Packed], Sequence[Packed]], steps: int,
                     epochs: int, schedule: Callable[[int], float] | None, timing: tuple[float, float, float, float],
-                    validation: Lessons | None, settings: PopulationStep, **plan: Unpack[ObservedPlan]
-                    ) -> FitHistory[tuple[float, ...]] | None:
+                    validation: Lessons | None, settings: PopulationStep, *, between: BetweenPasses,
+                    **plan: Unpack[FitPlan]) -> FitHistory[tuple[float, ...]] | None:
         """The history of every pass, taken in one native call on each process, or None where Python has to take
         them on all."""
         def prepared() -> Callable[..., Fitted[tuple[float, ...]]] | None:
+            if between.resume is not None:
+                return None
             own = self._own(lessons[0], "inputs"), self._own(lessons[1], "targets")
             held = (None if validation is None
                     else (self._own(validation[0], "inputs"), self._own(validation[1], "targets")))
-            return self._local._prepared_fit(own, sequences, steps, epochs, schedule, timing, held, settings, **plan)
+            return self._local._prepared_fit(own, sequences, steps, epochs, schedule, timing, held, settings,
+                                             between=between, **plan)
 
-        fitted = taken_together(self._group, self._count, prepared)
+        # The library brings the scores of all processes together.
+        everyone, between.scores = between.scores, self._own_scores
+        try:
+            fitted = taken_together(self._group, self._count, prepared)
+        finally:
+            between.scores = everyone
         return None if fitted is None else _fit_history(fitted)
+
+    def _prepared_score(self, score: HeldOutScore) -> HeldOutScore:
+        """The score of this process's networks, checked for all networks."""
+        super()._prepared_score(score)
+        batch, width = self._shape[0][:2]
+        return score.share(self._networks, batch, width, self._shape[-1][2])
 
     def _report(self, line: str) -> None:
         """Print on rank 0 alone."""
@@ -316,11 +333,15 @@ class DistributedPopulation(PopulationFitting):
     def _scores(self, score: Callable[[DistributedPopulation], Iterable[float]]) -> tuple[float, ...]:
         """Every network's score, from what `score` gives this process's networks."""
         with self._telling():
-            local = tuple(map(float, score(self)))
-            if len(local) != len(self._networks):
-                raise ValueError(f"score must return one number for each of this process's {len(self._networks)} "
-                                 f"networks, not {len(local)}")
+            local = self._own_scores(score)
         return tuple(self._gathered(local))
+
+    def _own_scores(self, score: Callable[[DistributedPopulation], Iterable[float]]) -> tuple[float, ...]:
+        local = tuple(map(float, score(self)))
+        if len(local) != len(self._networks):
+            raise ValueError(f"score must return one number for each of this process's {len(self._networks)} "
+                             f"networks, not {len(local)}")
+        return local
 
     def _gathered(self, values: Iterable[float], rows: int = 1) -> array[float]:
         """Every process's `values`, which hold `rows` times one per network of its own, in the order of the whole

@@ -16,7 +16,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
-from elisa_learn import DenseGLE, GLEPopulation, MultilayerGLE
+from elisa_learn import DenseGLE, GLEPopulation, HeldOutScore, MultilayerGLE, reduce_on_plateau
 
 from harness import free_port
 
@@ -26,6 +26,7 @@ from elisa_le_distributed import (
     ProcessGroup,
     _population,
     _shared_fit,
+    device_from_environment,
 )
 from elisa_le_distributed._population_library import population_library
 
@@ -39,7 +40,7 @@ if TYPE_CHECKING:
 COUNT, BATCH, WIDTHS, FRAMES = 5, 2, (3, 6, 2), 12
 # Where the arguments of `elisa_population_fit` have the losses, counted from 0.
 LOSSES = 16
-TIMING = {"dt": 0.1, "tau_m": 0.4, "tau_r": 0.3}
+TIMING: dict[str, Any] = {"dt": 0.1, "tau_m": 0.4, "tau_r": 0.3}
 CASES: tuple[dict[str, Any], ...] = (
     {}, {"optimizer": "adam", "eta": 0.01, "shuffle": True, "hold": 3, "seed": 8, "chunk_steps": 5},
     {"momentum": 0.5, "repeat": 3, "chunk_steps": 7, "held": True, "restore_best": True, "patience": 2},
@@ -53,11 +54,32 @@ def frames(seed: int, width: int) -> list[list[list[list[float]]]]:
 
 
 def carry_on(epoch: int, losses: tuple[float, ...]) -> None:
-    """A callback, which only the loop in Python can call."""
+    """A callback that changes nothing."""
 
 
-def fitted(population: DistributedPopulation, case: dict[str, Any], **options: object) -> tuple[list[Any], int]:
-    """What a fit reports, and how many native calls it took."""
+def first_weights(population: DistributedPopulation) -> list[float]:
+    """A score that looks at the networks of this process."""
+    return [state["layers"][0]["weights"][0] for state in population.state_dicts()]
+
+
+def right_signs() -> HeldOutScore:
+    """A score that the library works out: how near each network's answers come to frames of its own."""
+    return HeldOutScore("mean_squared_error", frames(5, 3),
+                        [[row for step in network for row in step] for network in frames(6, 2)])
+
+
+# What may come between the passes. Each makes the settings anew, since a schedule remembers what it has seen.
+WATCHED: dict[str, Callable[[], dict[str, Any]]] = {
+    "callback": lambda: {"callback": carry_on},
+    "score": lambda: {"score": first_weights, "restore_best": True},
+    "held out": lambda: {"score": right_signs(), "patience": 4},
+    "schedule": lambda: {"schedule": reduce_on_plateau(0.05, factor=0.5, patience=1)},
+}
+
+
+def fitted(population: DistributedPopulation, case: dict[str, Any], *, by_python: bool = False,
+           **options: object) -> tuple[list[Any], int]:
+    """What a fit reports, and how many native calls it took. Python takes the passes where a process says so."""
     settings: dict[str, Any] = {**TIMING, "epochs": 12, "eta": 0.05, **case, **options}
     if settings.pop("held", False):
         settings["validation"] = frames(3, 3), frames(4, 2)
@@ -66,20 +88,20 @@ def fitted(population: DistributedPopulation, case: dict[str, Any], **options: o
 
     def counted(group: ProcessGroup, everyone: int, prepared: Callable[[], Callable[..., Fitted[Losses]] | None]
                 ) -> Fitted[Losses] | None:
-        result = taken(group, everyone, prepared)
+        result = taken(group, everyone, (lambda: None) if by_python else prepared)
         calls.append(result is not None)
         return result
 
     with patch.object(_population, "taken_together", counted):
         history = population.fit(frames(1, 3), frames(2, 2), **settings)
-    return [history, history.validation, history.best_epoch, population.state_dicts()], sum(calls)
+    return [history, history.validation, history.scores, history.best_epoch, population.state_dicts()], sum(calls)
 
 
 def alike(group: ProcessGroup) -> dict[str, Any]:
     reports = []
     for case in CASES:
         fits = [fitted(DistributedPopulation.from_widths(COUNT, BATCH, WIDTHS, group=group, seed=5), case, **how)
-                for how in ({}, {"callback": carry_on})]
+                for how in ({}, {"by_python": True})]
         reports.append({"native": fits[0][0], "python": fits[1][0], "calls": [fits[0][1], fits[1][1]]})
     return {"cases": reports}
 
@@ -140,11 +162,49 @@ def interrupted_once_it_learns(function: Callable[..., int]) -> Callable[..., in
     return interrupting
 
 
+def watched(group: ProcessGroup) -> dict[str, Any]:
+    """Fits with something of the caller's between the passes, natively and in Python, each keeping its best networks."""
+    folder, reports = Path(sys.argv[2]), {}
+    for name, how in WATCHED.items():
+        fits = []
+        for by_python in (False, True):
+            path = folder / f"{name}-{by_python}.json"
+            population = DistributedPopulation.from_widths(COUNT, BATCH, WIDTHS, group=group, seed=5,
+                                                           device=device_from_environment())
+            report, calls = fitted(population, CASES[1], by_python=by_python, checkpoint=path, verbose=True, **how())
+            fits.append({"report": report, "calls": calls, "file": path.read_text()})
+        reports[name] = fits
+    return reports
+
+
+def ended(group: ProcessGroup) -> dict[str, Any]:
+    """A callback that uses the group and ends the fit on one process, and one that raises there."""
+    population = DistributedPopulation.from_widths(COUNT, BATCH, WIDTHS, group=group, seed=5,
+                                                   device=device_from_environment())
+    seen: list[int] = []
+
+    def ends(epoch: int, losses: tuple[float, ...]) -> bool:
+        seen.append(len(population.evaluate(frames(1, 3), frames(2, 2), **TIMING)))
+        return not (group.rank == 1 and epoch == 3)
+
+    def raises(epoch: int, losses: tuple[float, ...]) -> None:
+        if group.rank == 1 and epoch == 2:
+            raise LookupError("enough")
+
+    history = fitted(population, {}, callback=ends)[0][0]
+    try:
+        fitted(population, {}, callback=raises)
+    except (GroupError, LookupError) as error:
+        return {"passes": len(history), "seen": seen, "error": type(error).__name__, "message": str(error),
+                "after": len(population.evaluate(frames(1, 3), frames(2, 2), **TIMING))}
+    return {"error": None}
+
+
 def withdrawn(group: ProcessGroup) -> dict[str, Any]:
     """One process is interrupted in a long fit, and the others learn of it."""
     population = DistributedPopulation.from_widths(COUNT, BATCH, WIDTHS, group=group, seed=5)
-    function = population_library().elisa_population_fit
-    learning = interrupted_once_it_learns(function) if group.rank == 1 else function
+    library = population_library()
+    learning = interrupted_once_it_learns(library.elisa_population_fit) if group.rank == 1 else library.elisa_population_fit
     try:
         with patch.object(_shared_fit, "population_library", lambda: SimpleNamespace(elisa_population_fit=learning)):
             fitted(population, {}, epochs=1_000_000)
@@ -164,9 +224,10 @@ def different(group: ProcessGroup) -> dict[str, Any]:
 
 def diverging(group: ProcessGroup) -> dict[str, Any]:
     messages = []
-    for how in ({}, {"callback": carry_on}):
+    ways: tuple[dict[str, Any], ...] = {}, {"by_python": True}, {"callback": carry_on}
+    for how in ways:
         try:
-            fitted(DistributedPopulation.from_widths(COUNT, BATCH, WIDTHS, group=group, seed=5), how, epochs=400, eta=60.0)
+            fitted(DistributedPopulation.from_widths(COUNT, BATCH, WIDTHS, group=group, seed=5), {}, epochs=400, eta=60.0, **how)
         except FloatingPointError as error:
             messages.append(str(error))
     return {"messages": messages}
@@ -211,6 +272,6 @@ def refused(group: ProcessGroup) -> dict[str, Any]:
 
 if __name__ == "__main__":
     with ProcessGroup.from_environment(timeout=30) as members:
-        case, folder = {"alike": alike, "aged": aged, "keeping": keeping, "mixed": mixed, "withdrawn": withdrawn, "different": different,
-                        "diverging": diverging, "refused": refused}[sys.argv[1]], Path(sys.argv[2])
+        case, folder = {"alike": alike, "aged": aged, "keeping": keeping, "mixed": mixed, "withdrawn": withdrawn, "watched": watched,
+                        "ended": ended, "different": different, "diverging": diverging, "refused": refused}[sys.argv[1]], Path(sys.argv[2])
         (folder / f"{members.rank}.json").write_text(json.dumps(case(members)))

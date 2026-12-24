@@ -1,0 +1,231 @@
+"""
+Processes that fit one population of Elisa Learn's together, from a program in
+Elisa alone. The launcher starts it as a group. Every process trains its own
+networks, on the processor or, where the arguments name a device and the folder
+of its backend, as a copy there, and an observer of its own scores them, sets the
+rate and ends the fit. The losses, the scores and the networks must be those of
+one process that has them all. Where there are more processes than networks, some
+have none and follow the fit of the others.
+"""
+include "../../src/native/fitting/population_fit.elisa"
+include "../../src/native/group.elisa"
+include "std:sha256.elisa"
+include "std:elisacore_fmt_float.elisa"
+include "networks/owned_copies.elisa"
+include "blocks/device_fitting.elisa"
+include "../../src/native/blocks/block_group.elisa"
+include "std:elisacore_program.elisa"
+
+# Anything that a test runs into besides a wrong number.
+error Mishap:
+    Refused
+
+const Networks: usize = 5
+const Batch: usize = 2
+const Inputs: usize = 3
+const Outputs: usize = 2
+const Steps: usize = 8
+const Passes: usize = 9
+# The last pass that a fit takes, where its observer ends it.
+const Last: usize = 5
+const Near: f64 = 0.0001
+
+# Which networks a process has.
+struct Share:
+    first: usize
+    count: usize
+
+# What an observer does besides scoring.
+enum Wish:
+    None
+    End
+    GiveUp
+
+# All that a fit reads and leaves, besides the networks that learn.
+struct Fitting:
+    inputs: darray[f32]
+    targets: darray[f32]
+    rates: darray[f64]
+    best: OwnedNetwork
+    losses: darray[f64]
+    scores: darray[f64]
+    seconds: darray[f64]
+    passes: u64[2]
+
+# Halves the rate after three passes, counts the sum of a network's first weights as its score, and ends or gives up at `Last`.
+handler static Judging(network: DenseNetwork, wish: Wish) for Observation:
+    def begins(pass_number: usize, eta: mutable view[f64]) -> bool:
+        can Abort.Panic:
+            eta[0] <- eta[0] * 0.5 if pass_number > 2 else eta[0]
+        true
+
+    def scored(pass_number: usize, rates: view[f32], scores: mutable view[f64]) -> bool:
+        can Abort.Panic:
+            size = network.cells.len / scores.len
+            scores[:] <- [(total + cell.f64() for cell in network.cells[index * size:index * size + Inputs] with total: f64 = 0.0) for index in 0..<scores.len]
+        true
+
+    def finished(pass_number: usize, network: DenseNetwork, improved: bool) -> FitObserver::Verdict:
+        return FitObserver::Verdict.Onward if pass_number != Last
+        match wish:
+            Wish.None: FitObserver::Verdict.Onward
+            Wish.End: FitObserver::Verdict.Ended
+            Wish.GiveUp: FitObserver::Verdict.GivenUp
+
+def share_of(rank: u32, size: usize) -> Share:
+    share = Shares::of(Networks.u64(), size.u32(), rank)
+    Share{first: share.first.usize(), count: share.count.usize()}
+
+def wave(share: Share, width: usize, pace: f64) -> darray[f32] can[Memory.Allocate]:
+    [sin(pace * (place + 7 * network).f64()).f32() * 0.5 for network in share.first..<share.first + share.count for place in 0..<Steps * Batch * width]
+
+# The networks of a share as they are in the whole population.
+def population(share: Share) -> OwnedNetwork error[Mishap] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+    layers: LayerPlan[2] = [LayerPlan{outputs: 6, activation: Activation::Kind.HyperbolicTangent}, LayerPlan{outputs: Outputs.u64()}]
+    return try without_cells(layers[:]) if share.count == 0
+    catch DenseNetworks::made_together(share.count, Batch.u64(), Inputs.u64(), layers[:], Descent.Plain, 3 + 2 * share.first.u64()):
+        made: move made
+        error _: raise Mishap.Refused
+
+# What a process has that has no networks: what the others' consist of.
+def without_cells(layers: view[LayerPlan]) -> OwnedNetwork error[Mishap] can[Memory.Allocate, Abort.Panic]:
+    catch DenseNetworks::planned(Batch.u64(), Inputs.u64(), layers, Descent.Plain):
+        counts: DenseNetworks::holding(counts[:], 0)
+        error _: raise Mishap.Refused
+
+def place_of(seat: BlockGroups::Seat) -> PopulationFit::Place:
+    PopulationFit::Place{rank: seat.rank, timeout: seat.timeout, sockets: seat.sockets, message: seat.message}
+
+def rule() -> NetworkRule:
+    rows = DenseNetworks::rule_for_rows(0.0, Descent.Plain)
+    NetworkRule{..rows, dt: 0.1, tau_m: 0.4, tau_r: 0.3}
+
+def fitting_of(share: Share) -> Fitting error[Mishap] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+    Fitting{
+        inputs: wave(share, Inputs, 0.7), targets: wave(share, Outputs, 0.3), rates: [0.05 for _ in 0..<Passes], best: try population(share),
+        losses: [0.0 for _ in 0..<Passes * Networks], scores: [0.0 for _ in 0..<Passes * Networks], seconds: [0.0 for _ in 0..<Passes], passes: []
+    }
+
+def plan_of(fitting: mutable Fitting&) -> NetworkFitting::FitPlan can[Abort.Panic]:
+    NetworkFitting::FitPlan{rates: fitting.rates[:], chunk: 3, copies: 1, shuffled: true, hold: 1, seed: 4, seed_above: null, below: false, rested: true, patience: 0, margin: 0.0, restored: true}
+
+def lessons_of(fitting: mutable Fitting&) -> NetworkFitting::Lessons can[Abort.Panic]:
+    NetworkFitting::Lessons{inputs: fitting.inputs[:], targets: fitting.targets[:]}
+
+def nothing_of(fitting: mutable Fitting&) -> NetworkFitting::Lessons can[Abort.Panic]:
+    NetworkFitting::Lessons{inputs: fitting.inputs[0:0], targets: fitting.targets[0:0]}
+
+def record_of(fitting: mutable Fitting&) -> NetworkFitting::FitRecord can[Abort.Panic]:
+    NetworkFitting::FitRecord{losses: fitting.losses[:], validation: fitting.losses[0:0], seconds: fitting.seconds[:], passes: fitting.passes[:]}
+
+def memory_of(fitting: mutable Fitting&) -> NetworkFitting::FitMemory can[Abort.Panic]:
+    NetworkFitting::FitMemory{scores: fitting.scores[:], best: DenseNetworks::views(&fitting.best), examination: NetworkFitting::Examination{inputs: fitting.inputs[0:0], hold: 1}, resumed: false}
+
+# Fit the networks of SHARE on this processor, and answer their cells.
+def fitted_here(place: PopulationFit::Place, share: Share, fitting: mutable Fitting&, wish: Wish) -> darray[f32] error[Mishap, FitError] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+    own: mutable OwnedNetwork = try population(share)
+    can Cancellation with Uncancelled():
+        can Observation with Judging(DenseNetworks::views(&own), wish):
+            try PopulationFit::observed(place, DenseNetworks::views(&own), rule(), plan_of(fitting), lessons_of(fitting), nothing_of(fitting), record_of(fitting), memory_of(fitting))
+    own.cells.clone()
+
+# The same on a copy on DEVICE.
+def fitted_there(place: PopulationFit::Place, share: Share, device: uintptr, fitting: mutable Fitting&, wish: Wish) -> darray[f32] error[Mishap, FitError] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic]:
+    network =
+        catch NetworkHandles::held(try population(share)):
+            number: number
+            error _: raise Mishap.Refused
+    defer block:
+        catch NetworkHandles::release(network):
+            _: pass
+            error _: pass
+    message: mutable u8[256] = []
+    copy =
+        catch DeviceNetworks::lent(network, device, message[:]):
+            copy: copy
+            error _: raise Mishap.Refused
+    defer block:
+        DeviceNetworks::released(copy)
+    catch DeviceNetworks::up_to_date(network, message[:]):
+        owned:
+            can Cancellation with Uncancelled():
+                can Observation with Judging(DenseNetworks::views(owned), wish):
+                    try PopulationFit::observed_on(place, DeviceNetworks::lying_at(copy), rule(), plan_of(fitting), lessons_of(fitting), nothing_of(fitting), record_of(fitting), memory_of(fitting), message[:], 0)
+            owned.cells.clone()
+        error _: raise Mishap.Refused
+
+def fitted(place: PopulationFit::Place, share: Share, device: uintptr, fitting: mutable Fitting&, wish: Wish) -> darray[f32] error[Mishap, FitError] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic]:
+    return try fitted_here(place, share, fitting, wish) if device == 0 or share.count == 0
+    try fitted_there(place, share, device, fitting, wish)
+
+def near[Number](left: view[Number], right: view[Number]) -> bool can[Abort.Panic]:
+    left.len == right.len and all index in 0..<left.len where fabs(left[index].f64() - right[index].f64()) < Near
+
+# The fit of all networks, which one observer ends early, leaves in every process what one process alone gets, and the
+# best networks at the end.
+def fits_as_one(seat: BlockGroups::Seat, share: Share, device: uintptr) -> bool error[Mishap, FitError] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic]:
+    alone: mutable Fitting = try fitting_of(share_of(0, 1))
+    expected =
+        silent: mutable u8[256] = []
+        nobody: i32[1] = [-1]
+        try fitted(PopulationFit::Place{rank: 0, timeout: 20, sockets: nobody[:], message: silent[:]}, share_of(0, 1), device, &alone, Wish.End)
+    own: mutable Fitting = try fitting_of(share)
+    wish = Wish.End if seat.rank.usize() == seat.sockets.len - 1 else Wish.None
+    cells = try fitted(place_of(seat), share, device, &own, wish)
+    return false if own.passes[0] != (Last + 1).u64() or own.passes[0] != alone.passes[0] or own.passes[1] != alone.passes[1]
+    size = expected.count / Networks
+    near[f64](own.losses[:], alone.losses[:]) and near[f64](own.scores[:], alone.scores[:]) and near[f32](cells[:], expected[share.first * size:(share.first + share.count) * size])
+
+# An observer that gives up on one process ends the fit on all, and the group lives on.
+def gives_up_together(seat: BlockGroups::Seat, share: Share, device: uintptr) -> bool error[Mishap] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic]:
+    own: mutable Fitting = try fitting_of(share)
+    ended = catch fitted(place_of(seat), share, device, &own, Wish.GiveUp if seat.rank == 0 else Wish.None):
+        _: false
+        # The one that gave up knows why, and the others that somebody withdrew.
+        error reason: reason == FitError.Refused if seat.rank == 0 else reason == FitError.Cancelled
+    ended and own.passes[0] == (Last + 1).u64() and Group::barrier(seat.rank, seat.sockets, seat.timeout, seat.message) != 0
+
+# The number of the first test that fails, or zero.
+def failing(seat: BlockGroups::Seat, device: uintptr) -> i32 error[Mishap, FitError] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic]:
+    share = share_of(seat.rank, seat.sockets.len)
+    return 1 if not try fits_as_one(seat, share, device)
+    0 if (try gives_up_together(seat, share, device)) else 2
+
+def on_device(seat: BlockGroups::Seat, name: cstr, folder: cstr) -> i32 error[Mishap, FitError] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic, Blocking.IO, SharedLibrary.Load]:
+    message: mutable u8[256] = []
+    chosen =
+        catch DeviceNames::chosen(sview(name, 0, -1)):
+            choice: choice
+            error _: raise Mishap.Refused
+    device =
+        catch GpuLibrary::open(chosen, folder, message[:]):
+            handle: handle
+            error _: raise Mishap.Refused
+    defer block:
+        GpuLibrary::close(device)
+    try failing(seat, device)
+
+def tested(arguments: view[cstr]) -> i32 error[Mishap, FitError] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic, Blocking.IO, SharedLibrary.Load, Thread.Sleep]:
+    message: mutable u8[512] = []
+    group: mutable JoinedGroup[Held] = try joined(message[:])
+    defer block:
+        JoinedGroups::leave(move group)
+    try everywhere(BlockGroups::seat_in(&group, message[:]), arguments)
+
+# The tests on the processor, and on the device that the arguments name.
+def everywhere(seat: BlockGroups::Seat, arguments: view[cstr]) -> i32 error[Mishap, FitError] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic, Blocking.IO, SharedLibrary.Load]:
+    here = try failing(seat, 0)
+    return try on_device(seat, arguments[1], arguments[2]) if here == 0 and arguments.len > 2
+    here + 10 if here != 0 else 0
+
+# The group that the launcher has started this process in.
+def joined(message: mutable view[u8]) -> JoinedGroup[Held] error[Mishap] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast, Thread.Sleep]:
+    catch JoinedGroups::from_environment(20, message):
+        group: move group
+        error _: raise Mishap.Refused
+
+def main(argc: i64, argv: mutable void&) -> i32 can[Unsafe, Memory{Allocate,Release}, Abort.Panic, Blocking.IO, SharedLibrary.Load, Thread.Sleep]:
+    arguments: darray[cstr] = Program::arguments(argc, argv)
+    catch tested(arguments[:]):
+        status: status
+        error _: 30

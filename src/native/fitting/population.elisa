@@ -16,18 +16,49 @@ fit or the group was lost, and `message` says how. When any process's
 A process has the networks that `elisa_group_share` gives it. Where there are
 fewer networks than processes, it may have none: it then passes the counts of a
 network without cells, and no frames.
+
+`elisa_population_fit_observed` is the same fit as Elisa Learn's
+`elisa_learn_network_fit_observed_on` takes it, and `observer` says what comes between
+the passes. The networks are `counts` and `cells`, or where `copy` is not zero those
+that `elisa_learn_device_network_open` copied to a GPU and answered that number for.
+`timed` other than zero takes the phases of the steps there apart, whose times the copy then reports.
+`place` may name a device for networks that are no such copy, but no trainer.
+`refusal` receives why a device failed.
+Each process scores its own networks and its `watch` is called at the same time as
+the others', without any message under way, so it may use the group. `scores`, like
+`losses`, has room for every network of all the processes. When one `watch` ends the
+fit or gives it up, it ends for all. Rank 0 writes the networks of all processes to
+its `network_path`, which the others must give too, though they write nothing there.
+A `fit_path` is each process's own, and all must go on from the same pass.
 """
 include "../group.elisa"
 include "std:sha256.elisa"
 include "std:elisacore_fmt_float.elisa"
 include "interface/flag.elisa"
 include "interface/network_settings.elisa"
+include "interface/observed_fits.elisa"
 include "./population_fit.elisa"
 include "../populations/population_calls.elisa"
 
 module PopulationInterface:
     private:
+        const Success: i32 = 0
         const Shape: i32 = 1
+
+        # The passes of the networks here, wherever they are, beside those of the other processes.
+        def fitted(network: DenseNetwork, rule: ElisaLearnNetworkRule&, plan: ElisaLearnFitPlan&, observer: ElisaLearnFitObserver&, rates: view[f64], inputs: view[f32], targets: view[f32], held_inputs: view[f32], held_targets: view[f32], scored_inputs: view[f32], labels: view[i64], answers: view[f64], losses: mutable view[f64], validation: mutable view[f64], scores: mutable view[f64], seconds: mutable view[f64], passes: mutable view[u64], best_counts: mutable view[u64], best_cells: mutable view[f32], place: mutable ElisaLearnFitPlace&, site: FitSite, refusal: mutable view[u8], cancelled: u32&?, seat: PopulationFit::Place) -> i32 can[Abort.Panic, Memory.Allocate, Memory.Release, Blocking.IO, Unsafe.PointerCast, Unsafe.IndirectCall]:
+            digest =
+                more: u64[4] = [1 if validation.len > 0 else 0, 1, 1 if scores.len > 0 else 0, 0 if observer.network_path == null else 1]
+                PopulationFit::agreement(network, DeviceFits::plan_at(place, plan, rates), more[:])
+            shares: mutable darray[u64] = [0 for _ in seat.sockets]
+            worst: mutable u64[1] = [0]
+            status: mutable i32[1] = [Success]
+            membership = PopulationFit::Membership{place: seat, digest: digest[:], shares: shares[:], worst: worst[:], watched: true}
+            can Cancellation with Flagged(cancelled):
+                can Companions with PopulationFit::Processes(membership):
+                    catch ObservedFits::observed(network, rule, plan, observer, rates, inputs, targets, held_inputs, held_targets, scored_inputs, labels, answers, losses, validation, scores, seconds, passes, best_counts, best_cells, place, site, refusal, status[:], cancelled):
+                        _: Success
+                        error reason: ObservedFits::status_of(PopulationFit::parted(membership, reason), status[0])
 
     public:
         def fit(counts: mutable view[u64], cells: mutable view[f32], rule: ElisaLearnNetworkRule&, plan: ElisaLearnFitPlan&, rates: view[f64], inputs: view[f32], targets: view[f32], held_inputs: view[f32], held_targets: view[f32], losses: mutable view[f64], validation: mutable view[f64], seconds: mutable view[f64], passes: mutable view[u64], cancelled: u32&?, rank: u32, sockets: view[i32], timeout: u32, message: mutable view[u8]) -> i32 can[Abort.Panic, Memory.Allocate, Unsafe.PointerCast]:
@@ -37,4 +68,14 @@ module PopulationInterface:
                     _: 0
                     error reason: NetworkSettings::status(reason)
 
+        def observed(copy: u64, timed: u32, counts: mutable view[u64], cells: mutable view[f32], rule: ElisaLearnNetworkRule&, plan: ElisaLearnFitPlan&, observer: ElisaLearnFitObserver&, rates: view[f64], inputs: view[f32], targets: view[f32], held_inputs: view[f32], held_targets: view[f32], scored_inputs: view[f32], labels: view[i64], answers: view[f64], losses: mutable view[f64], validation: mutable view[f64], scores: mutable view[f64], seconds: mutable view[f64], passes: mutable view[u64], best_counts: mutable view[u64], best_cells: mutable view[f32], place: mutable ElisaLearnFitPlace&, refusal: mutable view[u8], cancelled: u32&?, rank: u32, sockets: view[i32], timeout: u32, message: mutable view[u8]) -> i32 can[Abort.Panic, Memory.Allocate, Memory.Release, Blocking.IO, Unsafe.PointerCast, Unsafe.IndirectCall]:
+            return Shape if rank.usize() >= sockets.len or timeout == 0 or place.trainer != 0 or (copy != 0 and place.device != 0)
+            seat = PopulationFit::Place{rank: rank, timeout: timeout, sockets: sockets, message: message}
+            nowhere: darray[u32] = []
+            return fitted(DenseNetwork{counts: counts, cells: cells}, rule, plan, observer, rates, inputs, targets, held_inputs, held_targets, scored_inputs, labels, answers, losses, validation, scores, seconds, passes, best_counts, best_cells, place, FitSite.Placed(nowhere[:]), refusal, cancelled, seat) if copy == 0
+            catch DeviceNetworks::up_to_date(DeviceNetworks::lying_at(copy).network, refusal):
+                owned: fitted(DenseNetworks::views(owned), rule, plan, observer, rates, inputs, targets, held_inputs, held_targets, scored_inputs, labels, answers, losses, validation, scores, seconds, passes, best_counts, best_cells, place, FitSite.Copied(copy, timed != 0), refusal, cancelled, seat)
+                error _: Shape
+
 export fn elisa_population_fit(counts: mutable view[u64], cells: mutable view[f32], rule: ElisaLearnNetworkRule&, plan: ElisaLearnFitPlan&, rates: view[f64], inputs: view[f32], targets: view[f32], held_inputs: view[f32], held_targets: view[f32], losses: mutable view[f64], validation: mutable view[f64], seconds: mutable view[f64], passes: mutable view[u64], cancelled: u32&?, rank: u32, sockets: view[i32], timeout: u32, message: mutable view[u8]) -> i32 = PopulationInterface::fit
+export fn elisa_population_fit_observed(copy: u64, timed: u32, counts: mutable view[u64], cells: mutable view[f32], rule: ElisaLearnNetworkRule&, plan: ElisaLearnFitPlan&, observer: ElisaLearnFitObserver&, rates: view[f64], inputs: view[f32], targets: view[f32], held_inputs: view[f32], held_targets: view[f32], scored_inputs: view[f32], labels: view[i64], answers: view[f64], losses: mutable view[f64], validation: mutable view[f64], scores: mutable view[f64], seconds: mutable view[f64], passes: mutable view[u64], best_counts: mutable view[u64], best_cells: mutable view[f32], place: mutable ElisaLearnFitPlace&, refusal: mutable view[u8], cancelled: u32&?, rank: u32, sockets: view[i32], timeout: u32, message: mutable view[u8]) -> i32 = PopulationInterface::observed

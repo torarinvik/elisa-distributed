@@ -129,18 +129,20 @@ build/process_checks: tests/native/process_checks.c tests/native/arguments.h tes
 	$(CC) -Wall -Wextra -Werror -O2 -Ibuild -o "$@" "$<" -lpthread
 
 # `make test-native PYTHON=` runs what needs no Python: a C group, and a trainer whose results agree with themselves.
-test-native: native ridge-library population blocks build/ridge_consumer build/group_consumer build/population_consumer build/blocks_consumer build/partners_consumer build/shared_networks build/shared_populations build/process_checks
+test-native: native ridge-library population blocks build/ridge_consumer build/group_consumer build/population_consumer build/blocks_consumer build/partners_consumer build/shared_networks build/shared_populations build/watched_population build/process_checks
 	./build/group_consumer
 	./build/ridge_consumer
 	./build/population_consumer
 	./build/blocks_consumer "$(CORE)/src/elisa_learn"
 	for processes in 1 2 4; do "$(LAUNCHER)" --processes $$processes build/shared_networks $(SHARED_ON) && \
 		"$(LAUNCHER)" --processes $$processes build/partners_consumer $(SHARED_ON) || exit 1; done
+	# With eight processes some have no networks.
+	for processes in 1 2 4 8; do "$(LAUNCHER)" --processes $$processes build/watched_population $(SHARED_ON) || exit 1; done
 	# Each run reads the population that the one before it wrote. There are fewer networks than the most processes.
 	rm -f build/population.checkpoint && kept=new && for processes in 4 8 2 1 3; do \
 		"$(LAUNCHER)" --processes $$processes build/shared_populations build/population.checkpoint build/population.json $$kept $(SHARED_ON) || exit 1; kept=kept; done
 	./build/process_checks "$(LAUNCHER)" build/ridge_train "$(RIDGE_LIBRARY)"
-	for file in build/ridge_train build/ridge_consumer $(RIDGE_LIBRARY) build/group_consumer build/population_consumer build/blocks_consumer build/partners_consumer build/shared_networks build/shared_populations $(POPULATION) $(BLOCKS) $(LAUNCHER); do \
+	for file in build/ridge_train build/ridge_consumer $(RIDGE_LIBRARY) build/group_consumer build/population_consumer build/blocks_consumer build/partners_consumer build/shared_networks build/shared_populations build/watched_population $(POPULATION) $(BLOCKS) $(LAUNCHER); do \
 		$(LINKED) "$$file" > build/linked || exit 1; \
 		if grep -i 'libpython\|Python\.framework' build/linked; then echo "$$file needs Python" >&2; exit 1; fi; \
 	done
@@ -190,10 +192,9 @@ build/elisa_ridge.h: src/native/fitting/ridge_interface.elisa $(FITTING_SOURCES)
 # The fit of a population shared out among processes, which trains with Elisa Learn's networks. Like them it may fuse
 # a product and a sum, which a ridge fit must not.
 POPULATION := src/elisa_le_distributed/_population_fit$(EXTENSION)
+LEARN_SOURCES := $(wildcard $(CORE)/src/*.elisa $(CORE)/src/*/*.elisa $(CORE)/src/gpu/blocks/*.elisa $(CORE)/src/gpu/newton/*.elisa)
 POPULATION_SOURCES := src/native/fitting/population.elisa src/native/fitting/population_fit.elisa $(NATIVE_SOURCES) \
-	$(wildcard src/native/populations/*.elisa) src/native/blocks/block_group.elisa $(wildcard $(CORE)/src/checkpoints/*.elisa) \
-	$(wildcard $(CORE)/src/*.elisa $(CORE)/src/networks/*.elisa $(CORE)/src/matrices/*.elisa) $(CORE)/src/objectives/grouping.elisa \
-	$(CORE)/src/control/cancellation.elisa $(CORE)/src/interface/flag.elisa $(CORE)/src/interface/network_settings.elisa
+	$(wildcard src/native/populations/*.elisa) src/native/blocks/block_group.elisa $(LEARN_SOURCES)
 .PHONY: population
 population: $(POPULATION) build/elisa_population.h
 
@@ -219,7 +220,6 @@ build/elisa_population.h: $(POPULATION_SOURCES) $(COMPILER_STAMP)
 # One network that several processes train over blocks. Its gradients are added up as the transport adds them, without
 # fusing a product and a sum.
 BLOCKS := src/elisa_le_distributed/_blocks$(EXTENSION)
-LEARN_SOURCES := $(wildcard $(CORE)/src/*.elisa $(CORE)/src/*/*.elisa $(CORE)/src/gpu/blocks/*.elisa $(CORE)/src/gpu/newton/*.elisa)
 BLOCK_SOURCES := $(wildcard src/native/blocks/*.elisa) $(NATIVE_SOURCES) $(LEARN_SOURCES)
 .PHONY: blocks
 blocks: $(BLOCKS) build/elisa_blocks.h
@@ -238,7 +238,8 @@ build/elisa_blocks.h: src/native/blocks/blocks.elisa $(BLOCK_SOURCES) $(COMPILER
 # Processes that train one of Elisa Learn's networks, or share a population of them, from programs in Elisa alone.
 build/shared_networks: $(BLOCK_SOURCES)
 build/shared_populations: $(wildcard src/native/populations/*.elisa) src/native/fitting/population_fit.elisa $(BLOCK_SOURCES)
-build/shared_networks build/shared_populations: build/%: tests/native/%.elisa $(COMPILER_STAMP)
+build/watched_population: $(POPULATION_SOURCES)
+build/shared_networks build/shared_populations build/watched_population: build/%: tests/native/%.elisa $(COMPILER_STAMP)
 	mkdir -p build
 	"$(ELISAC)" -I "$(CORE)/src" -Wnever-leak=strict -fstrict-fp -O2 -emit exe \
 		$(if $(filter Darwin,$(shell uname -s 2>/dev/null)),-link "-framework Accelerate") -o "$@" "$<"

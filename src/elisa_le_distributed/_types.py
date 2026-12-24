@@ -17,7 +17,8 @@ if TYPE_CHECKING:
     from elisa_learn import BlockPause, HeldOutScore
     # What Elisa Learn names, for the modules of this package.
     from elisa_learn._types import (  # noqa: F401
-        Checkpoint, LayerShape, LayerState, ObservedPlan, PopulationMetrics, PopulationStep)
+        Checkpoint, FitPlan, LayerShape, LayerState, PopulationMetrics, PopulationStep)
+    from elisa_learn.networks._between_passes import BetweenPasses  # noqa: F401
     from typing_extensions import Buffer
 
     from ._population import DistributedPopulation

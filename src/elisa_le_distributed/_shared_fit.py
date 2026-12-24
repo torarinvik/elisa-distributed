@@ -13,6 +13,7 @@ from ._population_library import population_library
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from elisa_learn.networks._dense_network import Elsewhere
     from elisa_learn.networks._native_fit import Fitted
 
     from ._population import DistributedPopulation
@@ -48,7 +49,7 @@ def taken_together(group: ProcessGroup, everyone: int,
 
     `prepared` gives the function that trains this process's networks beside the companions it is handed.
     """
-    function = population_library().elisa_population_fit
+    library = population_library()
     try:
         take = prepared()
     except (TypeError, ValueError):
@@ -62,16 +63,21 @@ def taken_together(group: ProcessGroup, everyone: int,
 
     message = create_string_buffer(_MESSAGE_BYTES)
 
-    def fit(*arguments: object) -> int:
-        return group._lent(lambda rank, sockets, size, timeout: function(
-            *arguments, rank, sockets, size, timeout, message, _MESSAGE_BYTES))
+    def seated(function: Callable[..., int]) -> Callable[..., int]:
+        def called(*arguments: object) -> int:
+            return group._lent(lambda rank, sockets, size, timeout: function(
+                *arguments, rank, sockets, size, timeout, message, _MESSAGE_BYTES))
+        return called
+
+    def observed(elsewhere: Elsewhere, *arguments: object) -> int:
+        return seated(library.elisa_population_fit_observed)(elsewhere.copy, elsewhere.timed, *arguments)
 
     def explained(status: int) -> str:
         from elisa_learn._library_binding import explained as reason
         return message.value.decode(errors="replace") or reason(status)
 
     try:
-        return take(companions=Companions(everyone, fit, explained))
+        return take(companions=Companions(everyone, seated(library.elisa_population_fit), observed, explained, group._lock))
     except (FitStopped, NetworkError) as stopped:
         if stopped.status in (_CANCELLED, _PARTED):
             raise GroupError(group._described(message)) from None
