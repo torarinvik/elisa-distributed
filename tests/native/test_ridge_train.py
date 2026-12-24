@@ -8,6 +8,7 @@ import struct
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from array import array
 from pathlib import Path
@@ -86,6 +87,16 @@ class RidgeTrainTest(unittest.TestCase):
     def left(self) -> list[str]:
         return sorted(path.name for path in self.folder.iterdir() if ".part-" in path.name)
 
+    def wait_for_a_part(self, name: str, command: subprocess.Popen[str]) -> None:
+        """Until a worker of the running command has kept its part whole. Drafts of a part have a further suffix."""
+        deadline = time.monotonic() + TIMEOUT * 6
+        while not any(not path.suffixes[1:] for path in self.folder.glob(f"{name}.part-*")):
+            if command.poll() is not None:
+                self.fail(f"the trainer ended with status {command.returncode} before it kept a part")
+            if time.monotonic() > deadline:
+                self.fail(f"the trainer kept no part within {TIMEOUT * 6} seconds")
+            time.sleep(0.005)
+
     def test_agrees_with_one_learner_and_with_python(self) -> None:
         # More processes than rows leaves some without any.
         for count in (3, 2501):
@@ -147,11 +158,12 @@ class RidgeTrainTest(unittest.TestCase):
         self.assertEqual(self.train("whole", "--processes", 2).returncode, 0)
         command = subprocess.Popen([PROGRAM, self.rows, self.folder / "again", "--penalty", "0.5", "--processes", "2",
                                     "--save-every", "1024"], stderr=subprocess.PIPE, text=True)
-        timer = threading.Timer(0.15, command.kill)
-        timer.start()
-        # The pipe closes once the workers, which hold its other end, have gone too.
-        command.communicate(timeout=TIMEOUT * 6)
-        timer.join()
+        try:
+            self.wait_for_a_part("again", command)
+        finally:
+            command.kill()
+            # The pipe closes once the workers, which hold its other end, have gone too.
+            command.communicate(timeout=TIMEOUT * 6)
         self.assertEqual(command.returncode, -signal.SIGKILL)
         self.assertFalse((self.folder / "again").exists())
         self.assertNotEqual(self.left(), [])
