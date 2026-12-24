@@ -8,7 +8,6 @@ import json
 import os
 import signal
 import sys
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -129,7 +128,6 @@ def withdrawn(group: ProcessGroup) -> dict[str, Any]:
     """One process is interrupted in a long fit, and the others learn of it."""
     population = DistributedPopulation.from_widths(COUNT, BATCH, WIDTHS, group=group, seed=5)
     function = _shared_fit._function()
-    assert function is not None
     learning = interrupted_once_it_learns(function) if group.rank == 1 else function
     try:
         with patch.object(_shared_fit, "_function", lambda: learning):
@@ -158,38 +156,50 @@ def diverging(group: ProcessGroup) -> dict[str, Any]:
     return {"messages": messages}
 
 
-def heeding(group: ProcessGroup) -> dict[str, Any]:
-    """How often fits call what a caller has put in place of a method, on the population and in its group, and how many
-    of them the library took."""
-    report, calls = {}, []
+def refused(group: ProcessGroup) -> dict[str, Any]:
+    """What a fit says on this process where one process cannot take part, and whether the group can go on afterwards."""
+    said = {}
+
+    def fit(name: str, population: DistributedPopulation) -> None:
+        try:
+            population.fit(frames(1, 3), frames(2, 2), **TIMING, eta=0.05, epochs=2)
+        except (GroupError, ImportError, TypeError) as error:
+            said[name] = [type(error).__name__, str(error)]
+
+    def made(kind: type[DistributedPopulation] = DistributedPopulation) -> DistributedPopulation:
+        return kind.from_widths(COUNT, BATCH, WIDTHS, group=group, seed=5)
+
+    class Watching(DistributedPopulation):
+        def evaluate(self, *arguments: object, **settings: object) -> tuple[float, ...]:
+            return super().evaluate(*arguments, **settings)
+
+    class Named(DistributedPopulation):
+        """Has nothing of its own that a fit would call."""
+
     for name in ("train", "evaluate", "reset_state", "save", "state_dicts", "load_state_dicts"):
-        population = DistributedPopulation.from_widths(COUNT, BATCH, WIDTHS, group=group, seed=5)
-        method = getattr(population, name)
-
-        def called(*arguments: object, _name: str = name, _method: Callable[..., object] = method, **settings: object) -> object:
-            calls.append(_name)
-            return _method(*arguments, **settings)
-
-        setattr(population, name, called)
-        with tempfile.TemporaryDirectory() as folder:
-            _, natively = fitted(population, {"held": True, "restore_best": True}, epochs=2, checkpoint=Path(folder) / "kept")
-        report[name] = calls.count(name), natively
+        population = made()
+        if group.rank == 1:
+            setattr(population, name, getattr(population, name))
+        fit(name, population)
+    fit("a class of the caller's", made(Watching))
+    fit("a class without methods", made(Named))
+    path = _shared_fit.library_path("_nowhere") if group.rank == 1 else _shared_fit.library_path("_population_fit")
+    _shared_fit._function.cache_clear()
+    with patch.object(_shared_fit, "library_path", lambda _: path):
+        fit("no library", made())
+    _shared_fit._function.cache_clear()
 
     class Counting(ProcessGroup):
         def all_gather_bytes(self, payload: bytes) -> list[bytes]:
-            calls.append("all_gather_bytes")
             return super().all_gather_bytes(payload)
 
     with Counting(0, 1, port=free_port()) as alone:
-        population = DistributedPopulation.from_widths(COUNT, BATCH, WIDTHS, group=alone, seed=5)
-        calls.clear()
-        _, natively = fitted(population, {}, epochs=2)
-        report["all_gather_bytes"] = calls.count("all_gather_bytes"), natively
-    return report
+        fit("a group of the caller's", DistributedPopulation.from_widths(COUNT, BATCH, WIDTHS, group=alone, seed=5))
+    return {"said": said, "together": group.all_gather_objects(group.rank)}
 
 
 if __name__ == "__main__":
     with ProcessGroup.from_environment(timeout=30) as members:
         case, folder = {"alike": alike, "aged": aged, "mixed": mixed, "withdrawn": withdrawn, "different": different,
-                        "diverging": diverging, "heeding": heeding}[sys.argv[1]], Path(sys.argv[2])
+                        "diverging": diverging, "refused": refused}[sys.argv[1]], Path(sys.argv[2])
         (folder / f"{members.rank}.json").write_text(json.dumps(case(members)))

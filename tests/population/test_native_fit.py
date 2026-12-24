@@ -71,12 +71,21 @@ class NativeFitTest(unittest.TestCase):
             self.assertEqual(report["error"], "GroupError")
             self.assertIn("different plans", report["message"])
 
-    def test_methods_of_the_callers_own_are_called(self) -> None:
-        for report in self.reports("heeding", 2):
-            for name, (calls, natively) in report.items():
-                with self.subTest(method=name):
-                    self.assertGreater(calls, 0)
-                    self.assertEqual(natively, 0)
+    def test_a_process_that_cannot_take_part_ends_the_fit_of_all(self) -> None:
+        first, second = self.reports("refused", 2)
+        for report in (first, second):
+            self.assertEqual(report["together"], [0, 1])
+            self.assertNotIn("a class without methods", report["said"])
+            for own, name in (("a class of the caller's", "evaluate"), ("a group of the caller's", "all_gather_bytes")):
+                kind, text = report["said"][own]
+                self.assertEqual(kind, "TypeError")
+                self.assertIn(f"own {name}", text)
+        for name in ("train", "evaluate", "reset_state", "save", "state_dicts", "load_state_dicts", "no library"):
+            with self.subTest(name=name):
+                self.assertEqual(second["said"][name][0], "ImportError" if name == "no library" else "TypeError")
+                self.assertIn("make population" if name == "no library" else f"own {name}", second["said"][name][1])
+                self.assertEqual(first["said"][name][0], "GroupError")
+                self.assertIn("another process could not take its part", first["said"][name][1])
 
     def test_divergence_is_reported_alike(self) -> None:
         for report in self.reports("diverging", 2):

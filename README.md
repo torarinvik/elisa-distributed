@@ -51,11 +51,14 @@ while they train. They exchange only what reports on every network:
 Predictions stay with the process that made them, since rates are large
 and a score needs only its own networks'.
 
-Once `make population CORE=../elisa-learn` has built it, `fit` takes all its
-passes in one native call on each process, with the same results. The passes
-stay in Python where a `callback`, `score`, `checkpoint` or `verbose` comes
-between them, on a GPU, for fewer than ten chunks, or where any one process
-needs it. When one process is interrupted or fails, the others end the fit
+`fit` needs the library that `make population CORE=../elisa-learn` builds, which
+takes all its passes in one native call on each process. It raises an
+`ImportError` without it. Passes with a `callback`, `score`, `checkpoint` or
+`verbose` between them, on a GPU, or fewer than ten chunks still go through
+Python, with the same results. The library would not call a `train`, `evaluate` or
+other method of your own, so `fit` refuses a population that has one with a
+`TypeError`: use `callback` or `score`, or call `train` in a loop of your own.
+When one process is interrupted or fails, the others end the fit
 with a `GroupError` that says so.
 
 A C program makes the same call, `elisa_population_fit`, over the
