@@ -12,6 +12,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+
+#include "arguments.h"
 #endif
 
 enum { WIDTH = 256, OUTPUTS = 2, ROWS = 24000, PROCESSES = 3, MACHINES = 3, INTERRUPTED = 130 };
@@ -195,14 +197,10 @@ static int gone(int number) { return gone_within(number, 20000); }
 
 /* The rank of the trainer's worker NUMBER and the port at which it meets the others, from its arguments. */
 static int seated(int number, int *rank, int *port) {
-    char command[64], line[8192] = "";
-    snprintf(command, sizeof command, "ps -ww -o args= -p %d", number);
-    FILE *listed = popen(command, "r");
-    REQUIRE(listed != NULL);
-    int read = fgets(line, sizeof line, listed) != NULL;
-    pclose(listed);
+    char line[8192];
+    if (!arguments_of(number, line, sizeof line)) return 0;
     const char *place = strstr(line, "--worker ");
-    return read && place != NULL && sscanf(place, "--worker %d %*d %d", rank, port) == 2;
+    return place != NULL && sscanf(place, "--worker %d %*d %d", rank, port) == 2;
 }
 
 /* Stop all workers of the trainer NUMBER at once, before they meet, and tell which they are, by rank, and the path at which

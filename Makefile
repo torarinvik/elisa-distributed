@@ -120,7 +120,7 @@ build/blocks_consumer: tests/native/blocks_consumer.c tests/native/members.h bui
 		-lm -lpthread $(if $(filter Darwin,$(shell uname -s 2>/dev/null)),-framework Accelerate)
 
 # The launcher and the trainer when their processes fail, are killed or are asked to stop.
-build/process_checks: tests/native/process_checks.c tests/native/members.h build/elisa_ridge.h
+build/process_checks: tests/native/process_checks.c tests/native/arguments.h tests/native/members.h build/elisa_ridge.h
 	$(CC) -Wall -Wextra -Werror -O2 -Ibuild -o "$@" "$<" -lpthread
 
 # `make test-native PYTHON=` runs what needs no Python: a C group, and a trainer whose results agree with themselves.
