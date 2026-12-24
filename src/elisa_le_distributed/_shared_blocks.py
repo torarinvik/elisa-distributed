@@ -62,6 +62,9 @@ _LARGEST_COUNT: Final = 2**32
 # the last and whether the inverses are those of the factors; and the place of a curvature whose matrices the device has.
 _BLOCKS, _FOLDS, _KEPT, _REFUSED, _CONTINUES, _INVERTED = range(6)
 _ON_DEVICE = 1
+# With a lower damping floor Elisa Learn leaves the curvature of a network on a GPU to the processor.
+_GPU_FLOOR = 0.001
+_ANEW = "begin the curvature anew in a network made from state_dict()"
 # The names of a device's functions, in the order the library takes their addresses.
 _ENTRIES: Final = ("run_blocks", "read_blocks", "write_blocks", "read", "write", "newton", "read_curvature",
                    "write_curvature", "invert_curvature")
@@ -189,6 +192,10 @@ def check_threads(threads: int) -> int:
     return threads
 
 
+class CurvatureLost(ValueError):
+    """A call would go on without the curvature that the network has, or leave it out of a checkpoint."""
+
+
 class SharedBlocks:
     """One process's share of a network that a group trains, as the library sees it."""
 
@@ -198,9 +205,16 @@ class SharedBlocks:
         self._processor: ProcessorTraining | None = None
         # What a checkpoint said of the curvature, until a step along it makes a place for that.
         self._resumed: _Progress | None = None
+        # Whether that curvature is gone.
+        self._lost = False
         # How far the processor's blocks have come, and what the first step along the curvature settled.
         self._reached = _Progress()
         self._settled: _Curvature | None = None
+
+    @property
+    def awaits_curvature(self) -> bool:
+        """Whether a checkpoint brought a curvature to a GPU that no step has gone along yet, even if it is lost by now."""
+        return self._resumed is not None or self._lost
 
     @property
     def _trainer(self) -> GPUTraining | ProcessorTraining:
@@ -241,7 +255,11 @@ class SharedBlocks:
                                             chosen["epsilon"], model._adam_steps)
         rule.momentum, rule.nesterov, rule.adam = momentum, nesterov, adam["stepping"]
         rule.second_decay, rule.epsilon = adam["second_decay"], adam["epsilon"]
-        model._start_moments(_wanted_moments(momentum, adam))
+        moments = _wanted_moments(momentum, adam)
+        if self._resumed is not None and model._gpu is not None and not all(map(model._gpu.keeps, moments)):
+            # The averages need a new trainer on the GPU, which does not have what the checkpoint brought.
+            self._resumed, self._lost = None, True
+        model._start_moments(moments)
         return rule, _Curvature(), shared["length"]
 
     def _curvature(self, plan: BlockPlan) -> _Curvature | None:
@@ -250,9 +268,18 @@ class SharedBlocks:
         The network keeps the settings of the first call that stepped along its curvature.
         """
         gpu, first = self._model._gpu, self._settled
+        if self._lost:
+            raise CurvatureLost("the checkpoint's curvature is lost, since the GPU made room for the averages of momentum or Adam "
+                                f"before a step along it: train along it first after resume(), or {_ANEW}")
         if gpu is not None:
+            # The first plan settles for good where the curvature is.
+            if self._resumed is not None and plan.damping_floor < _GPU_FLOOR:
+                raise CurvatureLost("the checkpoint's curvature is on the GPU, which divides by it only with a damping_floor of "
+                                    f"{_GPU_FLOOR} or more: train with such a floor, or {_ANEW}")
             gpu.settle(plan)
             if gpu._report().curvature != _ON_DEVICE:
+                if self._resumed is not None:
+                    raise CurvatureLost(f"this GPU leaves the curvature to the processor, which has none of the checkpoint's: {_ANEW}")
                 return None
         elif first is not None:
             plan.curvature_decay, plan.damping_floor, plan.step_bound = first.decay, first.damping_floor, first.step_bound
@@ -303,6 +330,10 @@ class SharedBlocks:
 
     def save(self, path: FilePath) -> None:
         """Write a checkpoint of the whole training to `path`, from rank 0."""
+        gpu = self._model._gpu
+        if gpu is not None and gpu._report().curvature not in (0, _ON_DEVICE):
+            raise CurvatureLost("a checkpoint takes the curvature from the GPU, and with a damping_floor below "
+                                f"{_GPU_FLOOR} the processor has it: train with a larger floor, or keep state_dict(), which leaves the curvature out")
         self._kept("save", path)
 
     def resume(self, path: FilePath) -> None:
@@ -315,6 +346,7 @@ class SharedBlocks:
         self._explained(described)
         self._model._start_moments(("velocity", "second_moment")[:found[2]])
         self._kept("resume", path)
+        self._lost = False
         self._follow_scales()
 
     def _follow_scales(self) -> None:

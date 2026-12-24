@@ -274,6 +274,13 @@ the other, with the same losses apart from rounding. Those that the processor
 writes with a curvature hold it in double precision, and versions of this package
 before that refuse them.
 
+A GPU keeps the curvature while `damping_floor` is at least 0.001. With a lower
+one, `checkpoint` refuses to write a file without it, and so does the first step
+along a resumed curvature. If a resumed network trains with momentum or Adam
+before that step and needs room for their averages, the curvature is lost, and
+the step is refused. In each case a network made from `state_dict()` begins the
+curvature anew.
+
 `train_blocks(..., cancelled=request)` ends before its next block once any
 thread of any process has called `request.set()`, where `request` is an
 `elisa_learn._library_binding.Cancellation`. Every process then raises

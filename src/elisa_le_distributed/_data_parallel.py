@@ -227,13 +227,14 @@ class DataParallelNetwork:
         # training that a caller has given `local` is asked for each block.
         by_itself = self.device != "cpu" and (before_step is not None and self._group.size == 1
                                               or "train_blocks" in vars(self._local))
-        prepared, mistake = (None, None) if by_itself else self._prepared(inputs, targets, settings)
-        way = (_shared_blocks.LIBRARY if prepared is not None
-               else _shared_blocks.UNABLE if self.device == "cpu" else _shared_blocks.PYTHON)
+        # The library alone knows how to go on along a checkpoint's curvature, so it settles that before anyone trains.
+        prepared, mistake = ((None, None) if by_itself and not self._shared.awaits_curvature
+                             else self._prepared(inputs, targets, settings))
+        way = self._way(prepared is not None, by_itself, mistake)
         ways = _shared_blocks.ways(self._group, way)
         if _shared_blocks.UNABLE in ways:
             raise self._unable(way, ways, mistake)
-        if prepared is not None and _shared_blocks.PYTHON not in ways:
+        if prepared is not None and set(ways) == {_shared_blocks.LIBRARY}:
             return self._shared.train(*prepared, cancelled=Cancellation() if cancelled is None else cancelled,
                                       before_step=before_step)
         if cancelled is not None:
@@ -250,11 +251,18 @@ class DataParallelNetwork:
                                         first_sample=self._samples.start, whole_batch=self._batch,
                                         before_step=hook, **settings)
 
+    def _way(self, prepared: bool, by_itself: bool, mistake: Exception | None) -> bytes:
+        """How this process can take a call."""
+        if prepared:
+            return _shared_blocks.PYTHON if by_itself else _shared_blocks.LIBRARY
+        unable = self.device == "cpu" or isinstance(mistake, _shared_blocks.CurvatureLost)
+        return _shared_blocks.UNABLE if unable else _shared_blocks.PYTHON
+
     def _prepared(self, inputs: Frames, targets: Frames, settings: Mapping[str, object]
                   ) -> tuple[Prepared | None, Exception | None]:
         """What the library takes for a call, or None, and the mistake that kept this process from it, or None. What
         the library takes is how, both kinds of frames and the number of steps."""
-        if "train_blocks" in vars(self._local):
+        if self.device == "cpu" and "train_blocks" in vars(self._local):
             return None, TypeError("on the processor the library trains the network and would not call the train_blocks "
                                    "that was put on `local`: put it on the DataParallelNetwork instead")
         if not _shared_blocks.available():
