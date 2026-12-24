@@ -4,6 +4,7 @@ machines, without any host language:
 
     ridge_train ROWS CHECKPOINT --penalty P [--processes N] [--retries R]
                 [--save-every ROWS] [--timeout SECONDS] [--resume]
+                [--keep-rounding]
 
 Each process learns an equal run of the rows in ROWS, and a fixed tree merges
 what they learned. CHECKPOINT is an Elisa Learn ridge checkpoint, which any
@@ -11,7 +12,9 @@ caller of that library can load. While it works, each process keeps its part
 beside CHECKPOINT. When a process is lost, the others stop, and all start
 again from their parts, up to R times. Rows that cannot be used end the run at
 once. With --resume a new run starts from the
-parts an interrupted one left, which must have used the same rows.
+parts an interrupted one left, which must have used the same rows. With
+--keep-rounding the learners keep what rounding takes from their numbers, for
+rows whose features nearly repeat each other.
 
 Each process is this program again, started as `ridge_train --worker` with its
 rank and its part of the job.
@@ -21,6 +24,7 @@ The same arguments give the same bytes, however often processes were lost.
     ridge_train ROWS CHECKPOINT --penalty P --machines N --rank R
                 --address HOST [--port PORT] [--everywhere] [--own-rows]
                 [--retries R] [--save-every ROWS] [--timeout SECONDS] [--resume]
+                [--keep-rounding]
 
 Started on each of N machines, with ranks from 0, it teaches that machine's run
 of the rows in ROWS, or all of them with --own-rows, and merges the machines'
@@ -53,7 +57,7 @@ module RidgeTrain:
 
         def explained(reason: TrainError) -> sview:
             match reason:
-                TrainError.Usage: "usage: ridge_train ROWS CHECKPOINT --penalty P [--processes N] [--retries R] [--save-every ROWS] [--timeout SECONDS] [--resume] [--machines N --rank R --address HOST [--port PORT] [--everywhere] [--own-rows]]\n"
+                TrainError.Usage: "usage: ridge_train ROWS CHECKPOINT --penalty P [--processes N] [--retries R] [--save-every ROWS] [--timeout SECONDS] [--resume] [--keep-rounding] [--machines N --rank R --address HOST [--port PORT] [--everywhere] [--own-rows]]\n"
                 TrainError.Rows: "ridge_train: the rows could not be read or are not a rows file\n"
                 TrainError.Learner: "ridge_train: a row is not finite, or the penalty is not positive\n"
                 TrainError.Checkpoint: "ridge_train: a checkpoint could not be read or written\n"
@@ -103,13 +107,14 @@ module RidgeTrain:
         # COMMAND with an option that takes no value, or none where NAME is not one.
         def switched(command: Command, name: cstr) -> Command? can[Abort.Panic]:
             return Command{..command, options: TrainOptions{..command.options, resume: true}} if CommandLine::named(name, "--resume")
+            return Command{..command, options: TrainOptions{..command.options, rounding: Rounding.Kept}} if CommandLine::named(name, "--keep-rounding")
             return Command{..command, place: MachinePlace{..command.place, everywhere: true}} if CommandLine::named(name, "--everywhere")
             return Command{..command, place: MachinePlace{..command.place, own_rows: true}} if CommandLine::named(name, "--own-rows")
             null
 
         def command_of(arguments: view[cstr], program: sview) -> Command error[TrainError] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
             raise TrainError.Usage if arguments.len < 3
-            base = Command{options: TrainOptions{rows: arguments[1], checkpoint: arguments[2], penalty: 0.0, processes: 1, retries: 2, save_every: 65536, timeout: 3600, resume: false, program: program}, place: alone()}
+            base = Command{options: TrainOptions{rows: arguments[1], checkpoint: arguments[2], penalty: 0.0, processes: 1, retries: 2, save_every: 65536, timeout: 3600, resume: false, rounding: Rounding.Dropped, program: program}, place: alone()}
             while index < arguments.len |index: usize = 3, command: Command = base| -> command:
                 if switched(command, arguments[index]) is next:
                     command <- next

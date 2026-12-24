@@ -41,6 +41,8 @@ struct TrainOptions:
     save_every: usize
     timeout: u32
     resume: bool
+    # What the learner of every process does with what rounding takes.
+    rounding: Rounding
     # The program `ridge_train`, which each process runs.
     program: sview
 
@@ -61,7 +63,7 @@ module RidgeTraining:
         # A multiple of the learner's own tile, so that where a run was interrupted does not show in the result.
         const ChunkRows: usize = 1024
         # What a worker is told after its rank: its parent's number, the port, and the job.
-        const WorkerArguments: usize = 11
+        const WorkerArguments: usize = 12
 
         # A worker whose parent has gone gives up, so that nothing outlives the command.
         handler static Orphaned(parent: i32) for Cancellation:
@@ -113,7 +115,7 @@ module RidgeTraining:
                     raise TrainError.Learner
 
         def prior(learner: RidgeLearner, options: TrainOptions&, shape: RowsHeader) -> void error[LearnerError] can[Memory.Allocate, Abort.Panic]:
-            try RidgeLearners::begin(learner, shape.width.u64(), shape.outputs.u64(), options.penalty)
+            try RidgeLearners::begin(learner, shape.width.u64(), shape.outputs.u64(), options.penalty, options.rounding)
             try RidgeLearners::share(learner, options.processes.u64())
 
         def kept(learner: RidgeLearner, own: TrainPart&) -> void error[TrainError] can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe.PointerCast]:
@@ -176,7 +178,7 @@ module RidgeTraining:
         def trained(options: TrainOptions&, rank: u32, parent: i32, port: u16) -> void error[TrainError] can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe.PointerCast, Thread.Sleep]:
             shape = try shape_of(options.rows)
             counts: mutable darray[u64] = [0 for _ in 0..<RidgeLearners::Counts]
-            cells: mutable darray[f64] = try cells_for(shape)
+            cells: mutable darray[f64] = try cells_for(shape, options.rounding)
             own = part(options, shape, rank)
             try completed(RidgeLearner{counts: counts[:], cells: cells[:]}, options, shape, &own, parent, port)
 
@@ -195,7 +197,7 @@ module RidgeTraining:
         # What every worker is told after its rank, each text ended by a zero.
         def shared(options: TrainOptions&, port: u16) -> darray[darray[u8]] can[Memory.Allocate, Abort.Panic]:
             texts: mutable darray[darray[u8]] =
-                numbers: u64[6] = [Program::number().u64(), port.u64(), f64_to_bits(options.penalty), options.processes.u64(), options.save_every.u64(), options.timeout.u64()]
+                numbers: u64[7] = [Program::number().u64(), port.u64(), f64_to_bits(options.penalty), options.processes.u64(), options.save_every.u64(), options.timeout.u64(), 1 if options.rounding == Rounding.Kept else 0]
                 [CommandLine::digits([], number) for number in numbers[:]]
             texts <- texts.push([byte for byte in options.rows[:]])
             texts <- texts.push([byte for byte in options.checkpoint[:]])
@@ -209,9 +211,10 @@ module RidgeTraining:
         def worked(arguments: view[cstr]) -> void error[TrainError] can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe.PointerCast, Thread.Sleep]:
             raise TrainError.Usage if arguments.len != WorkerArguments
             options = TrainOptions{
-                rows: arguments[9], checkpoint: arguments[10], penalty: f64_from_bits(try number_at(arguments, 5)),
+                rows: arguments[10], checkpoint: arguments[11], penalty: f64_from_bits(try number_at(arguments, 5)),
                 processes: (try number_at(arguments, 6)).u32(), retries: 0, save_every: (try number_at(arguments, 7)).usize(),
-                timeout: (try number_at(arguments, 8)).u32(), resume: true, program: ""}
+                timeout: (try number_at(arguments, 8)).u32(), resume: true, program: "",
+                rounding: Rounding.Dropped if (try number_at(arguments, 9)) == 0 else Rounding.Kept}
             rank = (try number_at(arguments, 2)).u32()
             raise TrainError.Usage if rank >= options.processes or options.save_every == 0 or options.timeout == 0
             try trained(&options, rank, (try number_at(arguments, 3)).i32(), (try number_at(arguments, 4)).u16())
@@ -276,6 +279,7 @@ module RidgeTraining:
                 for value in values[:] |name|:
                     name <- name.push(45)
                     name <- CommandLine::digits(name, value)
+            name.extend("-kept" if options.rounding == Rounding.Kept else "")
             name <- name.push(0)
             TrainPart{rank: rank, first: bound(shape.rows, options.processes, rank), last: bound(shape.rows, options.processes, rank + 1), name: name}
 
@@ -294,8 +298,8 @@ module RidgeTraining:
             try begun(learner, options, shape, own)
             try taught(learner, options, shape, own, stream)
 
-        def cells_for(shape: RowsHeader) -> darray[f64] error[TrainError] can[Memory.Allocate, Abort.Panic]:
-            catch RidgeLearners::cells(shape.width.u64(), shape.outputs.u64()):
+        def cells_for(shape: RowsHeader, rounding: Rounding) -> darray[f64] error[TrainError] can[Memory.Allocate, Abort.Panic]:
+            catch RidgeLearners::cells(shape.width.u64(), shape.outputs.u64(), rounding):
                 count: [0.0 for _ in 0..<count]
                 error _: raise TrainError.Rows
 

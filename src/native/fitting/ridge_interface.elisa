@@ -9,6 +9,11 @@ often a process was lost and all went on from what they had kept. The processes
 run the program `ridge_train` (`ridge_train.exe` on Windows), which must lie in
 the folder of the library, or of the program that holds the library's code. The
 environment variable ELISA_RIDGE_TRAIN names it where it lies elsewhere.
+`elisa_ridge_train_rounded` and `elisa_ridge_train_across_rounded` also take what
+the learners do with what rounding takes from their numbers, as
+`elisa_learn_ridge_begin_rounded` does: 0 drops it, as the calls without the
+choice do, and 1 keeps it. All machines must choose the same.
+
 A call that is cancelled beforehand starts nothing. One that is cancelled while
 the checkpoint is written may leave it, and then it is whole.
 
@@ -22,8 +27,8 @@ the machines lost each other, and `message` why they did so last. A call that
 is cancelled ends on this machine, and during the merge on all of them.
 
 `elisa_ridge_fit` merges learners that the processes of a group have taught
-their own rows. Each began with the same penalty and an equal share of it, from
-`elisa_learn_ridge_share`. `identity` is any bytes that must be the same on all
+their own rows. Each began with the same penalty, the same choice about rounding
+and an equal share of the penalty, from `elisa_learn_ridge_share`. `identity` is any bytes that must be the same on all
 of them. Rank 0's learner ends as the whole, solved.
 
 `elisa_ridge_begin` and `elisa_ridge_finish` do the same with packed factors,
@@ -104,8 +109,15 @@ module RidgeInterface:
             def happened(reason: view[u8]) -> void:
                 losses[0] <- losses[0] + 1
 
-        def options_of(job: ElisaRidgeJob&, program: sview) -> TrainOptions:
-            TrainOptions{rows: job.rows, checkpoint: job.checkpoint, penalty: job.penalty, processes: job.processes, retries: job.retries, save_every: job.save_every.usize(), timeout: job.timeout, resume: job.resume != 0, program: program}
+        # The choice behind a number of the C interface, or null.
+        def rounding_of(number: u32) -> Rounding?:
+            match number:
+                0: Rounding.Dropped
+                1: Rounding.Kept
+                _: null
+
+        def options_of(job: ElisaRidgeJob&, rounding: Rounding, program: sview) -> TrainOptions:
+            TrainOptions{rows: job.rows, checkpoint: job.checkpoint, penalty: job.penalty, processes: job.processes, retries: job.retries, save_every: job.save_every.usize(), timeout: job.timeout, resume: job.resume != 0, rounding: rounding, program: program}
 
         # The bytes of TEXT, or none where it is null.
         def bytes_of(text: cstr) -> view[u8] can[Unsafe.PointerCast]:
@@ -189,9 +201,13 @@ module RidgeInterface:
                 _: "unknown status"
 
         def train(job: ElisaRidgeJob&, lost: mutable u32&, cancelled: u32&?) -> i32 can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe{PointerCast,PointerArithmetic}, Thread.Sleep]:
+            train_rounded(job, 0, lost, cancelled)
+
+        def train_rounded(job: ElisaRidgeJob&, rounding: u32, lost: mutable u32&, cancelled: u32&?) -> i32 can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe{PointerCast,PointerArithmetic}, Thread.Sleep]:
+            chosen = get rounding_of(rounding) else return Shape
             program: darray[u8] = program()
             can Losses with Counted():
-                catch RidgeTraining::run(options_of(job, program[:].sview()), cancelled):
+                catch RidgeTraining::run(options_of(job, chosen, program[:].sview()), cancelled):
                     count:
                         lost[0] <- count
                         Success
@@ -199,10 +215,14 @@ module RidgeInterface:
                         training(reason)
 
         def train_across(job: ElisaRidgeJob&, place: ElisaRidgePlace&, lost: mutable u32&, cancelled: u32&?, message: mutable view[u8]) -> i32 can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe{PointerCast,PointerArithmetic}, Thread.Sleep]:
+            train_across_rounded(job, place, 0, lost, cancelled, message)
+
+        def train_across_rounded(job: ElisaRidgeJob&, place: ElisaRidgePlace&, rounding: u32, lost: mutable u32&, cancelled: u32&?, message: mutable view[u8]) -> i32 can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe{PointerCast,PointerArithmetic}, Thread.Sleep]:
+            chosen = get rounding_of(rounding) else return Shape
             return Shape if place.port == 0 or place.port > 65535
             lost[0] <- 0
             can Losses with Tallied(lost):
-                catch RidgeMachines::run(options_of(job, ""), MachinePlace{rank: place.rank, port: place.port.u16(), address: bytes_of(place.address), secret: bytes_of(place.secret), everywhere: place.everywhere != 0, own_rows: place.own_rows != 0}, cancelled, message):
+                catch RidgeMachines::run(options_of(job, chosen, ""), MachinePlace{rank: place.rank, port: place.port.u16(), address: bytes_of(place.address), secret: bytes_of(place.secret), everywhere: place.everywhere != 0, own_rows: place.own_rows != 0}, cancelled, message):
                     _: Success
                     error reason: training(reason)
 
@@ -238,7 +258,9 @@ module RidgeInterface:
 
 export fn elisa_ridge_status_text(status: i32) -> cstr = RidgeInterface::text
 export fn elisa_ridge_train(job: ElisaRidgeJob&, lost: mutable u32&, cancelled: u32&?) -> i32 = RidgeInterface::train
+export fn elisa_ridge_train_rounded(job: ElisaRidgeJob&, rounding: u32, lost: mutable u32&, cancelled: u32&?) -> i32 = RidgeInterface::train_rounded
 export fn elisa_ridge_train_across(job: ElisaRidgeJob&, place: ElisaRidgePlace&, lost: mutable u32&, cancelled: u32&?, message: mutable view[u8]) -> i32 = RidgeInterface::train_across
+export fn elisa_ridge_train_across_rounded(job: ElisaRidgeJob&, place: ElisaRidgePlace&, rounding: u32, lost: mutable u32&, cancelled: u32&?, message: mutable view[u8]) -> i32 = RidgeInterface::train_across_rounded
 export fn elisa_ridge_fit(counts: mutable view[u64], cells: mutable view[f64], identity: view[u8], cancelled: u32&?, rank: u32, sockets: view[i32], ring: view[i32], timeout: u32) -> i32 = RidgeInterface::fit
 export fn elisa_ridge_times(size: u64) -> u64 = RidgeInterface::times
 export fn elisa_ridge_begin(upper: mutable view[f64], targets: mutable view[f64], width: u64, identity: view[u8], probe: uintptr, watched: mutable u32&, rank: u32, sockets: view[i32], timeout: u32, message: mutable view[u8]) -> i32 = RidgeInterface::begin

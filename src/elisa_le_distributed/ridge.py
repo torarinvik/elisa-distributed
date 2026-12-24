@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
 from elisa_learn._library_binding import Cancellation, flag
+from elisa_learn.estimation import Rounding
 
 from . import _ridge  # noqa: F401 - `_ridge.update` adds rows in a callback
 from . import _ridge_library as _native
@@ -53,11 +54,12 @@ class ReductionCancelled(ReductionError):
 
 def train(rows: FilePath, checkpoint: FilePath, *, penalty: float, processes: int = 1,
           save_every: int = 65536, retries: int = 2, timeout: int = 3600, resume: bool = False,
-          cancelled: Cancellation | None = None) -> int:
+          rounding: Rounding = Rounding.DROPPED, cancelled: Cancellation | None = None) -> int:
     """Teach a ridge learner the rows of a file with processes of its own on this machine, as `build/ridge_train` does.
 
     The answer is how often a process was lost and all went on from what they had kept. `cancelled` or Ctrl-C ends the
-    training, whose parts then stay beside `checkpoint` for a call with `resume`.
+    training, whose parts then stay beside `checkpoint` for a call with `resume`. `rounding` is the learner's, as for
+    Elisa Learn's `RidgeLearner`.
     """
     from ._shared_blocks import finished
 
@@ -70,7 +72,7 @@ def train(rows: FilePath, checkpoint: FilePath, *, penalty: float, processes: in
 
     def call() -> int:
         status, lost[0] = _native.train(rows, checkpoint, penalty, processes, save_every, retries, timeout, resume,
-                                        flag(request))
+                                        rounding.value, flag(request))
         return status
 
     status = finished(call, request)
@@ -84,7 +86,7 @@ def train(rows: FilePath, checkpoint: FilePath, *, penalty: float, processes: in
 def train_across(rows: FilePath, checkpoint: FilePath, *, penalty: float, rank: int, machines: int,
                  address: str, port: int = DEFAULT_PORT, secret: str | None = None, listen_everywhere: bool = False,
                  own_rows: bool = False, save_every: int = 65536, retries: int = 2, timeout: int = 3600, resume: bool = False,
-                 cancelled: Cancellation | None = None) -> int:
+                 rounding: Rounding = Rounding.DROPPED, cancelled: Cancellation | None = None) -> int:
     """Teach one ridge learner on several machines, each of which makes this call with its own `rank`.
 
     All of them read `rows`, or with `own_rows` each has a file of its own. Rank 0, at `address`, writes `checkpoint`. A
@@ -105,7 +107,7 @@ def train_across(rows: FilePath, checkpoint: FilePath, *, penalty: float, rank: 
     outcome, reason = [0], [""]
 
     def call() -> int:
-        status, outcome[0], reason[0] = _native.train_across(job, place, flag(request))
+        status, outcome[0], reason[0] = _native.train_across(job, place, rounding.value, flag(request))
         return status
 
     status = finished(call, request)

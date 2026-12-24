@@ -334,6 +334,7 @@ loads from Elisa, C or Python.
 | `--retries R` | How often to start again after losing a process. 2 by default. |
 | `--resume` | Start from the parts an interrupted command left beside the checkpoint. The rows must be the same. |
 | `--timeout SECONDS` | How long the processes wait for each other. 3600 by default. |
+| `--keep-rounding` | Keep what rounding takes from the learners' numbers, for rows whose features nearly repeat each other. [Elisa Learn](https://github.com/torarinvik/elisa-learn/blob/main/docs/estimation.md#what-rounding-takes) says when that is worth its time. |
 
 When a process is killed, the others stop and all start again from the parts
 they had saved. The checkpoint has the same bytes as one from an undisturbed
@@ -355,6 +356,9 @@ The same training is one call of the library that `make ridge` builds:
 | --- | --- |
 | C, with `build/elisa_ridge.h` | `elisa_ridge_train(&job, &lost, &cancelled)` |
 | Python | `ridge.train("rows.bin", "model.ridge", penalty=0.5, processes=4)` |
+
+`elisa_ridge_train_rounded` and the argument `rounding` of `ridge.train` are
+`--keep-rounding` there.
 
 Either can be cancelled from another thread, and Ctrl-C cancels the one in
 Python. The parts then stay for a call that resumes. The library's processes
