@@ -7,7 +7,9 @@ import sys
 import time
 import unittest
 from array import array
+from ctypes import c_double
 from dataclasses import replace
+from typing import TYPE_CHECKING
 
 from harness import TIMEOUT, launched
 
@@ -20,6 +22,15 @@ from elisa_le_distributed.ridge import (
     fit,
 )
 from group.test_collectives import collectively
+
+if TYPE_CHECKING:
+    from ctypes import Array
+
+
+def lent(values: array[float]) -> tuple[Array[c_double] | None, int]:
+    """`values` as a view that the library may write to."""
+    return ((c_double * len(values)).from_buffer(values) if values else None), len(values)
+
 
 PLAN = RidgePlan(2, 1, "encoder-a", "output-a", "v1", "batch-a")
 
@@ -110,7 +121,7 @@ class ReductionTest(unittest.TestCase):
         def run(group: ProcessGroup) -> None:
             local = array("d", [group.rank]) * 262144
             incoming = array("d", [-1]) * len(local)
-            group._tree_doubles(local, incoming, 2)
+            group._called("elisa_group_tree", group._ring, 2, group._timeout, 2, *lent(local), *lent(incoming))
             if group.rank in (0, 4):
                 self.assertEqual(incoming, array("d", [group.rank + 2]) * len(local))
             self.assertEqual(local[0], group.rank)
@@ -151,11 +162,9 @@ class ReductionTest(unittest.TestCase):
     def test_pair_transfer_exceeds_socket_buffers(self) -> None:
         def run(group: ProcessGroup) -> None:
             local = array("d", [group.rank]) * 262144
-            right = group._pair_doubles(local)
-            if group.rank in (0, 2):
-                self.assertEqual(right, array("d", [group.rank + 1]) * len(local))
-            else:
-                self.assertIsNone(right)
+            right = array("d", [-1]) * (len(local) if group.rank in (0, 2) else 0)
+            group._called("elisa_group_pair", group._ring, 2, group._timeout, *lent(local), *lent(right))
+            self.assertEqual(right, array("d", [group.rank + 1]) * len(right))
             self.assertEqual(group.all_reduce_sum([group.rank]), (10.0,))
 
         collectively(5, run, unix_sockets=False)

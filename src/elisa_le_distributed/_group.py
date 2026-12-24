@@ -233,47 +233,6 @@ class ProcessGroup:
         gathered = self._gathered(data, counts, "elisa_group_gather")
         return self._split(gathered, counts) if self.is_root else None
 
-    def _tree_doubles(self, local: array[float], incoming: array[float], stride: int) -> None:
-        """Transfer a fixed-size state along one level of the binary tree."""
-        if local.typecode != "d" or incoming.typecode != "d" or not local or local is incoming:
-            raise ValueError("expected distinct nonempty double arrays")
-        if len(local) != len(incoming) or not 0 < stride < self._size:
-            raise ValueError("invalid tree layout")
-        buffer = c_double * len(local)
-        self._called("elisa_group_tree", self._ring, 2, self._timeout, stride,
-                     *_view(buffer.from_buffer(local)), *_view(buffer.from_buffer(incoming)))
-
-    def _pair_doubles(self, local: array[float]) -> array[float] | None:
-        """Receive a private copy of the next odd rank's state on each paired even rank."""
-        if local.typecode != "d" or not local:
-            raise ValueError("expected nonempty double array")
-        received = destination = None
-        if self._rank % 2 == 0 and self._rank + 1 < self._size:
-            received = array("d", [0.0]) * len(local)
-            destination = (c_double * len(local)).from_buffer(received)
-        source = (c_double * len(local)).from_buffer(local)
-        self._called("elisa_group_pair", self._ring, 2, self._timeout, *_view(source), *_view(destination))
-        return received
-
-    def _gather_equal_doubles(self, local: array[float], *, paired: bool = False) -> array[float] | None:
-        """Gather private FP64 work arrays after agreeing on their layout."""
-        if local.typecode != "d" or not local:
-            raise ValueError("expected nonempty double array")
-        if self._size == 1:
-            return local
-        length = len(local) * local.itemsize
-        step = 2 if paired else 1
-        count = len(range(0, self._size, step))
-        lengths = (c_uint64 * self._size)(*(0 if i % step else length for i in range(self._size)))
-        source = None if self._rank % step else (c_uint8 * length).from_buffer(local)
-        gathered = destination = None
-        if self.is_root:
-            gathered = array("d", [0.0]) * (len(local) * count)
-            destination = (c_uint8 * (length * count)).from_buffer(gathered)
-        self._called("elisa_group_gather", self._timeout, *_view(source), *_view(destination),
-                     lengths, self._size)
-        return gathered
-
     def all_gather_bytes(self, data: Buffer) -> list[bytes]:
         """Every process's `data`, in rank order, on every process."""
         data = _bytes_of(data)
