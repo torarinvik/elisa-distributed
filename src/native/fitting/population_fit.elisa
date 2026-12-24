@@ -26,6 +26,8 @@ module PopulationFit:
         # The verdict, the number of networks and the four words of the digest.
         const Introduction: usize = 6
         const Digest: usize = 4
+        # Where a network's counts hold its steps, with its Adam steps after them.
+        const Steps: usize = 2
 
         def spelled(words: view[u64]) -> darray[u8] can[Memory.Allocate, Abort.Panic]:
             [((word >> (8 * place).u64()) & 255).u8() for word in words for place in 0..<8]
@@ -95,13 +97,21 @@ module PopulationFit:
         def word_of(answer: bool) -> u64:
             1 if answer else 0
 
-        # What must be the same everywhere: the plan, the shape of the networks and the steps behind them.
-        def digest_of(counts: view[u64], plan: NetworkFitting::FitPlan, validated: bool) -> darray[u64] can[Memory.Allocate, Abort.Panic]:
+        # What a network is, whatever steps its members have taken: every process holds others of them.
+        def shape_of(network: DenseNetwork) -> darray[u64] can[Memory.Allocate, Abort.Panic]:
+            whole: DenseNetwork = catch DenseNetworks::shared(network):
+                whole: whole
+                # The fit refuses it.
+                error _: network
+            [count for index, count in whole.counts.enumerate() if index != Steps and index != Steps + 1]
+
+        # What must be the same everywhere: the plan and the shape of the networks.
+        def digest_of(shape: view[u64], plan: NetworkFitting::FitPlan, validated: bool) -> darray[u64] can[Memory.Allocate, Abort.Panic]:
             digest =
                 words =
                     rates: mutable darray[u64] = [f64_to_bits(rate) for rate in plan.rates]
                     settings: u64[9] = [plan.chunk.u64(), plan.copies.u64(), word_of(plan.shuffled), plan.hold.u64(), plan.seed, word_of(plan.rested), plan.patience, f64_to_bits(plan.margin), word_of(validated)]
-                    rates.extend(settings[:]).extend(counts)
+                    rates.extend(settings[:]).extend(shape)
                 Sha256::digest(spelled(words[:])[:])
             [word_at(digest[:], 8 * index) for index in 0..<Digest]
 
@@ -118,7 +128,9 @@ module PopulationFit:
         # `NetworkFitting::fit` over the networks of all processes. RECORD has room for all of their losses.
         # Every process makes this call at the same time, with the same plan.
         def fit(place: Place, network: DenseNetwork, rule: NetworkRule, plan: NetworkFitting::FitPlan, lessons: NetworkFitting::Lessons, held_out: NetworkFitting::Lessons, record: NetworkFitting::FitRecord) -> void error[FitError] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast, Cancellation]:
-            digest = digest_of(network.counts, plan, held_out.inputs.len > 0)
+            digest =
+                shape = shape_of(network)
+                digest_of(shape[:], plan, held_out.inputs.len > 0)
             shares: mutable darray[u64] = [0 for _ in place.sockets]
             worst: mutable u64[1] = [Fine]
             can Companions with Processes(place, digest[:], shares[:], worst[:]):

@@ -41,6 +41,19 @@ class NativeFitTest(unittest.TestCase):
                         self.assertEqual(case["native"][:3], expected[:3])
                     self.assertEqual([state for case in cases for state in case["native"][3]], expected[3])
 
+    def test_networks_of_different_ages_learn_as_in_one_process(self) -> None:
+        population = GLEPopulation.from_state_dicts(native_worker.trained_apart())
+        history = population.fit(native_worker.frames(1, 3), native_worker.frames(2, 2), **native_worker.TIMING, epochs=12,
+                                 eta=0.01, optimizer="adam")
+        expected = json.loads(json.dumps([history, history.validation, history.best_epoch, population.state_dicts()]))
+        for processes in (1, 2, 3):
+            with self.subTest(processes=processes):
+                reports = self.reports("aged", processes)
+                for report in reports:
+                    self.assertEqual(report["calls"], 1)
+                    self.assertEqual(report["report"][:3], expected[:3])
+                self.assertEqual([state for report in reports for state in report["report"][3]], expected[3])
+
     def test_python_takes_every_share_where_one_process_must(self) -> None:
         first, second = self.reports("mixed", 2)
         self.assertEqual(first, second)

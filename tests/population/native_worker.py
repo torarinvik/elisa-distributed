@@ -16,7 +16,7 @@ from random import Random
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
-from elisa_learn import DenseGLE, MultilayerGLE
+from elisa_learn import DenseGLE, GLEPopulation, MultilayerGLE
 
 from harness import free_port
 
@@ -81,6 +81,23 @@ def alike(group: ProcessGroup) -> dict[str, Any]:
                 for how in ({}, {"callback": carry_on})]
         reports.append({"native": fits[0][0], "python": fits[1][0], "calls": [fits[0][1], fits[1][1]]})
     return {"cases": reports}
+
+
+def trained_apart() -> list[Any]:
+    """Checkpoints of networks that have taken more Adam steps the later they stand."""
+    states = GLEPopulation.from_widths(COUNT, BATCH, WIDTHS, seed=5).state_dicts()
+    for place in range(1, COUNT):
+        population = GLEPopulation.from_state_dicts([states[place]])
+        population.fit(frames(1, 3)[place:place + 1], frames(2, 2)[place:place + 1], epochs=place, **TIMING, eta=0.01,
+                       optimizer="adam")
+        states[place], = population.state_dicts()
+    return states
+
+
+def aged(group: ProcessGroup) -> dict[str, Any]:
+    """Networks of different ages, shared out among the processes."""
+    report, calls = fitted(DistributedPopulation.from_state_dicts(trained_apart(), group=group), {"optimizer": "adam", "eta": 0.01})
+    return {"report": report, "calls": calls}
 
 
 def mixed(group: ProcessGroup) -> dict[str, Any]:
@@ -173,6 +190,6 @@ def heeding(group: ProcessGroup) -> dict[str, Any]:
 
 if __name__ == "__main__":
     with ProcessGroup.from_environment(timeout=30) as members:
-        case, folder = {"alike": alike, "mixed": mixed, "withdrawn": withdrawn, "different": different,
+        case, folder = {"alike": alike, "aged": aged, "mixed": mixed, "withdrawn": withdrawn, "different": different,
                         "diverging": diverging, "heeding": heeding}[sys.argv[1]], Path(sys.argv[2])
         (folder / f"{members.rank}.json").write_text(json.dumps(case(members)))
