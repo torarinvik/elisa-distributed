@@ -131,7 +131,8 @@ module BlockSettings:
         # Take over what the first BLOCKS blocks of a call have left, which began at START and is told after every block.
         def note(progress: mutable ElisaBlockProgress&, start: ElisaBlockProgress, plan: ElisaBlockPlan&, rule: CurvatureRule, adam: bool, learner: BlockLearner, blocks: usize) -> void can[Abort.Panic]:
             progress.steps <- start.steps + steps_in(plan, blocks)
-            progress.adam_steps <- start.adam_steps + (blocks.u64() if adam else 0)
+            # Another descent than Adam's begins with empty averages, and Elisa Learn counts no step by Adam from there on.
+            progress.adam_steps <- start.adam_steps + blocks.u64() if adam else learner.network.counts[3]
             progress.continues <- learner.progress[BlockProgress::Continues]
             return if not BlockRules::divides(rule) or blocks == 0
             if learner.values[BlockLearners::Damping] != progress.damping:

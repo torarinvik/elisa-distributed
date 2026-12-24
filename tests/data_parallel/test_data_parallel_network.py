@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import shutil
 import tempfile
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 import unittest
 from unittest.mock import patch
 
@@ -134,6 +134,57 @@ class DeviceNetworkTest(ProcessorNetworkTest):
                 for one, *others in zip(python, hooked, native):
                     for other in others:
                         self.assertEqual((one["returned"], one["parameters"]), (other["returned"], other["parameters"]))
+
+
+class ProcessorDescentTest(unittest.TestCase):
+    """Networks that go on by another kind of descent, whose averages begin empty then."""
+
+    device = "cpu"
+    momentum: ClassVar[dict[str, Any]] = {"momentum": 0.9}
+    adam: ClassVar[dict[str, Any]] = {"optimizer": "adam", "epsilon": 1e-4}
+    timing: ClassVar[dict[str, Any]] = {"dt": 0.1, "tau_m": 0.4, "tau_r": 0.3}
+
+    def whole(self, descents: Sequence[dict[str, Any]]) -> list[float]:
+        """The loss of each call when one process learns from the whole batch on the processor."""
+        network = DenseNetwork(scenario.BATCH, scenario.WIDTHS, ("tanh", "linear"), seed=scenario.SEED, optimizer="adam")
+        learner, losses = BlockLearner(network, block=5), []
+        for number, descent in enumerate(descents):
+            # A shared network has no second averages before its first Adam step. It begins its blocks afresh where it gets them.
+            if number and descent is self.adam and self.adam not in descents[:number]:
+                learner = BlockLearner(network, block=5)
+            frames = (array("f", (value for step in part for row in step for value in row))
+                      for part in scenario.frames(20 * number, 20))
+            rule = {"adam": False, **descent} if descent is self.momentum else {"adam": True, "momentum": 0.9, "second_decay": 0.999, "epsilon": 1e-4}
+            losses.append(learner.train(*frames, rates=[0.01], **self.timing, **rule).losses[0])
+        return losses
+
+    def test_every_change_of_descent_goes_as_in_one_process(self) -> None:
+        for processes in (1, 2):
+            for names in (("momentum", "adam", "adam"), ("adam", "momentum", "momentum"), ("adam", "momentum", "adam")):
+                with self.subTest(processes=processes, descents=names):
+                    descents, port = [getattr(self, name) for name in names], free_port()
+
+                    def run(rank: int, descents: Sequence[dict[str, Any]] = descents, port: int = port, size: int = processes
+                            ) -> tuple[list[float], Any]:
+                        with ProcessGroup(rank, size, port=port, timeout=TIMEOUT) as group:
+                            network = DataParallelNetwork.from_widths(scenario.BATCH, scenario.WIDTHS, group=group, seed=scenario.SEED,
+                                                                      device=self.device, **scenario.OPTIONS)
+                            losses = [network.train_blocks(*scenario.frames(20 * number, 20), block=5, eta=0.01, **self.timing, **descent)
+                                      for number, descent in enumerate(descents)]
+                            return losses, network.state_dict()
+
+                    found = in_threads(processes, run)
+                    expected = self.whole(descents)
+                    for losses, state in found:
+                        for loss, wanted in zip(losses, expected, strict=True):
+                            self.assertAlmostEqual(loss, wanted, delta=TOLERANCE * wanted)
+                        self.assertEqual(state, found[0][1])
+                        self.assertEqual(state.get("adam_steps", 0), {"momentum": 0, "adam": 8 if names[1] == "adam" else 4}[names[2]])
+
+
+@unittest.skipUnless(DEVICE, "needs a GPU: build the core library's Metal, CUDA or ROCm backend")
+class DeviceDescentTest(ProcessorDescentTest):
+    device = DEVICE or "cpu"
 
 
 class ProcessorEndingTest(unittest.TestCase):
