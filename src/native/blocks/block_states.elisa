@@ -124,8 +124,7 @@ module BlockStates:
         const CellParts: usize[Parts] = [NetworkPart::Weights, NetworkPart::Bias, NetworkPart::Soma, NetworkPart::ErrorState, NetworkPart::Rates, NetworkPart::Errors, NetworkPart::Feedback, NetworkPart::MembraneTimes, NetworkPart::ProspectiveTimes, NetworkPart::TimeState, NetworkPart::TimeMoments, NetworkPart::Velocity, NetworkPart::SecondMoment]
 
         def copy(source: view[f32], destination: mutable view[f32]) -> void can[Abort.Panic]:
-            for index, value in source.enumerate() |destination|:
-                destination[index] <- value
+            destination[0:source.len] <- source
 
         def stretch[Lent](values: Lent, first: usize, count: usize) -> Lent can[Abort.Panic]:
             values[first:first + count]

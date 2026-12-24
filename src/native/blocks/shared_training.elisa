@@ -240,8 +240,7 @@ module SharedTraining:
 
         # Take part in a sum with nothing but a loss that is no number. Answers whether the group is lost.
         def sent_empty(run: SharedRun, numbers: mutable view[f32]) -> bool can[Unsafe.PointerCast, Abort.Panic]:
-            for index in 0..<numbers.len:
-                numbers[index] <- 0.0
+            numbers[:] <- [0.0 for _ in numbers]
             loss: mutable f64[1] = [f64_from_bits(NotANumber)]
             gradient = gradient_in(run, numbers)
             not BlockGroups::combined(run.seat, run.scales, gradient, numbers[gradient.len:numbers.len], loss[:])

@@ -145,8 +145,8 @@ module BlockCheckpoints:
             _ =
                 calibration: mutable darray[f32] = numbers_in(bytes, calibration_start(work.layout, batch), 3 * neurons(work))
                 # Only rank 0 carries the running sums, so that the next exchange counts them once.
-                for index in 0..<(0 if seat.rank == 0 else 2 * neurons(work)) |calibration|:
-                    calibration[index] <- 0.0
+                sums: usize = 0 if seat.rank == 0 else 2 * neurons(work)
+                calibration[0:sums] <- [0.0 for _ in 0..<sums]
                 try did(GpuBlocks::write_buffer(work, BlockBuffers.Blocks, calibration[:], parameters(work)))
             curvature: mutable darray[f32] = numbers_in(bytes, calibration_start(work.layout, batch) + 12 * neurons(work), curvature_taken(work, word(bytes, 3).usize()))
             try did(curvature.count == 0 or GpuBlocks::write_buffer(work, BlockBuffers.Curvature, curvature[:], 0))
