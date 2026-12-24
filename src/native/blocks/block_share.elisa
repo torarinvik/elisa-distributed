@@ -83,6 +83,8 @@ module BlockShares:
         def over(room: mutable ShareRoom&, share: Share, network_rule: NetworkRule, rule: BlockRule, inputs: view[f32], targets: view[f32]) -> GpuWork can[Abort.Panic, Unsafe{PointerCast,IndirectCall}]:
             learner = BlockLearner{network: DenseNetwork{counts: room.counts[:], cells: room.cells[:]}, progress: room.progress[:], values: room.damping[:]}
             work = GpuBlocks::over(&room.gpu, learner, network_rule, rule, BlockLessons{rates: room.rates[:], inputs: inputs, targets: targets}, 1, share.backend.cast[uintptr], share.trainer, room.seconds[:], share.message)
+            # The layers outlive the call, and only plain steps settle how they descend: a curvature's must not go on by the last momentum.
+            share.layers[:] <- [Layout::LayerLayout{..layer, descent: DeviceLayouts::descent_of(network_rule, layer.descent.velocity, layer.descent.second_moment, layer.descent.eta_scale, room.counts[3])} for layer in share.layers]
             GpuWork{..work, layout: share.layers, curves: true}
 
         # The same for one who copies what the device holds, and trains nothing.

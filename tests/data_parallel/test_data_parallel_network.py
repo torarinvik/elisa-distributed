@@ -181,6 +181,24 @@ class ProcessorDescentTest(unittest.TestCase):
                         self.assertEqual(state, found[0][1])
                         self.assertEqual(state.get("adam_steps", 0), {"momentum": 0, "adam": 8 if names[1] == "adam" else 4}[names[2]])
 
+    def test_a_curvature_steps_as_it_does_in_a_network_made_from_the_state(self) -> None:
+        curved: dict[str, Any] = {"optimizer": "gauss_newton", "eta": 0.4, "probe_every": 1, "trust": False}
+        for processes in (1, 2):
+            for first in (self.momentum, self.adam):
+                with self.subTest(processes=processes, first=first):
+                    port = free_port()
+
+                    def run(rank: int, first: dict[str, Any] = first, port: int = port, size: int = processes) -> list[Any]:
+                        with ProcessGroup(rank, size, port=port, timeout=TIMEOUT) as group:
+                            used = DataParallelNetwork.from_widths(scenario.BATCH, scenario.WIDTHS, group=group, seed=scenario.SEED,
+                                                                   device=self.device, **scenario.OPTIONS)
+                            used.train_blocks(*scenario.frames(0, 20), block=5, eta=0.01, **self.timing, **first)
+                            made = DataParallelNetwork.from_state_dict(used.state_dict(), group=group, device=self.device)
+                            return [(network.train_blocks(*scenario.frames(20, 20), block=5, boundary="zero", **self.timing, **curved),
+                                     network.state_dict()) for network in (used, made)]
+
+                    for used, made in in_threads(processes, run):
+                        self.assertEqual(used, made)
 
 @unittest.skipUnless(DEVICE, "needs a GPU: build the core library's Metal, CUDA or ROCm backend")
 class DeviceDescentTest(ProcessorDescentTest):
