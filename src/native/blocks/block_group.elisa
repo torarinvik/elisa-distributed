@@ -10,6 +10,8 @@ error SharedError:
     Setting
     # The device refused, and the message says why.
     Device
+    # A call is still working on the network or its copy on the device.
+    Running
     # The loss, the gradient or a factor of the curvature is no longer finite.
     Diverged
     Cancelled

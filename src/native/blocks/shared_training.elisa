@@ -177,6 +177,7 @@ module SharedTraining:
                         # No damped factor without an inverse has only finite numbers.
                         BlockError.Unsolved: SharedError.Diverged
                         BlockError.Device: SharedError.Device
+                        BlockError.Running: SharedError.Running
 
     private:
         const NotANumber: u64 = 0x7ff8000000000000

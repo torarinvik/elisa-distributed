@@ -124,6 +124,7 @@ module BlockInterface:
         const Setting: i32 = 11
         const Diverged: i32 = 12
         const Parted: i32 = 13
+        const Running: i32 = 56
         const Device: i32 = 64
 
         # How a call learns.
@@ -136,6 +137,7 @@ module BlockInterface:
                 SharedError.Shape: Shape
                 SharedError.Setting: Setting
                 SharedError.Device: Device
+                SharedError.Running: Running
                 SharedError.Diverged: Diverged
                 SharedError.Cancelled: Cancelled
                 SharedError.Storage: Storage

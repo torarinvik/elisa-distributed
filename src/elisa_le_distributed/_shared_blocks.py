@@ -56,7 +56,7 @@ if TYPE_CHECKING:
     # A call of the library, given the network's device, the progress so far, the group's seat and room for a message.
     Work = Callable[[tuple[object, ...], "_Progress", "_Seat", Array[c_char]], int]
 
-_SHAPE, _CANCELLED, _STORAGE, _FORMAT, _SETTING, _DIVERGED, _PARTED, _DEVICE = 1, 5, 6, 7, 11, 12, 13, 64
+_SHAPE, _CANCELLED, _STORAGE, _FORMAT, _SETTING, _DIVERGED, _PARTED, _RUNNING, _DEVICE = 1, 5, 6, 7, 11, 12, 13, 56, 64
 _LARGEST_COUNT: Final = 2**32
 # Elisa Learn's counts of a network's blocks on a GPU: blocks and folds, steps kept and refused, whether the next block follows
 # the last and whether the inverses are those of the factors; and the place of a curvature whose matrices the device has.
@@ -433,6 +433,7 @@ class _Stopped(Exception):
             _STORAGE: OSError("the checkpoint could not be read or written"),
             _FORMAT: ValueError("the file is not a whole checkpoint of this network and batch"),
             _DEVICE: RuntimeError(text),
+            _RUNNING: RuntimeError("another call is still running on this network"),
         }.get(self.status) or GroupError(group._described(self._message))
 
 
