@@ -344,6 +344,14 @@ whole network back.
 [`blocks.elisa`](src/native/blocks/blocks.elisa) is the contract, and
 [`blocks_consumer.c`](tests/native/blocks_consumer.c) a complete program.
 
+A network that Elisa Learn's library holds, on the processor or on a GPU, stays
+there. `elisa_blocks_join` meets the other processes and answers the context of an
+`ElisaLearnBlockPartner`, with which Elisa Learn's own functions train, and
+`elisa_blocks_leave` ends the call for all. `elisa_blocks_keep` and
+`elisa_blocks_go_on` write and read the same checkpoints for such a network.
+[`shared_calls.elisa`](src/native/blocks/shared_calls.elisa) is the contract, and
+[`partners_consumer.c`](tests/native/partners_consumer.c) a complete program.
+
 ### From Elisa
 
 `SharedNetworks::on_processor` and `SharedNetworks::on_device` in
@@ -357,6 +365,7 @@ group: mutable JoinedGroup[Held] = try JoinedGroups::from_environment(1800, mess
 samples = JoinedGroups::share(&group, batch.u64())    # where they begin, and how many
 shared = SharedNetworks::place_at(BlockGroups::seat_in(&group, message[:]), batch)
 try SharedNetworks::on_processor(learner, shared, network_rule, block_rule, lessons, losses, null)
+try SharedNetworks::save(learner, shared, block_rule.curvature.invert_every, "network.blocks")
 JoinedGroups::leave(move group)
 ```
 
@@ -365,6 +374,9 @@ share of the work and the joined group. They need nothing of Elisa Learn's.
 
 `SharedNetworks::loss_on_processor` and `loss_on_device` give every process the
 loss of the whole batch, with learning off.
+
+`SharedNetworks::restore` fills the learners of any number of processes with a
+file that `save` wrote, whose bytes `BlockFormat::read` gives to all of them.
 
 Whoever trains by other calls that pause after each block handles their effects
 with `AddingUp` and `Agreeing` of

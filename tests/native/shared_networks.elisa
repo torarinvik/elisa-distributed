@@ -14,6 +14,8 @@ const Hidden: usize = 9
 const Outputs: usize = 2
 const Steps: usize = 40
 const Near: f64 = 0.0001
+# The checkpoint that the group writes, beside this program.
+const Kept: cstr = "build/shared_networks.checkpoint"
 
 # Anything that a test runs into besides a wrong number.
 error Mishap:
@@ -112,13 +114,64 @@ def learned_here(network: DenseNetwork, place: SharedPlace, rules: Rules, lesson
     values: mutable darray[f64] = [0.0 for _ in 0..<(try BlockLearners::values(network.counts, 1, rules.block))]
     learner = BlockLearner{network: network, progress: progress[:], values: values[:]}
     try BlockLearners::begin(learner, rules.block)
-    room: mutable darray[f32] = room_for(network, rules)
+    try learned_by(learner, place, rules, lessons, losses, cancelled)
+
+def learned_by(learner: BlockLearner, place: SharedPlace, rules: Rules, lessons: BlockLessons, losses: mutable view[f64], cancelled: u32&?) -> void error[BlockError, SharedError] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+    room: mutable darray[f32] = room_for(learner.network, rules)
     if rules.halved:
-        can BlockPauses with Halving(room[:], HostLayers::parameters(network.counts)):
+        can BlockPauses with Halving(room[:], HostLayers::parameters(learner.network.counts)):
             try SharedNetworks::on_processor(learner, place, rules.network, rules.block, lessons, losses, cancelled)
     else:
         can BlockPauses with Unwatched():
             try SharedNetworks::on_processor(learner, place, rules.network, rules.block, lessons, losses, cancelled)
+
+# Two passes with a file written between them.
+def kept_on_the_way(learner: BlockLearner, place: SharedPlace, rules: Rules, lessons: BlockLessons) -> void error[BlockError, SharedError] can[Unsafe.PointerCast, Memory{Allocate,Release}, Abort.Panic, Blocking.IO]:
+    losses: mutable f64[1] = []
+    try BlockLearners::begin(learner, rules.block)
+    try learned_by(learner, place, rules, lessons, losses[:], null)
+    try SharedNetworks::save(learner, place, rules.block.curvature.invert_every, Kept)
+    try learned_by(learner, place, rules, lessons, losses[:], null)
+
+# The second of them, from that file.
+def gone_on(learner: BlockLearner, place: SharedPlace, rules: Rules, lessons: BlockLessons) -> void error[BlockError, SharedError] can[Unsafe.PointerCast, Memory{Allocate,Release}, Abort.Panic, Blocking.IO]:
+    losses: mutable f64[1] = []
+    _ =
+        bytes = try BlockFormat::read(place.seat, Kept)
+        try SharedNetworks::restore(learner, place, bytes[:])
+    try learned_by(learner, place, rules, lessons, losses[:], null)
+
+# The weights after both passes, of which a process that is RESUMED takes the second alone.
+def passed_twice(seat: BlockGroups::Seat, rules: Rules, resumed: bool) -> darray[f32] error[Mishap] can[Unsafe.PointerCast, Memory{Allocate,Release}, Abort.Panic, Blocking.IO]:
+    own: mutable OwnedNetwork = try network(samples_of(seat), rules.descent)
+    _ = |own|
+        place = SharedNetworks::place_at(seat, Batch.u32())
+        given = frames(place.samples, samples_of(seat))
+        rates: f64[1] = [0.02]
+        lessons = BlockLessons{rates: rates[:], inputs: given.inputs[:], targets: given.targets[:]}
+        progress: mutable darray[u64] = [0 for _ in 0..<BlockProgress::Count]
+        values: mutable darray[f64] =
+            size =
+                catch BlockLearners::values(DenseNetworks::views(&own).counts, 1, rules.block):
+                    size: size
+                    error _: raise Mishap.Refused
+            [0.0 for _ in 0..<size]
+        learner = BlockLearner{network: DenseNetworks::views(&own), progress: progress[:], values: values[:]}
+        if resumed:
+            catch gone_on(learner, place, rules, lessons):
+                _: pass
+                error _: raise Mishap.Refused
+        else:
+            catch kept_on_the_way(learner, place, rules, lessons):
+                _: pass
+                error _: raise Mishap.Refused
+    weights(DenseNetworks::views(&own))
+
+# A training that goes on from its file ends in the bits of one that never stopped.
+def goes_on(seat: BlockGroups::Seat, rules: Rules) -> bool error[Mishap] can[Unsafe.PointerCast, Memory{Allocate,Release}, Abort.Panic, Blocking.IO]:
+    whole = try passed_twice(seat, rules, false)
+    rest = try passed_twice(seat, rules, true)
+    whole.count == rest.count and all index, weight in whole.enumerate() where weight == rest[index]
 
 # Learn with the others. Answers the weights, or none where the group refused or stopped.
 def together(seat: BlockGroups::Seat, holder: Holder, rules: Rules, rates: view[f64], losses: mutable view[f64], cancelled: u32&?) -> darray[f32] error[Mishap] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic]:
@@ -269,6 +322,8 @@ def tested(arguments: view[cstr]) -> i32 error[Mishap] can[Unsafe{PointerCast,In
 
 # The tests on the processor, and on the device that the arguments name.
 def everywhere(seat: BlockGroups::Seat, arguments: view[cstr]) -> i32 error[Mishap] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic, Blocking.IO, SharedLibrary.Load]:
+    for number in 0..<5:
+        return number.i32() + 21 if not try goes_on(seat, rules(number))
     here = try failing(seat, Holder.Processor)
     return try on_device(seat, arguments[1], arguments[2]) if here == 0 and arguments.len > 2
     here + 10 if here != 0 else 0

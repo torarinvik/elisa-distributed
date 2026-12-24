@@ -119,22 +119,28 @@ build/blocks_consumer: tests/native/blocks_consumer.c tests/native/members.h bui
 	$(CC) -Wall -Wextra -Werror -O2 -Ibuild -I"$(CORE)/build" -o "$@" "$<" build/blocks.o build/libelisa_learn.a \
 		-lm -lpthread $(if $(filter Darwin,$(shell uname -s 2>/dev/null)),-framework Accelerate)
 
+# The same for processes whose networks Elisa Learn's library holds and trains. The launcher starts them.
+build/partners_consumer: tests/native/partners_consumer.c build/blocks.o build/elisa_blocks.h build/libelisa_learn.a
+	$(CC) -Wall -Wextra -Werror -O2 -Ibuild -I"$(CORE)/build" -o "$@" "$<" build/blocks.o build/libelisa_learn.a \
+		-lm -lpthread $(if $(filter Darwin,$(shell uname -s 2>/dev/null)),-framework Accelerate)
+
 # The launcher and the trainer when their processes fail, are killed or are asked to stop.
 build/process_checks: tests/native/process_checks.c tests/native/arguments.h tests/native/members.h build/elisa_ridge.h
 	$(CC) -Wall -Wextra -Werror -O2 -Ibuild -o "$@" "$<" -lpthread
 
 # `make test-native PYTHON=` runs what needs no Python: a C group, and a trainer whose results agree with themselves.
-test-native: native ridge-library population blocks build/ridge_consumer build/group_consumer build/population_consumer build/blocks_consumer build/shared_networks build/shared_populations build/process_checks
+test-native: native ridge-library population blocks build/ridge_consumer build/group_consumer build/population_consumer build/blocks_consumer build/partners_consumer build/shared_networks build/shared_populations build/process_checks
 	./build/group_consumer
 	./build/ridge_consumer
 	./build/population_consumer
 	./build/blocks_consumer "$(CORE)/src/elisa_learn"
-	for processes in 1 2 4; do "$(LAUNCHER)" --processes $$processes build/shared_networks $(SHARED_ON) || exit 1; done
+	for processes in 1 2 4; do "$(LAUNCHER)" --processes $$processes build/shared_networks $(SHARED_ON) && \
+		"$(LAUNCHER)" --processes $$processes build/partners_consumer $(SHARED_ON) || exit 1; done
 	# Each run reads the population that the one before it wrote. There are fewer networks than the most processes.
 	rm -f build/population.checkpoint && kept=new && for processes in 4 8 2 1 3; do \
 		"$(LAUNCHER)" --processes $$processes build/shared_populations build/population.checkpoint build/population.json $$kept $(SHARED_ON) || exit 1; kept=kept; done
 	./build/process_checks "$(LAUNCHER)" build/ridge_train "$(RIDGE_LIBRARY)"
-	for file in build/ridge_train build/ridge_consumer $(RIDGE_LIBRARY) build/group_consumer build/population_consumer build/blocks_consumer build/shared_networks build/shared_populations $(POPULATION) $(BLOCKS) $(LAUNCHER); do \
+	for file in build/ridge_train build/ridge_consumer $(RIDGE_LIBRARY) build/group_consumer build/population_consumer build/blocks_consumer build/partners_consumer build/shared_networks build/shared_populations $(POPULATION) $(BLOCKS) $(LAUNCHER); do \
 		$(LINKED) "$$file" > build/linked || exit 1; \
 		if grep -i 'libpython\|Python\.framework' build/linked; then echo "$$file needs Python" >&2; exit 1; fi; \
 	done
@@ -198,13 +204,17 @@ build/population.o: $(POPULATION_SOURCES) $(COMPILER_STAMP)
 	mkdir -p build
 	ELISA_STAGE1_PIC=1 "$(ELISAC)" -I "$(CORE)/src" -Wnever-leak=strict -O2 -emit obj -o "$@" "$<"
 
-# The settings are Elisa Learn's, so the header takes them from the header of Elisa Learn's own library.
+# A header whose settings are Elisa Learn's takes them from the header of Elisa Learn's own library.
+define LEARN_HEADER
+"$(ELISAC)" -I "$(CORE)/src" -emit header -o "$@.part" "$<"
+awk '/^typedef struct ElisaLearn/ { next } /^struct ElisaLearn/ { skipped = 1 } !skipped { print } /^};/ { skipped = 0 } \
+	/^#include <stdint.h>/ { print "\n#include \"elisa_learn_networks.h\"" }' "$@.part" > "$@"
+rm "$@.part"
+endef
+
 build/elisa_population.h: $(POPULATION_SOURCES) $(COMPILER_STAMP)
 	mkdir -p build
-	"$(ELISAC)" -I "$(CORE)/src" -emit header -o "$@.part" "$<"
-	awk '/^typedef struct ElisaLearn/ { next } /^struct ElisaLearn/ { skipped = 1 } !skipped { print } /^};/ { skipped = 0 } \
-		/^#include <stdint.h>/ { print "\n#include \"elisa_learn_networks.h\"" }' "$@.part" > "$@"
-	rm "$@.part"
+	$(LEARN_HEADER)
 
 # One network that several processes train over blocks. Its gradients are added up as the transport adds them, without
 # fusing a product and a sum.
@@ -223,7 +233,7 @@ build/blocks.o: src/native/blocks/blocks.elisa $(BLOCK_SOURCES) $(COMPILER_STAMP
 
 build/elisa_blocks.h: src/native/blocks/blocks.elisa $(BLOCK_SOURCES) $(COMPILER_STAMP)
 	mkdir -p build
-	"$(ELISAC)" -I "$(CORE)/src" -emit header -o "$@" "$<"
+	$(LEARN_HEADER)
 
 # Processes that train one of Elisa Learn's networks, or share a population of them, from programs in Elisa alone.
 build/shared_networks: $(BLOCK_SOURCES)

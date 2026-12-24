@@ -145,8 +145,25 @@ module BlockSettings:
             # Every block inverts where it has to, and then its own step may move the damping once.
             progress.inverted <- inversions(rule, progress) + (1 if learner.progress[BlockProgress::Inverted] != 0 else 0)
 
+        # How many of the first FOLDS folds were due for an inversion.
+        def inversions_after(folds: u64, invert_every: u32) -> u64:
+            return 0 if invert_every == 0
+            (folds + invert_every.u64() - 1) / invert_every.u64()
+
+        # Whether PROGRESS from a checkpoint is certain to have the inverses of its factors. It counts the inversions, but not how many
+        # folds apart they were due, so once the damping has moved the count may stand for either.
+        def certainly_inverted(progress: ElisaBlockProgress&) -> bool:
+            return false if progress.folds == 0 or progress.inverted <= progress.damping_changes
+            return true if progress.damping_changes == 0
+            counted = progress.inverted - progress.damping_changes
+            may_be_due(progress.folds, counted - 1) and not may_be_due(progress.folds, counted)
+
     private:
         type Products = BlockHost::Products
+
+        # Whether FOLDS folds come to COUNT inversions at some distance.
+        def may_be_due(folds: u64, count: u64) -> bool:
+            count > 0 and inversions_after(folds, ((folds + count - 1) / count).u32()) == count
 
         def curvature_rule(curvature: ElisaBlockCurvature&) -> CurvatureRule:
             source =
@@ -158,9 +175,7 @@ module BlockSettings:
 
         # How often the factors should have been inverted by now: after the first fold, every few from it, and at each change of damping.
         def inversions(rule: CurvatureRule, progress: ElisaBlockProgress&) -> u64:
-            interval = rule.invert_every.u64()
-            return progress.damping_changes if interval == 0
-            (progress.folds + interval - 1) / interval + progress.damping_changes
+            inversions_after(progress.folds, rule.invert_every) + progress.damping_changes
 
         # Finite in the 32-bit numbers the device computes with.
         def finite(value: f64) -> bool:

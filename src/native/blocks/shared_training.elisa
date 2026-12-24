@@ -60,12 +60,20 @@ struct SharedRun:
     # One cell.
     standing: mutable view[Standing]
 
-# The memory of a run.
+# The memory of a run, and what it knows of the network and the rule.
 struct SharedRoom:
-    sums: mutable darray[f64]
-    scratch: mutable darray[f64]
-    numbers: mutable darray[f32]
-    standing: mutable darray[Standing]
+    memory: owned region
+    sums: mutable darray[f64] @memory
+    scratch: mutable darray[f64] @memory
+    numbers: mutable darray[f32] @memory
+    standing: mutable darray[Standing] @memory
+    samples: SampleRange
+    # Those of this process, and how many numbers a gradient has.
+    own: usize
+    parameters: usize
+    curvature: CurvatureRule
+    # How many blocks the curvature had divided before the call.
+    divided: u64
 
 # Around `BlockTraining`, or any training that pauses as it does.
 handler static AddingUp(run: SharedRun) for BlockPauses:
@@ -84,22 +92,21 @@ handler static Agreeing(run: SharedRun, cancelled: u32&?) for Cancellation:
 
 module SharedTraining:
     public:
-        # Room to train a network with these counts by RULE. A group of one adds nothing up.
-        def room(seat: BlockGroups::Seat, counts: view[u64], rule: BlockRule) -> SharedRoom can[Memory.Allocate, Abort.Panic]:
-            # The three kinds of sums differ in length, and so may their routes.
-            sums = sums_for(counts)
-            SharedRoom{
-                sums: [0.0 for _ in 0..<(sums[0] if seat.sockets.len > 1 else 0)],
-                scratch: [0.0 for _ in 0..<(larger(most, BlockGroups::scratch_for(seat, count)) for count in sums[:] with most: usize = 0)],
-                numbers: [0.0 for _ in 0..<BlockTraining::numbers(counts, rule, 1)],
-                standing: [Standing{awaited: Awaited.Verdict, halt: Halt.None, agreed: false, blocks: 0}]
-            }
+        # Room to train a network with these counts by RULE, whose curvature has DIVIDED so many blocks before. The network has the
+        # samples that RULE names. A group of one adds nothing up.
+        def room(seat: BlockGroups::Seat, counts: view[u64], rule: BlockRule, divided: u64) -> SharedRoom can[Memory.Allocate, Abort.Panic]:
+            region memory(1024)
+            # The three kinds of sums differ in length, and so may their routes. The first is the longest.
+            sums: mutable darray[f64] @memory = [0.0 for _ in 0..<(sums_for(counts)[0] if seat.sockets.len > 1 else 0)]
+            scratch: mutable darray[f64] @memory = [0.0 for _ in 0..<scratch_for(seat, counts)]
+            numbers: mutable darray[f32] @memory = [0.0 for _ in 0..<BlockTraining::numbers(counts, rule, 1)]
+            standing: mutable darray[Standing] @memory = [Standing{awaited: Awaited.Verdict, halt: Halt.None, agreed: false, blocks: 0}]
+            SharedRoom{memory: move memory, sums: move sums, scratch: move scratch, numbers: move numbers, standing: move standing, samples: rule.samples, own: counts[0].usize(), parameters: HostLayers::parameters(counts), curvature: rule.curvature, divided: divided}
 
-        # This process's part, whose network has these counts and the samples that RULE names. A curvature has divided so many
-        # blocks before.
-        def over(room: mutable SharedRoom&, seat: BlockGroups::Seat, counts: view[u64], rule: BlockRule, divided: u64, losses: mutable view[f64]) -> SharedRun can[Abort.Panic]:
-            scales = BlockGroups::Scales{samples: counts[0].usize(), batch: rule.samples.whole.usize(), sums: room.sums[:], scratch: room.scratch[:]}
-            SharedRun{seat: seat, scales: scales, numbers: room.numbers[:], parameters: HostLayers::parameters(counts), curvature: rule.curvature, divided: divided, losses: losses, standing: room.standing[:]}
+        # This process's part.
+        def over(room: mutable SharedRoom&, seat: BlockGroups::Seat, losses: mutable view[f64]) -> SharedRun can[Abort.Panic]:
+            scales = BlockGroups::Scales{samples: room.own, batch: room.samples.whole.usize(), sums: room.sums[:], scratch: room.scratch[:]}
+            SharedRun{seat: seat, scales: scales, numbers: room.numbers[:], parameters: room.parameters, curvature: room.curvature, divided: room.divided, losses: losses, standing: room.standing[:]}
 
         # How much of a pause this process has to see, for the others or for whoever watches here.
         def watch(run: SharedRun) -> BlockWatch can[BlockPauses]:
@@ -175,6 +182,11 @@ module SharedTraining:
 
         def larger(left: usize, right: usize) -> usize:
             left if left > right else right
+
+        # The most scratch that any of the sums needs.
+        def scratch_for(seat: BlockGroups::Seat, counts: view[u64]) -> usize can[Abort.Panic]:
+            lengths = sums_for(counts)
+            (larger(most, BlockGroups::scratch_for(seat, count)) for count in lengths[:] with most: usize = 0)
 
         # How many numbers the processes add up after a gradient, a probe and a replay.
         def sums_for(counts: view[u64]) -> usize[3] can[Abort.Panic]:

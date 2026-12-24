@@ -1,0 +1,147 @@
+"""
+Checkpoints of a network of Elisa Learn's that several processes train as one, in the
+format of `block_format.elisa`. Every process gives its own samples' learner, as
+`SharedNetworks` trains it on the processor, or as `DeviceNetworks::learned` copies it
+from a GPU. So a training goes on on either, and on any number of processes.
+"""
+include "blocks/host_device.elisa"
+include "./block_format.elisa"
+
+module SharedCheckpoints:
+    private:
+        # The network's layers with their parts one after another, as a checkpoint has them.
+        def layers_of(network: DenseNetwork) -> darray[Layout::LayerLayout] can[Memory.Allocate, Abort.Panic]:
+            layers: mutable darray[Layout::LayerLayout] = BlockStates::blank(NetworkLayout::layers(network.counts))
+            BlockStates::described(network.counts, network.counts[0].u32(), layers[:])
+            for index, place in NetworkLayout::places(network.counts).enumerate() |layers|:
+                layers[index] <- BlockStates::scaled(layers[index], network.cells[place.starts[NetworkPart::LearningScale]])
+            layers
+
+        def batch_of(network: DenseNetwork) -> u32 can[Abort.Panic]:
+            network.counts[0].u32()
+
+        # What the learner keeps of its boundary: its samples' features, and what the gains are fitted from.
+        def boundary(learner: BlockLearner) -> mutable view[f64] can[Abort.Panic]:
+            learner.values[BlockLearners::Boundary:BlockLearners::factors_start(learner.network.counts)]
+
+        def features_in(network: DenseNetwork) -> usize can[Abort.Panic]:
+            network.counts[0].usize() * HostLayers::neurons(network.counts)
+
+        def matrices(learner: BlockLearner) -> mutable view[f64] can[Abort.Panic]:
+            learner.values[BlockLearners::factors_start(learner.network.counts):learner.values.len]
+
+        # Whether numbers of single precision hold the values as they are.
+        def single(values: view[f64]) -> bool:
+            all value in values where value.f32().f64() == value
+
+        # The curvature as a file has it, with the bits of its doubles behind it where single precision would lose some.
+        def curvature_of(learner: BlockLearner) -> darray[f32] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+            return [] if learner.progress[BlockProgress::Folds] == 0
+            kept: mutable darray[f32] =
+                sizes = BlockFormat::curvature_of(learner.network.counts)
+                [0.0.f32() for _ in 0..<sizes.singles + (0 if single(matrices(learner)) else sizes.doubles)]
+            _ = |kept|
+                own = matrices(learner)
+                singles = BlockFormat::curvature_of(learner.network.counts).singles
+                kept[0:own.len] <- [value.f32() for value in own]
+                if kept.count > singles:
+                    _ = memcpy((&kept[singles]).cast[mutable void&], (&own[0]).cast[void&], 8 * own.len)
+            kept
+
+        # Put it back.
+        def curvature_restored(learner: BlockLearner, layers: view[Layout::LayerLayout], batch: u32, bytes: view[u8]) -> void can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+            own = matrices(learner)
+            singles = BlockFormat::curvature_of(learner.network.counts).singles
+            kept = BlockFormat::numbers_in(bytes, BlockFormat::curvature_start(layers, batch), BlockFormat::kept_in(bytes))
+            return if kept.count == 0
+            if kept.count > singles:
+                _ = memcpy((&own[0]).cast[mutable void&], (&kept[singles]).cast[void&], 8 * own.len)
+            else:
+                own[:] <- [value.f64() for value in kept[0:own.len]]
+
+        # How far the training has come, as a file says it. Of the inversions it says only whether the next step needs one.
+        def progress_of(learner: BlockLearner, invert_every: u32) -> ElisaBlockProgress can[Abort.Panic]:
+            progress = learner.progress
+            ElisaBlockProgress{
+                damping: learner.values[BlockLearners::Damping],
+                steps: learner.network.counts[2],
+                adam_steps: learner.network.counts[3],
+                curvature_blocks: progress[BlockProgress::Blocks],
+                folds: progress[BlockProgress::Folds],
+                accepted: progress[BlockProgress::Kept],
+                rejected: progress[BlockProgress::Refused],
+                damping_changes: 0,
+                inverted: BlockSettings::inversions_after(progress[BlockProgress::Folds], invert_every) + 1 if progress[BlockProgress::Inverted] != 0 else 0,
+                continues: progress[BlockProgress::Continues]
+            }
+
+        def progress_restored(learner: BlockLearner, bytes: view[u8]) -> void can[Abort.Panic]:
+            found: mutable ElisaBlockProgress = ElisaBlockProgress{damping: 0.0, steps: 0, adam_steps: 0, curvature_blocks: 0, folds: 0, accepted: 0, rejected: 0, damping_changes: 0, inverted: 0, continues: 0}
+            BlockFormat::resumed(&found, bytes)
+            learner.network.counts[2] <- found.steps
+            learner.network.counts[3] <- found.adam_steps
+            learner.values[BlockLearners::Damping] <- found.damping
+            progress = learner.progress
+            progress[BlockProgress::Blocks] <- found.curvature_blocks
+            progress[BlockProgress::Folds] <- found.folds
+            progress[BlockProgress::Kept] <- found.accepted
+            progress[BlockProgress::Refused] <- found.rejected
+            progress[BlockProgress::Continues] <- found.continues
+            progress[BlockProgress::Inverted] <- 1 if BlockSettings::certainly_inverted(&found) else 0
+            progress[BlockProgress::Curved] <- 1 if BlockFormat::kept_in(bytes) > 0 else 0
+            progress[BlockProgress::Block] <- BlockProgress::Unsettled if BlockFormat::kept_in(bytes) > 0 else 0
+
+        def written(learner: BlockLearner, layers: view[Layout::LayerLayout], activity: view[f32], batch: u32, invert_every: u32, path: cstr) -> bool can[Unsafe.PointerCast, Memory{Allocate,Release}, Abort.Panic, Blocking.IO]:
+            calibration: darray[f32] = [value.f32() for value in boundary(learner)[features_in(learner.network):boundary(learner).len]]
+            curvature = curvature_of(learner)
+            progress = progress_of(learner, invert_every)
+            BlockFormat::written(layers, batch, &progress, SavedNumbers{activity: activity, calibration: calibration[:], curvature: curvature[:]}, path)
+
+        # This process's state and features.
+        def own_bytes(learner: BlockLearner, layers: view[Layout::LayerLayout]) -> darray[u8] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+            network = learner.network
+            own: mutable darray[f32] = [0.0.f32() for _ in 0..<BlockStates::count(layers, batch_of(network)) + features_in(network)]
+            _ = |own|
+                state = own.count - features_in(network)
+                BlockStates::from_cells(network.counts, network.cells, layers, own[0:state])
+                own[state:own.count] <- [value.f32() for value in boundary(learner)[0:features_in(network)]]
+            BlockFormat::bytes_of(own[:])
+
+    public:
+        # Write the network to the file at PATH, from rank 0, with SHARES the samples of every process. INVERT_EVERY is the
+        # curvature's rule. Every process returns once the file is there.
+        def save(seat: BlockGroups::Seat, learner: BlockLearner, shares: view[u64], batch: u32, invert_every: u32, path: cstr) -> void error[SharedError] can[Unsafe.PointerCast, Memory{Allocate,Release}, Abort.Panic, Blocking.IO]:
+            stored =
+                layers = layers_of(learner.network)
+                activity =
+                    sent = own_bytes(learner, layers[:])
+                    try BlockFormat::whole(seat, layers[:], sent[:], shares, batch)
+                written(learner, layers[:], activity[:], batch, invert_every, path) if seat.rank == 0 else true
+            try BlockFormat::agreed(seat, stored)
+
+        # How many values the learner of a checkpoint has, for a process whose network has these COUNTS.
+        def values_in(counts: view[u64], bytes: view[u8]) -> usize can[Abort.Panic]:
+            BlockLearners::stride(counts, BlockFormat::kept_in(bytes) > 0)
+
+        # Fill the LEARNER of this process's samples, from the FIRST on, with a checkpoint's bytes. The next step along the curvature
+        # settles its rule anew. An older file does not always say whether the inverses are those of the factors. Then they are
+        # inverted once more.
+        def restore(learner: BlockLearner, rank: u32, first: u32, batch: u32, bytes: view[u8]) -> void error[SharedError] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+            network = learner.network
+            raise SharedError.Shape if learner.progress.len != BlockProgress::Count
+            layers = layers_of(network)
+            raise SharedError.Format if not BlockFormat::fits(layers[:], batch, BlockFormat::curvature_of(network.counts), bytes)
+            raise SharedError.Shape if learner.values.len != values_in(network.counts, bytes)
+            _ =
+                state = BlockFormat::own_state(layers[:], batch, first, batch_of(network), bytes)
+                BlockStates::to_cells(network.counts, network.cells, layers[:], state[:])
+            for index, place in NetworkLayout::places(network.counts).enumerate():
+                network.cells[place.starts[NetworkPart::LearningScale]] <- BlockFormat::scale_in(bytes, index)
+            _ =
+                own = boundary(learner)
+                features = BlockFormat::own_features(layers[:], batch, first, batch_of(network), bytes)
+                calibration = BlockFormat::own_calibration(layers[:], batch, rank, bytes)
+                own[0:features.count] <- [value.f64() for value in features]
+                own[features.count:own.len] <- [value.f64() for value in calibration]
+            progress_restored(learner, bytes)
+            curvature_restored(learner, layers[:], batch, bytes)

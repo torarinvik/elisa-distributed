@@ -1,0 +1,160 @@
+"""
+The part that this library takes in a training which Elisa Learn's own library does, for
+callers in C and Python, who have the two in separate files. In Elisa,
+`SharedNetworks::on_processor` and `on_device` do it in one call.
+
+Every process calls `elisa_blocks_join` with the counts of the network for its own
+samples and the settings it is going to give Elisa Learn, whose `details` say which
+samples of the batch it has. `held_on` says where the network learns: 1 on the processor
+or 2 on a GPU, which must be the same on all processes since the two round differently, or
+0 where the caller cannot tell. One that cannot take part passes no counts, so that the
+others hear of it. The answer is the context of an `ElisaLearnBlockPartner` with the
+functions `elisa_blocks_ends` and `elisa_blocks_paused`. Then Elisa Learn trains with
+that partner, by `elisa_learn_block_learning_train` or
+`elisa_learn_device_network_train_with`, and `elisa_blocks_leave` takes the status it
+ended with. That tells the others, also of a call that was refused, gives the context
+back and answers what the training came to: the status, or 13 where another process
+ended it. Until then the seat, its connections and the message have to stay.
+
+`elisa_blocks_keep` and `elisa_blocks_go_on` write and read the checkpoints of
+`elisa_blocks_save` for such a network, whose progress and values are those of a block
+learner of Elisa Learn's, wherever it learns. `elisa_blocks_saved` says whether the
+learner of a file has a curvature, which is so where it has folded gradients.
+"""
+include "handles/handles.elisa"
+include "interface/block_plans.elisa"
+include "interface/network_settings.elisa"
+include "./block_callers.elisa"
+include "./shared_networks.elisa"
+
+# A process's part in a training that has not ended.
+struct SharedCall:
+    room: mutable SharedRoom
+    seat: BlockGroups::Seat
+    watcher: ElisaBlockWatcher&?
+
+module SharedCalls:
+    private:
+        const Success: i32 = 0
+        const Shape: i32 = 1
+        const Ended: i32 = 1
+
+        def place_of(seat: ElisaBlockSeat&, samples: ElisaLearnSampleRange&, message: mutable view[u8]) -> SharedPlace can[Unsafe.PointerCast]:
+            SharedPlace{seat: BlockCallers::seat_of(seat, message), samples: SampleRange{first: samples.first, whole: samples.whole}}
+
+        def call_at(context: mutable void&) -> mutable SharedCall& can[Unsafe.PointerCast]:
+            Handles::at[SharedCall](context.cast[uintptr].u64())
+
+        # The part in a call whose losses Elisa Learn's library keeps.
+        def run_of(call: mutable SharedCall&) -> SharedRun can[Abort.Panic]:
+            none: mutable view[f64] = view_from_parts[f64](null, 0) can Unsafe.PointerCast
+            SharedTraining::over(&call.room, call.seat, none)
+
+        def kind_of(number: u32) -> PauseKind:
+            match number:
+                0: PauseKind.Gradient
+                1: PauseKind.Probe
+                _: PauseKind.Replay
+
+        # Why Elisa Learn's library ended a training.
+        def reason_of(status: i32) -> BlockError:
+            match status:
+                1: BlockError.Shape
+                5: BlockError.Cancelled
+                11: BlockError.Setting
+                12: BlockError.Diverged
+                20: BlockError.Unsolved
+                56: BlockError.Running
+                _: BlockError.Device
+
+        # What the training came to that Elisa Learn's library ended with STATUS. It knows its own reasons best.
+        def outcome(run: SharedRun, status: i32) -> i32 can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+            if status == Success:
+                catch SharedTraining::finished(run):
+                    _: return Success
+                    error reason: return BlockCallers::status(reason)
+            reason = SharedTraining::failed(run, reason_of(status))
+            match run.standing[0].halt:
+                Halt.None: status
+                _: BlockCallers::status(reason)
+
+        def learner_of(counts: mutable view[u64], cells: mutable view[f32], progress: mutable view[u64], values: mutable view[f64]) -> BlockLearner:
+            BlockLearner{network: DenseNetwork{counts: counts, cells: cells}, progress: progress, values: values}
+
+        def shaped(learner: BlockLearner) -> bool can[Abort.Panic]:
+            catch BlockLearners::shaped(learner):
+                networks: networks == 1
+                error _: false
+
+        def filled(learner: BlockLearner, place: SharedPlace, path: cstr) -> void error[SharedError] can[Unsafe.PointerCast, Memory{Allocate,Release}, Abort.Panic, Blocking.IO]:
+            bytes = try BlockFormat::read(place.seat, path)
+            try SharedNetworks::restore(learner, place, bytes[:])
+
+    public:
+        def join(seat: ElisaBlockSeat&, held_on: u32, counts: view[u64], rule: ElisaLearnNetworkRule&, plan: ElisaLearnBlockPlan&, details: ElisaLearnBlockDetails&, steps: u64, rates: view[f64], divided: u64, watcher: ElisaBlockWatcher&?, context: mutable view[u64], message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+            return Shape if not BlockCallers::seated(seat) or message.len == 0 or context.len != 1 or held_on > HeldOn.Device.u8().u32()
+            context[0] <- 0
+            call =
+                place = place_of(seat, &details.samples, message)
+                blocks = BlockPlans::detailed(plan, details, rule.dt)
+                catch SharedNetworks::met(place, held_on.u8().HeldOn(), counts, NetworkSettings::rule_of(rule), blocks, steps, rates):
+                    _: pass
+                    error reason: return BlockCallers::status(reason)
+                SharedCall{room: SharedTraining::room(place.seat, counts, blocks, divided), seat: place.seat, watcher: watcher}
+            catch Handles::keep[SharedCall](move call):
+                number:
+                    context[0] <- number
+                    Success
+                error _: 52
+
+        # `ElisaLearnBlockPartner.ends`.
+        def ends(context: mutable void&?, cancelled: u32) -> i32 can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+            place: mutable void& = get context else return Ended
+            Ended if SharedTraining::halted(run_of(call_at(place)), cancelled != 0) else 0
+
+        # `ElisaLearnBlockPartner.paused`.
+        def paused(context: mutable void&?, kind: u32, block: u64, steps: u64, numbers: mutable f32&?, count: u64, losses: mutable f64&?, networks: u64) -> i32 can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+            return Ended if networks != 1
+            loss: mutable view[f64] =
+                found: mutable f64& = get losses else return Ended
+                view_from_parts[f64](found.cast[mutable void&], 1)
+            call =
+                place: mutable void& = get context else return Ended
+                call_at(place)
+            run = run_of(call)
+            given: mutable view[f32] = view_from_parts[f32](numbers.cast[mutable void&], count.usize()) if numbers != null else run.numbers[0:0]
+            pause = BlockPause{kind: kind_of(kind), block: block.usize(), steps: steps.usize(), numbers: given}
+            can BlockPauses with Showing(call.watcher, given if given.len > 0 else run.numbers, run.parameters):
+                return 0 if SharedTraining::met(run, pause, loss) and SharedTraining::shown(run, pause, loss) else Ended
+
+        def leave(context: u64, status: i32) -> i32 can[Unsafe.PointerCast, Memory{Allocate,Release}, Abort.Panic]:
+            return Shape if context == 0
+            found = outcome(run_of(Handles::at[SharedCall](context)), status)
+            Handles::release[SharedCall](context)
+            found
+
+        # Take this process's samples out of FRAMES of the whole batch, a step after another. Each sample has WIDTH numbers.
+        def frames(frames: view[f32], width: u64, samples: ElisaLearnSampleRange&, own: mutable view[f32]) -> i32 can[Abort.Panic]:
+            _ = |own|
+                row = samples.whole.usize() * width.usize()
+                return Shape if row == 0 or frames.len == 0 or frames.len % row != 0
+                steps = frames.len / row
+                return Shape if own.len == 0 or own.len % (steps * width.usize()) != 0
+                each = own.len / steps
+                first = samples.first.usize() * width.usize()
+                return Shape if first + each > row
+                for step in 0..<steps |own|:
+                    own[step * each:(step + 1) * each] <- frames[step * row + first:step * row + first + each]
+            Success
+
+        def keep(seat: ElisaBlockSeat&, samples: ElisaLearnSampleRange&, counts: mutable view[u64], cells: mutable view[f32], progress: mutable view[u64], values: mutable view[f64], invert_every: u32, path: cstr, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Memory{Allocate,Release}, Abort.Panic, Blocking.IO]:
+            return Shape if not BlockCallers::seated(seat) or message.len == 0 or not shaped(learner_of(counts, cells, progress, values))
+            catch SharedNetworks::save(learner_of(counts, cells, progress, values), place_of(seat, samples, message), invert_every, path):
+                _: Success
+                error reason: BlockCallers::status(reason)
+
+        def go_on(seat: ElisaBlockSeat&, samples: ElisaLearnSampleRange&, counts: mutable view[u64], cells: mutable view[f32], progress: mutable view[u64], values: mutable view[f64], path: cstr, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Memory{Allocate,Release}, Abort.Panic, Blocking.IO]:
+            return Shape if not BlockCallers::seated(seat) or message.len == 0
+            catch filled(learner_of(counts, cells, progress, values), place_of(seat, samples, message), path):
+                _: Success
+                error reason: BlockCallers::status(reason)

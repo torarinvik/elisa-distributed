@@ -99,6 +99,17 @@ module BlockStates:
                 start <- start + batch.usize() * layer.outputs.usize()
                 next <- next + size
 
+        # Room for so many layers.
+        def blank(count: usize) -> darray[Layout::LayerLayout] can[Memory.Allocate, Abort.Panic]:
+            empty = Layout::LayerLayout{
+                inputs: 0, outputs: 0, weights: 0, bias: 0, soma: 0, error_state: 0, rates: 0, errors: 0, feedback: 0, activation: Layout::Activation.Linear,
+                time: Layout::TimeLayout{tau_m: 0, tau_r: 0, traces: 0, moments: 0, rate: 0.0},
+                backward: 0, error_slope: 0, corrected_m: 0, corrected_r: 0, pull: 0,
+                alignment: Layout::AlignmentLayout{aligned: 0, rate_change: 0, input_noise: 0},
+                descent: Layout::DescentLayout{velocity: 0, second_moment: 0, momentum: 0.0, nesterov: 0, adam: Layout::AdamLayout{stepping: 0, first_step: 0, second_decay: 0.0, epsilon: 0.0}, eta_scale: 1.0}
+            }
+            [empty for _ in 0..<count]
+
         # The device's description of a network whose arrays Elisa Learn's library made, for SAMPLES of its samples.
         def described(counts: view[u64], samples: u32, layers: mutable view[Layout::LayerLayout]) -> void can[Abort.Panic]:
             for index in 0..<layers.len |layers, next: u32 = 0|:

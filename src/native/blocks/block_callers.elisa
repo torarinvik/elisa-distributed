@@ -1,0 +1,68 @@
+"""What the functions of the C interface share: a caller's place in its group, who looks at the blocks, and the statuses."""
+include "blocks/block_pause.elisa"
+include "./block_group.elisa"
+
+# The caller's place in a group that `elisa_group_connect` made, which keeps its connections.
+struct ElisaBlockSeat layout(c):
+    sockets: i32&
+    size: u64
+    # Two connections, unused in a group of one.
+    ring: i32&
+    rank: u32
+    timeout: u32
+
+# Who looks at every block of `train_watched`.
+struct ElisaBlockWatcher layout(c):
+    # Handed to `paused` as it is.
+    context: mutable void&?
+    # Called with the context; what the block has just left, which is 0 for a gradient that waits for its step, 1 for a probe's that
+    # waits for the curvature, and 2 for the loss of a block taken again after its step; the block's place in the call and how many
+    # steps it has; the numbers and their count, of which the first so many are the gradient and the rest what a calibrated
+    # boundary keeps; and the loss. Answers 0 to go on, or anything else to end the call for all.
+    paused: fn(mutable void&?, u32, u64, u64, mutable f32&, u64, u64, mutable f64&) -> i32
+
+# Shows each pause to the caller's function. ROOM is for a process alone, whose numbers nobody else asks for.
+handler static Showing(watcher: ElisaBlockWatcher&?, room: mutable view[f32], parameters: usize) for BlockPauses:
+    def watched() -> BlockWatch:
+        BlockWatch.Nobody if watcher == null else BlockWatch.Numbers(room)
+
+    def paused(pause: BlockPause, losses: mutable view[f64]) -> bool:
+        asked: ElisaBlockWatcher& = get watcher else return true
+        kind = match pause.kind:
+            PauseKind.Gradient: 0
+            PauseKind.Probe: 1
+            PauseKind.Replay: 2
+        gradient = parameters if pause.numbers.len > 0 else 0
+        asked.paused(asked.context, kind, pause.block.u64(), pause.steps.u64(), &room[0], pause.numbers.len.u64(), gradient.u64(), &losses[0]) == 0
+
+module BlockCallers:
+    private:
+        const Success: i32 = 0
+        const Shape: i32 = 1
+        const Cancelled: i32 = 5
+        const Storage: i32 = 6
+        const Format: i32 = 7
+        const Setting: i32 = 11
+        const Diverged: i32 = 12
+        const Parted: i32 = 13
+        const Running: i32 = 56
+        const Device: i32 = 64
+
+    public:
+        def status(reason: SharedError) -> i32:
+            match reason:
+                SharedError.Shape: Shape
+                SharedError.Setting: Setting
+                SharedError.Device: Device
+                SharedError.Running: Running
+                SharedError.Diverged: Diverged
+                SharedError.Cancelled: Cancelled
+                SharedError.Storage: Storage
+                SharedError.Format: Format
+                SharedError.Parted: Parted
+
+        def seated(seat: ElisaBlockSeat&) -> bool:
+            seat.size > 0 and seat.rank.u64() < seat.size and seat.timeout > 0
+
+        def seat_of(seat: ElisaBlockSeat&, message: mutable view[u8]) -> BlockGroups::Seat can[Unsafe.PointerCast]:
+            BlockGroups::Seat{rank: seat.rank, timeout: seat.timeout, sockets: view_from_parts[i32](seat.sockets.cast[void&], seat.size.usize()), ring: view_from_parts[i32](seat.ring.cast[void&], 2), message: message}

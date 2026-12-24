@@ -40,6 +40,9 @@ one on the devices of any number of processes. `saved` says what a file holds:
 its layers, batch, moments and folded gradients. `collect` gives every process
 the network's current parts in the arrays of Elisa Learn's library.
 
+A network that Elisa Learn's library holds needs none of these: `shared_calls.elisa`
+lists the functions that add up its blocks and keep its checkpoints.
+
 The statuses are Elisa Learn's: 0 for success, 1 for arrays that do not fit, 5
 for cancelled, 6 for a file that could not be read or written, 7 for one that
 is no such checkpoint, 11 for a setting out of range, 12 for a loss or gradient
@@ -49,45 +52,14 @@ that is not finite or a curvature without an inverse, and 13 for another process
 include "../group.elisa"
 include "std:elisacore_fmt_float.elisa"
 include "interface/flag.elisa"
+include "./block_callers.elisa"
 include "./block_group.elisa"
 include "./block_settings.elisa"
 include "./block_states.elisa"
 include "./shared_training.elisa"
 include "./block_share.elisa"
 include "./block_checkpoint.elisa"
-
-# The caller's place in a group that `elisa_group_connect` made, which keeps its connections.
-struct ElisaBlockSeat layout(c):
-    sockets: i32&
-    size: u64
-    # Two connections, unused in a group of one.
-    ring: i32&
-    rank: u32
-    timeout: u32
-
-# Who looks at every block of `train_watched`.
-struct ElisaBlockWatcher layout(c):
-    # Handed to `paused` as it is.
-    context: mutable void&?
-    # Called with the context; what the block has just left, which is 0 for a gradient that waits for its step, 1 for a probe's that
-    # waits for the curvature, and 2 for the loss of a block taken again after its step; the block's place in the call and how many
-    # steps it has; the numbers and their count, of which the first so many are the gradient and the rest what a calibrated
-    # boundary keeps; and the loss. Answers 0 to go on, or anything else to end the call for all.
-    paused: fn(mutable void&?, u32, u64, u64, mutable f32&, u64, u64, mutable f64&) -> i32
-
-# Shows each pause to the caller's function. ROOM is for a process alone, whose numbers nobody else asks for.
-handler static Showing(watcher: ElisaBlockWatcher&?, room: mutable view[f32], parameters: usize) for BlockPauses:
-    def watched() -> BlockWatch:
-        BlockWatch.Nobody if watcher == null else BlockWatch.Numbers(room)
-
-    def paused(pause: BlockPause, losses: mutable view[f64]) -> bool:
-        asked: ElisaBlockWatcher& = get watcher else return true
-        kind = match pause.kind:
-            PauseKind.Gradient: 0
-            PauseKind.Probe: 1
-            PauseKind.Replay: 2
-        gradient = parameters if pause.numbers.len > 0 else 0
-        asked.paused(asked.context, kind, pause.block.u64(), pause.steps.u64(), &room[0], pause.numbers.len.u64(), gradient.u64(), &losses[0]) == 0
+include "./shared_calls.elisa"
 
 # What a call tells its caller of the blocks taken so far.
 struct Account:
@@ -118,31 +90,13 @@ module BlockInterface:
     private:
         const Success: i32 = 0
         const Shape: i32 = 1
-        const Cancelled: i32 = 5
-        const Storage: i32 = 6
         const Format: i32 = 7
         const Setting: i32 = 11
-        const Diverged: i32 = 12
-        const Parted: i32 = 13
-        const Running: i32 = 56
-        const Device: i32 = 64
 
         # How a call learns.
         struct Rules:
             network: NetworkRule
             block: BlockRule
-
-        def status(reason: SharedError) -> i32:
-            match reason:
-                SharedError.Shape: Shape
-                SharedError.Setting: Setting
-                SharedError.Device: Device
-                SharedError.Running: Running
-                SharedError.Diverged: Diverged
-                SharedError.Cancelled: Cancelled
-                SharedError.Storage: Storage
-                SharedError.Format: Format
-                SharedError.Parted: Parted
 
         # What describes a layer to the device is a run of 32-bit words.
         def layered(words: view[u32]) -> bool:
@@ -150,12 +104,6 @@ module BlockInterface:
 
         def layers_in(words: mutable view[u32]) -> mutable view[Layout::LayerLayout] can[Unsafe.PointerCast]:
             view_from_parts[Layout::LayerLayout]((&words[0]).cast[void&], words.len / (size_of(Layout::LayerLayout) / 4))
-
-        def seated(seat: ElisaBlockSeat&) -> bool:
-            seat.size > 0 and seat.rank.u64() < seat.size and seat.timeout > 0
-
-        def seat_of(seat: ElisaBlockSeat&, message: mutable view[u8]) -> BlockGroups::Seat can[Unsafe.PointerCast]:
-            BlockGroups::Seat{rank: seat.rank, timeout: seat.timeout, sockets: view_from_parts[i32](seat.sockets.cast[void&], seat.size.usize()), ring: view_from_parts[i32](seat.ring.cast[void&], 2), message: message}
 
         # The bits of everything that must be the same everywhere.
         def digest_of(layers: view[Layout::LayerLayout], words: view[u64]) -> darray[u8] can[Memory.Allocate, Abort.Panic]:
@@ -221,8 +169,8 @@ module BlockInterface:
             room: mutable BlockShares::ShareRoom = BlockShares::room(share, rules.block, rules.network.eta, progress, share.size if rules.block.curvature.trust else 0)
             work = BlockShares::over(&room, share, rules.network, rules.block, inputs, targets)
             return try trained_at_once(work, plan, progress, caller.cancelled) if losses.len == 0
-            shared: mutable SharedRoom = SharedTraining::room(seat, work.learner.network.counts, rules.block)
-            run = SharedTraining::over(&shared, seat, work.learner.network.counts, rules.block, progress.curvature_blocks, losses)
+            shared: mutable SharedRoom = SharedTraining::room(seat, work.learner.network.counts, rules.block, progress.curvature_blocks)
+            run = SharedTraining::over(&shared, seat, losses)
             try taught(work, run, plan, progress, caller)
 
         # Learn with the other processes, and leave in PROGRESS the blocks that all have taken.
@@ -288,7 +236,7 @@ module BlockInterface:
         # How many layers and how many numbers the state of SAMPLES samples has. Nought for both where blocks cannot train the network.
         def state_size(counts: view[u64], samples: u32) -> u64 can[Memory.Allocate, Abort.Panic]:
             return 0 if samples == 0 or counts.len < NetworkLayout::Fixed or counts[1] == 0 or counts[1] > NetworkLayout::MostLayers or counts.len != NetworkLayout::count(counts[1].usize())
-            layers: mutable darray[Layout::LayerLayout] = blank(counts[1].usize())
+            layers: mutable darray[Layout::LayerLayout] = BlockStates::blank(counts[1].usize())
             BlockStates::described(counts, samples, layers[:])
             BlockStates::count(layers[:], samples).u64()
 
@@ -302,7 +250,7 @@ module BlockInterface:
                 layers[index] <- BlockStates::scaled(layers[index], cells[place.starts[NetworkPart::LearningScale]])
             whole: mutable darray[f32] = [0.0.f32() for _ in 0..<state_size(counts, counts[0].u32()).usize()]
             _ =
-                everyone: mutable darray[Layout::LayerLayout] = blank(layers.len)
+                everyone: mutable darray[Layout::LayerLayout] = BlockStates::blank(layers.len)
                 BlockStates::described(counts, counts[0].u32(), everyone[:])
                 BlockStates::from_cells(counts, cells, everyone[:], whole[:])
             BlockStates::cut(layers, counts[0].u32(), first, samples, whole[:], state)
@@ -315,63 +263,53 @@ module BlockInterface:
             trained_for(device, layer_words, plan, rule, curvature, progress, inputs, targets, losses, mean, Caller{cancelled: cancelled, watcher: watcher}, seat, message)
 
         def save(device: ElisaBlockDevice&, layer_words: mutable view[u32], plan: ElisaBlockPlan&, progress: ElisaBlockProgress&, path: cstr, seat: ElisaBlockSeat&, message: mutable view[u8]) -> i32 can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic, Blocking.IO]:
-            return Shape if not seated(seat) or message.len == 0 or not layered(layer_words)
+            return Shape if not BlockCallers::seated(seat) or message.len == 0 or not layered(layer_words)
             functions = BlockShares::functions_of(device)
             backend = GpuLibrary::of_functions(functions[:])
-            catch saved_by_all(placed(&backend, device.trainer, layer_words, plan, message), seat_of(seat, message), plan, progress, path):
+            catch saved_by_all(placed(&backend, device.trainer, layer_words, plan, message), BlockCallers::seat_of(seat, message), plan, progress, path):
                 _: Success
-                error reason: status(reason)
+                error reason: BlockCallers::status(reason)
 
         def resume(device: ElisaBlockDevice&, layer_words: mutable view[u32], plan: ElisaBlockPlan&, progress: mutable ElisaBlockProgress&, path: cstr, seat: ElisaBlockSeat&, message: mutable view[u8]) -> i32 can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic, Blocking.IO]:
-            return Shape if not seated(seat) or message.len == 0 or not layered(layer_words)
+            return Shape if not BlockCallers::seated(seat) or message.len == 0 or not layered(layer_words)
             functions = BlockShares::functions_of(device)
             backend = GpuLibrary::of_functions(functions[:])
-            catch resumed_by_all(placed(&backend, device.trainer, layer_words, plan, message), seat_of(seat, message), plan, progress, path):
+            catch resumed_by_all(placed(&backend, device.trainer, layer_words, plan, message), BlockCallers::seat_of(seat, message), plan, progress, path):
                 _: Success
-                error reason: status(reason)
+                error reason: BlockCallers::status(reason)
 
         # FOUND receives the layers, the batch, the moments and the folded gradients of the checkpoint at PATH, which rank 0 reads.
         def saved(path: cstr, found: mutable view[u64], seat: ElisaBlockSeat&, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Memory{Allocate,Release}, Abort.Panic, Blocking.IO]:
-            return Shape if not seated(seat) or message.len == 0 or found.len != 4
-            catch BlockCheckpoints::read(seat_of(seat, message), path):
+            return Shape if not BlockCallers::seated(seat) or message.len == 0 or found.len != 4
+            catch BlockFormat::read(BlockCallers::seat_of(seat, message), path):
                 bytes:
-                    found[0] <- BlockCheckpoints::layers_in(bytes[:]).u64()
-                    found[1] <- BlockCheckpoints::batch_in(bytes[:])
-                    found[2] <- BlockCheckpoints::moments_in(bytes[:])
-                    found[3] <- BlockCheckpoints::word(bytes[:], BlockCheckpoints::count_of(found[0].usize()) - 6)
+                    found[0] <- BlockFormat::layers_in(bytes[:]).u64()
+                    found[1] <- BlockFormat::batch_in(bytes[:])
+                    found[2] <- BlockFormat::moments_in(bytes[:])
+                    found[3] <- BlockFormat::folds_in(bytes[:])
                     Success
                 error reason:
-                    status(reason)
+                    BlockCallers::status(reason)
 
         def collect(device: ElisaBlockDevice&, layer_words: mutable view[u32], plan: ElisaBlockPlan&, counts: mutable view[u64], cells: mutable view[f32], progress: ElisaBlockProgress&, seat: ElisaBlockSeat&, message: mutable view[u8]) -> i32 can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
-            return Shape if not seated(seat) or message.len == 0 or not layered(layer_words)
+            return Shape if not BlockCallers::seated(seat) or message.len == 0 or not layered(layer_words)
             functions = BlockShares::functions_of(device)
             backend = GpuLibrary::of_functions(functions[:])
-            catch collected(placed(&backend, device.trainer, layer_words, plan, message), seat_of(seat, message), plan, counts, cells, progress):
+            catch collected(placed(&backend, device.trainer, layer_words, plan, message), BlockCallers::seat_of(seat, message), plan, counts, cells, progress):
                 _: Success
-                error reason: status(reason)
+                error reason: BlockCallers::status(reason)
 
     private:
-        def blank(count: usize) -> darray[Layout::LayerLayout] can[Memory.Allocate, Abort.Panic]:
-            empty = Layout::LayerLayout{
-                inputs: 0, outputs: 0, weights: 0, bias: 0, soma: 0, error_state: 0, rates: 0, errors: 0, feedback: 0, activation: Layout::Activation.Linear,
-                time: Layout::TimeLayout{tau_m: 0, tau_r: 0, traces: 0, moments: 0, rate: 0.0},
-                backward: 0, error_slope: 0, corrected_m: 0, corrected_r: 0, pull: 0,
-                alignment: Layout::AlignmentLayout{aligned: 0, rate_change: 0, input_noise: 0},
-                descent: Layout::DescentLayout{velocity: 0, second_moment: 0, momentum: 0.0, nesterov: 0, adam: Layout::AdamLayout{stepping: 0, first_step: 0, second_decay: 0.0, epsilon: 0.0}, eta_scale: 1.0}
-            }
-            [empty for _ in 0..<count]
-
         def trained_for(device: ElisaBlockDevice&, layer_words: mutable view[u32], plan: ElisaBlockPlan&, rule: ElisaBlockRule&, curvature: ElisaBlockCurvature&, progress: mutable ElisaBlockProgress&, inputs: view[f32], targets: view[f32], losses: mutable view[f64], mean: mutable f64&, caller: Caller, seat: ElisaBlockSeat&, message: mutable view[u8]) -> i32 can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
-            return Shape if not seated(seat) or message.len == 0 or not layered(layer_words)
+            return Shape if not BlockCallers::seated(seat) or message.len == 0 or not layered(layer_words)
             functions = BlockShares::functions_of(device)
             backend = GpuLibrary::of_functions(functions[:])
-            catch trained_by_all(placed(&backend, device.trainer, layer_words, plan, message), seat_of(seat, message), plan, rule, curvature, progress, inputs, targets, losses, caller):
+            catch trained_by_all(placed(&backend, device.trainer, layer_words, plan, message), BlockCallers::seat_of(seat, message), plan, rule, curvature, progress, inputs, targets, losses, caller):
                 loss:
                     mean[0] <- loss
                     Success
                 error reason:
-                    status(reason)
+                    BlockCallers::status(reason)
 
         # Raise why this process cannot take part, after the others have heard of it.
         def begun(share: BlockShares::Share, seat: BlockGroups::Seat, plan: ElisaBlockPlan&, own: i32, words: view[u64]) -> darray[u64] error[SharedError] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
@@ -405,11 +343,11 @@ module BlockInterface:
                 words: u64[1] = [plan.batch.u64()]
                 try begun(share, seat, plan, shaped(share, plan), words[:])
             restored =
-                bytes = try BlockCheckpoints::read(seat, path)
+                bytes = try BlockFormat::read(seat, path)
                 room: mutable BlockShares::ShareRoom = BlockShares::resting(share, progress)
                 catch BlockCheckpoints::restore(seat, BlockShares::at_rest(&room, share), progress, plan.first_sample, plan.batch, bytes[:]):
                     _: Success
-                    error reason: status(reason)
+                    error reason: BlockCallers::status(reason)
             # One network on some devices and another on the rest would be worse than none.
             catch BlockGroups::agreed(seat, Verdict.Fine if restored == Success else Verdict.Failed):
                 _:
@@ -418,7 +356,7 @@ module BlockInterface:
                     raise (reason if restored == Success else (SharedError.Format if restored == Format else SharedError.Device))
 
         def collected(share: BlockShares::Share, seat: BlockGroups::Seat, plan: ElisaBlockPlan&, counts: mutable view[u64], cells: mutable view[f32], progress: ElisaBlockProgress&) -> void error[SharedError] can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
-            layers: mutable darray[Layout::LayerLayout] = blank(share.layers.len)
+            layers: mutable darray[Layout::LayerLayout] = BlockStates::blank(share.layers.len)
             state =
                 shares =
                     fitting = trainable(counts, cells) and counts[0] == plan.batch.u64() and counts[1] == share.layers.len.u64()
@@ -439,3 +377,10 @@ export fn elisa_blocks_save(device: ElisaBlockDevice&, layers: mutable view[u32]
 export fn elisa_blocks_resume(device: ElisaBlockDevice&, layers: mutable view[u32], plan: ElisaBlockPlan&, progress: mutable ElisaBlockProgress&, path: cstr, seat: ElisaBlockSeat&, message: mutable view[u8]) -> i32 = BlockInterface::resume
 export fn elisa_blocks_saved(path: cstr, found: mutable view[u64], seat: ElisaBlockSeat&, message: mutable view[u8]) -> i32 = BlockInterface::saved
 export fn elisa_blocks_collect(device: ElisaBlockDevice&, layers: mutable view[u32], plan: ElisaBlockPlan&, counts: mutable view[u64], cells: mutable view[f32], progress: ElisaBlockProgress&, seat: ElisaBlockSeat&, message: mutable view[u8]) -> i32 = BlockInterface::collect
+export fn elisa_blocks_join(seat: ElisaBlockSeat&, held_on: u32, counts: view[u64], rule: ElisaLearnNetworkRule&, plan: ElisaLearnBlockPlan&, details: ElisaLearnBlockDetails&, steps: u64, rates: view[f64], divided: u64, watcher: ElisaBlockWatcher&?, context: mutable view[u64], message: mutable view[u8]) -> i32 = SharedCalls::join
+export fn elisa_blocks_ends(context: mutable void&?, cancelled: u32) -> i32 = SharedCalls::ends
+export fn elisa_blocks_paused(context: mutable void&?, kind: u32, block: u64, steps: u64, numbers: mutable f32&?, count: u64, losses: mutable f64&?, networks: u64) -> i32 = SharedCalls::paused
+export fn elisa_blocks_leave(context: u64, status: i32) -> i32 = SharedCalls::leave
+export fn elisa_blocks_frames(frames: view[f32], width: u64, samples: ElisaLearnSampleRange&, own: mutable view[f32]) -> i32 = SharedCalls::frames
+export fn elisa_blocks_keep(seat: ElisaBlockSeat&, samples: ElisaLearnSampleRange&, counts: mutable view[u64], cells: mutable view[f32], progress: mutable view[u64], values: mutable view[f64], invert_every: u32, path: cstr, message: mutable view[u8]) -> i32 = SharedCalls::keep
+export fn elisa_blocks_go_on(seat: ElisaBlockSeat&, samples: ElisaLearnSampleRange&, counts: mutable view[u64], cells: mutable view[f32], progress: mutable view[u64], values: mutable view[f64], path: cstr, message: mutable view[u8]) -> i32 = SharedCalls::go_on
