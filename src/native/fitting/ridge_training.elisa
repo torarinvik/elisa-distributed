@@ -240,6 +240,17 @@ module RidgeTraining:
                         raise TrainError.Processes if reason != WorkerError.Lost
                         false
 
+        # `attempted`, which leaves no part of rows that the learner refuses: it would refuse them again.
+        def attempted_cleanly(options: TrainOptions&, cancelled: u32&?, attempt: u32) -> bool error[TrainError] can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe{PointerCast,PointerArithmetic}, Thread.Sleep]:
+            catch attempted(options, cancelled, attempt):
+                finished: finished
+                error reason:
+                    if reason == TrainError.Learner:
+                        shape = try shape_of(options.rows)
+                        forgotten(options, shape)
+                        tidied(options, shape)
+                    raise reason
+
         # Leave nothing of an earlier run but the parts that this one goes on from.
         def prepared(options: TrainOptions&) -> void error[TrainError] can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe.PointerCast]:
             shape = try shape_of(options.rows)
@@ -309,13 +320,14 @@ module RidgeTraining:
             can Cancellation with Flagged(cancelled):
                 Cancellation.requested()
 
-        # Train as OPTIONS say, and answer how many times processes were lost. The parts stay where the training fails.
+        # Train as OPTIONS say, and answer how many times processes were lost. The parts stay where the training
+        # fails, unless a row is not finite.
         def run(options: TrainOptions, cancelled: u32&?) -> u32 error[TrainError] can[Losses, Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe{PointerCast,PointerArithmetic}, Thread.Sleep]:
             raise TrainError.Usage if options.processes == 0 or options.processes > 1024 or options.save_every == 0 or options.timeout == 0
             raise TrainError.Withdrawn if withdrawn(cancelled)
             try prepared(&options)
             for attempt in 0..<(options.retries + 1):
-                return attempt if try attempted(&options, cancelled, attempt)
+                return attempt if try attempted_cleanly(&options, cancelled, attempt)
                 Losses.happened(CommandLine::bytes(""))
                 tidied(&options, try shape_of(options.rows))
             raise TrainError.Processes

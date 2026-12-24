@@ -91,8 +91,8 @@ module RidgeMachines:
         """
         Teach this machine's part and merge it with the others', and answer how
         often the machines lost each other or could not meet. MESSAGE says why
-        they did so last. The part stays where the training fails.
-        `options.processes` is the number of machines.
+        they did so last. The part stays where the training fails, unless one of its
+        rows is not finite. `options.processes` is the number of machines.
         """
         def run(options: TrainOptions, place: MachinePlace, cancelled: u32&?, message: mutable view[u8]) -> u32 error[TrainError] can[Losses, Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe{PointerCast,PointerArithmetic}, Thread.Sleep]:
             raise TrainError.Usage if options.processes == 0 or options.processes > 1024 or options.save_every == 0 or options.timeout == 0 or place.rank >= options.processes
@@ -105,7 +105,13 @@ module RidgeMachines:
             cells: mutable darray[f64] = try RidgeTraining::cells_for(shape)
             learner = RidgeLearner{counts: counts[:], cells: cells[:]}
             can Cancellation with Flagged(cancelled):
-                try RidgeTraining::accumulated(learner, &options, shape, &own)
+                catch RidgeTraining::accumulated(learner, &options, shape, &own):
+                    _: pass
+                    error reason:
+                        # A part of rows that the learner refuses is of no use: it would refuse them again.
+                        if reason == TrainError.Learner:
+                            _ = unlink(&own.name[0])
+                        raise reason
             losses = try merged_at_last(learner, &options, &place, shape, &own, cancelled, message)
             _ = unlink(&own.name[0])
             losses
