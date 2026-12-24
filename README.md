@@ -207,13 +207,11 @@ the processor and others on a GPU: the two round a step differently, and the
 copies of the network would drift apart.
 
 `make blocks CORE=../elisa-learn` builds the library, written in Elisa, that
-takes all blocks of a call on each process. The processor needs it. On a GPU
-it gives the same bits as when Python runs the blocks one by one. Python still
-does so there where any process lacks the library, and where the GPU does not
-keep a Gauss-Newton step's matrices, as with a `damping_floor` below 0.001. The
-processor refuses half precision, and takes any `damping_floor`.
+adds up each block's numbers between the processes. Every kind of device needs it.
+Elisa Learn's own library does the training. The processor computes in single
+precision and refuses half.
 
-The training itself is Elisa Learn's. Where it pauses after a pass of a block, a
+Where Elisa Learn's training pauses after a pass of a block, a
 static handler reduces gradients, calibration
 statistics and loss together in FP64 over the same star or ring as a regular
 sum. Every rank fits gains from the
@@ -317,13 +315,6 @@ afterwards may round otherwise. A checkpoint from one kind of device resumes on
 the other, with the same losses apart from rounding. Those that the processor
 writes with a curvature hold it in double precision, and versions of this package
 before that refuse them.
-
-A GPU keeps the curvature while `damping_floor` is at least 0.001. With a lower
-one, `checkpoint` refuses to write a file without it, and so does the first step
-along a resumed curvature. If a resumed network trains with momentum or Adam
-before that step and needs room for their averages, the curvature is lost, and
-the step is refused. In each case a network made from `state_dict()` begins the
-curvature anew.
 
 `train_blocks(..., cancelled=request)` ends before its next block once any
 thread of any process has called `request.set()`, where `request` is an

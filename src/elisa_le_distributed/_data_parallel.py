@@ -1,7 +1,6 @@
 """One network trained by every process of a group, each on its share of every batch."""
 from __future__ import annotations
 
-from array import array
 import hashlib
 import json
 from operator import index
@@ -27,9 +26,6 @@ if TYPE_CHECKING:
 
     from ._types import (BatchArray, BlockSettings, Checkpoint, EvaluationSettings, FilePath, Frame, Frames, LayerState,
                          NetworkOptions, Packed)
-
-    # What the library takes for a call: how it trains, the packed inputs and targets, and the number of steps.
-    Prepared = tuple[tuple[_shared_blocks._Rule, _shared_blocks._Curvature, int], Packed, Packed, int]
 
 # The parts of a layer's checkpoint that hold one row per sample of the batch, and what each row is as wide as.
 _PER_SAMPLE: Final[dict[Literal["soma", "error_state", "rates", "errors", "error_slope", "feedback"],
@@ -215,74 +211,39 @@ class DataParallelNetwork:
         `before_step`, on every process that passes one, is called with each
         block's `BlockPause`, which holds the whole batch's gradient and
         losses. What it replaces there must be the same on every process.
-        An exception that it raises ends the call on all of them. Python
-        runs the blocks where the GPU does not keep the curvature.
+        An exception that it raises ends the call on all of them.
         """
         for name in ("first_sample", "whole_batch"):
             if name in settings:
                 raise TypeError(f"{name} is set by the DataParallelNetwork from this process's share of the batch")
         if before_step is not None and not callable(before_step):
             raise TypeError("before_step must be a function that takes a BlockPause")
-        # One process alone on a GPU pauses in Elisa Learn, where a hook also reaches the device's memory. A way of
-        # training that a caller has given `local` is asked for each block.
-        by_itself = self.device != "cpu" and (before_step is not None and self._group.size == 1
-                                              or "train_blocks" in vars(self._local))
-        # The library alone knows how to go on along a checkpoint's curvature, so it settles that before anyone trains.
-        prepared, mistake = ((None, None) if by_itself and not self._shared.awaits_curvature
-                             else self._prepared(inputs, targets, settings))
-        way = self._way(prepared is not None, by_itself, mistake)
-        ways = _shared_blocks.ways(self._group, way)
-        if _shared_blocks.UNABLE in ways:
-            raise self._unable(way, ways, mistake)
-        if prepared is not None and set(ways) == {_shared_blocks.LIBRARY}:
-            return self._shared.train(*prepared, cancelled=Cancellation() if cancelled is None else cancelled,
-                                      before_step=before_step)
-        if cancelled is not None:
-            raise ValueError("cancelled needs the library to take the blocks on every process")
-
-        def paused(pause: BlockPause) -> None:
-            self._exchanged(pause)
-            if before_step is not None:
-                before_step(pause)
-
-        # A single process can use Learn's fused block when no user hook needs a pause.
-        hook = before_step if self._group.size == 1 else paused
-        return self._local.train_blocks(self._share(inputs, "inputs"), self._share(targets, "targets"),
-                                        first_sample=self._samples.start, whole_batch=self._batch,
-                                        before_step=hook, **settings)
-
-    def _way(self, prepared: bool, by_itself: bool, mistake: Exception | None) -> bytes:
-        """How this process can take a call."""
-        if prepared:
-            return _shared_blocks.PYTHON if by_itself else _shared_blocks.LIBRARY
-        unable = self.device == "cpu" or isinstance(mistake, _shared_blocks.CurvatureLost)
-        return _shared_blocks.UNABLE if unable else _shared_blocks.PYTHON
+        if self._group.size == 1 and self.device != "cpu" and cancelled is None:
+            # Elisa Learn's own call does all of it, and there a hook also reaches the device's memory.
+            return _shared_blocks.finite(self._local.train_blocks(inputs, targets, first_sample=0, whole_batch=self._batch,
+                                                                  before_step=before_step, **settings))
+        lessons, mistake = self._prepared(inputs, targets, settings)
+        try:
+            return self._shared.train(lessons, Cancellation() if cancelled is None else cancelled, before_step)
+        except (GroupError, ValueError):
+            if mistake is None:
+                raise
+            # The others have heard that this process has no lessons, and its caller hears why.
+            raise mistake from None
 
     def _prepared(self, inputs: Frames, targets: Frames, settings: Mapping[str, object]
-                  ) -> tuple[Prepared | None, Exception | None]:
-        """What the library takes for a call, or None, and the mistake that kept this process from it, or None. What
-        the library takes is how, both kinds of frames and the number of steps."""
-        if self.device == "cpu" and "train_blocks" in vars(self._local):
-            return None, TypeError("on the processor the library trains the network and would not call the train_blocks "
-                                   "that was put on `local`: put it on the DataParallelNetwork instead")
-        if not _shared_blocks.available():
-            return None, ImportError("training on the processor needs the library of shared blocks: build it with "
-                                     "`make blocks`")
+                  ) -> tuple[_shared_blocks.Lessons | None, Exception | None]:
+        """What the library takes for a call, or None and the mistake that keeps this process from it."""
         try:
+            if "train_blocks" in vars(self._local):
+                raise TypeError("the library trains the network and would not call the train_blocks that was put on `local`: "
+                                "put it on the DataParallelNetwork instead")
             frames, wanted = self._frames(inputs, "inputs"), self._frames(targets, "targets")
             if frames[1] == 0 or wanted[1] != frames[1]:
                 raise ValueError("inputs and targets must hold the same number of frames, and at least one")
-            how = self._shared.prepared(settings)
-        except (TypeError, ValueError, OverflowError, RuntimeError, ImportError) as mistake:
+            return self._shared.prepared(settings, frames[0], wanted[0], frames[1]), None
+        except (TypeError, ValueError, OverflowError, RuntimeError) as mistake:
             return None, mistake
-        return (None if how is None else (how, frames[0], wanted[0], frames[1])), None
-
-    def _unable(self, way: bytes, ways: list[bytes], mistake: Exception | None) -> Exception:
-        """Why a process on the processor cannot take a call, for this process to raise."""
-        if way != _shared_blocks.UNABLE:
-            ranks = [rank for rank, found in enumerate(ways) if found == _shared_blocks.UNABLE]
-            return GroupError(f"ranks {ranks} train on the processor and could not take this call")
-        return mistake or TypeError("train_blocks was given settings that it does not know, or lacks some that it needs")
 
     def _frames(self, values: Frames, name: Literal["inputs", "targets"]
                 ) -> tuple[Packed, int]:
@@ -353,26 +314,6 @@ class DataParallelNetwork:
         processes. Only rank 0 needs to see the file. With as many processes as before, training gives the same bits
         as if it had not stopped, unless the curvature needed more than the device's precision."""
         self._shared.resume(path)
-
-    def _exchanged(self, pause: BlockPause) -> None:
-        """Make the block paused as `pause` hold the whole batch's sums in place of this process's.
-
-        Each process's gradient and loss are means over its own samples, so
-        each is weighted by its number of samples before the processes add
-        them, and the sums are divided by the whole batch. The calibrated
-        boundary's running sums are sums over samples already: they are
-        added as they are, kept whole on rank 0 and zero elsewhere, so that
-        the next block's sums count the earlier blocks once, and every
-        process fits the gains from the whole sums.
-        """
-        gradient = pause.gradient() if pause.kind != "replay" else array("f")
-        calibration = pause.calibration() if pause.kind == "gradient" else array("f")
-        loss = self._group._exchange_block(len(self._samples), self._batch, gradient, calibration, pause.losses[0])
-        if gradient:
-            pause.set_gradient(gradient)
-        if calibration:
-            pause.set_calibration(calibration)
-        pause.losses = [loss]
 
     def _share(self, values: Frames, name: Literal["inputs", "targets"]) -> Frames:
         """This process's samples of every frame of `values`, which holds frames of the whole batch or of this

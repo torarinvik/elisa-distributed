@@ -2,7 +2,7 @@
 
     worker.py train SETTINGS DEVICE FOLDER    trains from scratch, saving after each call
     worker.py resume SETTINGS DEVICE FOLDER   loads FOLDER/first.json and trains the second call
-    worker.py python SETTINGS DEVICE FOLDER   trains without the library, so that Python runs the blocks
+    worker.py python SETTINGS DEVICE FOLDER   trains with sums that Python takes, block by block
     worker.py hooked SETTINGS DEVICE FOLDER   trains in the library with a hook
     worker.py native SETTINGS DEVICE FOLDER   trains in the library, leaving a checkpoint after the first call
     worker.py checkpoint SETTINGS DEVICE FOLDER   goes on from that checkpoint
@@ -17,10 +17,9 @@ import json
 from pathlib import Path
 import sys
 from typing import Any
-from unittest.mock import patch
 
 from data_parallel import scenario
-from elisa_le_distributed import DataParallelNetwork, ProcessGroup, _shared_blocks
+from elisa_le_distributed import DataParallelNetwork, ProcessGroup
 
 
 def fingerprint(network: DataParallelNetwork) -> str:
@@ -47,10 +46,12 @@ def main(step: str, settings: str, device: str, folder: Path) -> None:
                 if left and number == 0:
                     continue
                 inputs, targets = scenario.frames(first, scenario.CALLS[number])
-                with patch.object(_shared_blocks, "available", return_value=step != "python"):
-                    reported["returned"].append(network.train_blocks(
-                        inputs, targets, before_step=scenario.unmoved if step == "hooked" else None,
-                        **scenario.SETTINGS[settings]))
+                if step == "python":
+                    loss = scenario.summed_in_python(network, inputs, targets, **scenario.SETTINGS[settings])
+                else:
+                    loss = network.train_blocks(inputs, targets, before_step=scenario.unmoved if step == "hooked" else None,
+                                                **scenario.SETTINGS[settings])
+                reported["returned"].append(loss)
                 if step == "native" and number == 0:
                     network.checkpoint(folder / "first.blocks")
         else:

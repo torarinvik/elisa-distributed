@@ -5,6 +5,7 @@ launcher on a DataParallelNetwork, and compare the losses of every block.
 """
 from __future__ import annotations
 
+from array import array
 from math import sin
 from typing import TYPE_CHECKING
 
@@ -14,6 +15,7 @@ if TYPE_CHECKING:
     from elisa_learn import BlockPause, MultilayerGLE
     from elisa_le_distributed import DataParallelNetwork
     from elisa_le_distributed._types import BlockSettings, NetworkOptions
+    from typing_extensions import Unpack
 
 BATCH = 8
 WIDTHS = (3, 10, 2)
@@ -50,6 +52,29 @@ def halving(pause: BlockPause) -> None:
     """Halves every gradient that waits for its step."""
     if pause.kind == "gradient":
         pause.set_gradient([value / 2 for value in pause.gradient()])
+
+
+def summed_in_python(network: DataParallelNetwork, inputs: list[list[list[float]]], targets: list[list[list[float]]],
+                     **settings: Unpack[BlockSettings]) -> float:
+    """What `network.train_blocks` does, with Python adding up each block's numbers: the reference for the library.
+
+    Each process's gradient and loss are means over its own samples, so each counts by its number of samples. The calibrated
+    boundary's running sums are sums over samples already. They stay whole on rank 0 and are zero elsewhere, so that the
+    next block counts the earlier ones once.
+    """
+    own = slice(network.samples.start, network.samples.stop)
+
+    def exchanged(pause: BlockPause) -> None:
+        gradient = pause.gradient() if pause.kind != "replay" else array("f")
+        calibration = pause.calibration() if pause.kind == "gradient" else array("f")
+        pause.losses = [network.group._exchange_block(len(network.samples), network.batch, gradient, calibration, pause.losses[0])]
+        if gradient:
+            pause.set_gradient(gradient)
+        if calibration:
+            pause.set_calibration(calibration)
+
+    return network.local.train_blocks([frame[own] for frame in inputs], [frame[own] for frame in targets], before_step=exchanged,
+                                      first_sample=network.samples.start, whole_batch=network.batch, **settings)
 
 
 def trained(model: MultilayerGLE | DataParallelNetwork, settings: str, calls: Sequence[int] = CALLS, first: int = 0,

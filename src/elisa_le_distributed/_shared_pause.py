@@ -55,6 +55,8 @@ class _Numbers:
 
     def __init__(self, values: memoryview[float], gradient: int) -> None:
         self._gradient, self._calibration = values[:gradient], values[gradient:]
+        # Elisa Learn asks for the sizes in one or the other way.
+        self.block_sizes = gradient, len(self._calibration), 0
         self.parameter_count, self.neuron_count = gradient, len(self._calibration) // 3
 
     def gradient(self, _network: int = 0) -> array[float]:

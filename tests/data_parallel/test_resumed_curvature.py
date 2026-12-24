@@ -1,4 +1,4 @@
-"""What a shared network's checkpoint brings of a curvature, on the processor and on a GPU, and where a GPU can't go on along it."""
+"""What a shared network's checkpoint brings of a curvature, on the processor and on a GPU."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -53,9 +53,10 @@ class ProcessorCurvatureTest(unittest.TestCase):
             return in_threads(processes, run)
 
     def test_training_goes_on_along_the_curvature_whoever_trains(self) -> None:
-        """A single process with a hook trains without the library of shared blocks on a GPU."""
+        """A single process on a GPU trains without the library of shared blocks."""
         fisher = scenario.SETTINGS["empirical_fisher"]
-        for calls in ([CURVED, CURVED], [fisher, fisher], [CURVED, PLAIN, CURVED], [AVERAGED, CURVED, AVERAGED, CURVED]):
+        for calls in ([CURVED, CURVED], [fisher, fisher], [CURVED, PLAIN, CURVED], [AVERAGED, CURVED, AVERAGED, CURVED],
+                      [LITTLE_DAMPING, LITTLE_DAMPING], [CURVED, AVERAGED, CURVED]):
             for hook in (None, scenario.unmoved, scenario.halving):
                 for processes in (1, 2):
                     with self.subTest(calls=[call.get("optimizer", "sgd") for call in calls], hook=hook, processes=processes):
@@ -66,40 +67,6 @@ class ProcessorCurvatureTest(unittest.TestCase):
 @unittest.skipUnless(DEVICE, "needs a GPU: build the core library's Metal, CUDA or ROCm backend")
 class DeviceCurvatureTest(ProcessorCurvatureTest):
     device = DEVICE or "cpu"
-
-    def refused(self, calls: Sequence[BlockSettings], stops_before: int, reason: str) -> None:
-        for hook in (None, scenario.unmoved):
-            for processes in (1, 2):
-                with self.subTest(hook=hook, processes=processes):
-                    for outcome in self.outcomes(processes, calls, stops_before, hook):
-                        self.assertIsInstance(outcome, ValueError)
-                        self.assertRegex(str(outcome), reason)
-
-    def test_a_curvature_that_the_processor_has_is_not_left_out_of_a_checkpoint(self) -> None:
-        self.refused([LITTLE_DAMPING, LITTLE_DAMPING], 1, "takes the curvature from the GPU, and with a damping_floor below 0.001")
-
-    def test_a_curvature_on_the_gpu_is_not_left_for_one_on_the_processor(self) -> None:
-        self.refused([CURVED, LITTLE_DAMPING], 1, "is on the GPU, which divides by it only with a damping_floor of 0.001 or more")
-
-    def test_a_refused_floor_leaves_the_checkpoints_curvature_alone(self) -> None:
-        inputs, targets = scenario.frames(0, STEPS)
-        with tempfile.TemporaryDirectory() as folder, ProcessGroup(0, 1, port=free_port()) as group:
-            whole, resumed = (DataParallelNetwork.from_widths(scenario.BATCH, scenario.WIDTHS, group=group, device=self.device,
-                                                              seed=scenario.SEED, **scenario.OPTIONS) for _ in range(2))
-            whole.train_blocks(inputs, targets, **CURVED)
-            whole.checkpoint(Path(folder) / "training")
-            resumed.resume(Path(folder) / "training")
-            with self.assertRaisesRegex(ValueError, "damping_floor"):
-                resumed.train_blocks(inputs, targets, **LITTLE_DAMPING)
-            self.assertEqual(resumed.train_blocks(inputs, targets, **CURVED), whole.train_blocks(inputs, targets, **CURVED))
-            self.assertEqual(resumed.state_dict(), whole.state_dict())
-
-    def test_a_curvature_that_new_averages_took_the_place_of_is_missed(self) -> None:
-        self.refused([CURVED, AVERAGED, CURVED], 1, "is lost, since the GPU made room for the averages of momentum or Adam")
-
-    def test_a_resumed_network_may_go_on_with_new_averages_alone(self) -> None:
-        for outcome in self.outcomes(1, [CURVED, AVERAGED, AVERAGED], 1, None):
-            self.assertNotIsInstance(outcome, Exception)
 
 
 if __name__ == "__main__":

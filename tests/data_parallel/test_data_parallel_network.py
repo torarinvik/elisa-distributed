@@ -109,6 +109,15 @@ class ProcessorNetworkTest(unittest.TestCase):
                 other = self.run_workers(4, "checkpoint", settings, folder)[0]
                 self.assert_close(other["returned"], expected[0]["returned"][1:], "four processes")
 
+    def test_a_checkpoint_of_an_earlier_version_goes_on(self) -> None:
+        """Two processes wrote it on the processor after the first call along the curvature. Then they reached this loss."""
+        for processes in (1, 2, 3):
+            with self.subTest(processes=processes):
+                folder = self.folder(f"earlier-{processes}")
+                shutil.copy(TESTS / "data_parallel" / "earlier_checkpoint.blocks", folder / "first.blocks")
+                for report in self.run_workers(processes, "checkpoint", "gauss_newton", folder):
+                    self.assert_close(report["returned"], [0.2566789109259844], f"{processes} processes")
+
     def test_a_saved_network_resumes_on_another_number_of_processes(self) -> None:
         trained = self.folder("saved")
         self.run_workers(4, "train", "momentum", trained)
@@ -149,9 +158,6 @@ class ProcessorDescentTest(unittest.TestCase):
         network = DenseNetwork(scenario.BATCH, scenario.WIDTHS, ("tanh", "linear"), seed=scenario.SEED, optimizer="adam")
         learner, losses = BlockLearner(network, block=5), []
         for number, descent in enumerate(descents):
-            # A shared network has no second averages before its first Adam step. It begins its blocks afresh where it gets them.
-            if number and descent is self.adam and self.adam not in descents[:number]:
-                learner = BlockLearner(network, block=5)
             frames = (array("f", (value for step in part for row in step for value in row))
                       for part in scenario.frames(20 * number, 20))
             rule = {"adam": False, **descent} if descent is self.momentum else {"adam": True, "momentum": 0.9, "second_decay": 0.999, "epsilon": 1e-4}
@@ -270,6 +276,14 @@ class ProcessorEndingTest(unittest.TestCase):
         for outcome in self.ended(lambda _: {"eta": 1e30}):
             self.assertIsInstance(outcome, FloatingPointError)
 
+    def test_a_loss_that_explodes_ends_the_training_of_one_process(self) -> None:
+        (inputs, targets), settings = scenario.frames(0, 20), {**scenario.SETTINGS["momentum"], "eta": 1e30}
+        with ProcessGroup(0, 1, port=free_port()) as group:
+            network = DataParallelNetwork.from_widths(scenario.BATCH, scenario.WIDTHS, group=group, device=self.device, seed=scenario.SEED,
+                                                      **scenario.OPTIONS)
+            with self.assertRaisesRegex(FloatingPointError, "no longer finite"):
+                network.train_blocks(inputs, targets, **settings)
+
     def test_a_lost_process_ends_the_training_of_the_others(self) -> None:
         lost, survivor = self.ended(lambda _: {}, before=lambda network: network.group.is_root and network.group.close())
         self.assertIsInstance(lost, GroupError)
@@ -338,8 +352,9 @@ class ProcessorTest(unittest.TestCase):
                     network.train_blocks(inputs, targets, **settings)
             with self.assertRaisesRegex(ValueError, "the same number of frames"):
                 network.train_blocks(inputs, targets[:5], **plain)
-            with patch.object(_shared_blocks, "_library", return_value=None), self.assertRaisesRegex(ImportError, "make blocks"):
-                network.train_blocks(inputs, targets, **plain)
+            with patch.object(_shared_blocks, "_shared", side_effect=ImportError("build it with `make blocks`")), \
+                    self.assertRaisesRegex(ImportError, "make blocks"):
+                network.train_blocks(inputs, targets, before_step=scenario.unmoved, **plain)
             with self.assertRaisesRegex(ValueError, "threads"):
                 self.network(group, threads=0)
             after = network.state_dict()
@@ -359,7 +374,7 @@ class ProcessorTest(unittest.TestCase):
         other, asked = in_threads(2, run)
         self.assertIsInstance(asked, ValueError)
         self.assertIsInstance(other, GroupError)
-        self.assertRegex(str(other), r"ranks \[1\] train on the processor")
+        self.assertRegex(str(other), "another process could not take its part")
 
     def test_frames_may_come_whole_or_as_a_process_s_own_in_any_form(self) -> None:
         """The inputs and the targets each in their own way, and nothing but this process's samples is read of a list."""
@@ -488,7 +503,8 @@ class OwnMethodsTest(unittest.TestCase):
         with Summing(0, 1, port=free_port()) as group, self.assertRaisesRegex(TypeError, "before_step"):
             DataParallelNetwork.from_widths(scenario.BATCH, scenario.WIDTHS, group=group, seed=scenario.SEED)
 
-    def test_a_way_of_training_put_on_local_is_called_or_refused(self) -> None:
+    def test_a_way_of_training_put_on_local_is_refused_or_called(self) -> None:
+        """One process on a GPU leaves its calls to `local`. Otherwise the library trains, and would pass the method by."""
         inputs, targets = scenario.frames(0, 8)
         calls: list[int] = []
         with ProcessGroup(0, 1, port=free_port()) as group:
