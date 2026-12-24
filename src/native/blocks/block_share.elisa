@@ -43,12 +43,12 @@ module BlockShares:
         # What `GpuWork` borrows for a share.
         struct ShareRoom:
             gpu: mutable GpuRoom
-            counts: darray[u64]
+            counts: mutable darray[u64]
             # Room for the state, where a trusted step may have to go back to it or somebody copies it.
-            cells: darray[f32]
-            progress: darray[u64]
-            damping: darray[f64]
-            seconds: f64[2]
+            cells: mutable darray[f32]
+            progress: mutable darray[u64]
+            damping: mutable darray[f64]
+            seconds: mutable f64[2]
             rates: f64[1]
 
         def functions_of(device: ElisaBlockDevice&) -> NamedFunction[Functions]:

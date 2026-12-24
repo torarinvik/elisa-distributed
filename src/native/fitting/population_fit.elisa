@@ -99,7 +99,7 @@ module PopulationFit:
         def digest_of(counts: view[u64], plan: NetworkFitting::FitPlan, validated: bool) -> darray[u64] can[Memory.Allocate, Abort.Panic]:
             digest =
                 words =
-                    rates: darray[u64] = [f64_to_bits(rate) for rate in plan.rates]
+                    rates: mutable darray[u64] = [f64_to_bits(rate) for rate in plan.rates]
                     settings: u64[9] = [plan.chunk.u64(), plan.copies.u64(), word_of(plan.shuffled), plan.hold.u64(), plan.seed, word_of(plan.rested), plan.patience, f64_to_bits(plan.margin), word_of(validated)]
                     rates.extend(settings[:]).extend(counts)
                 Sha256::digest(spelled(words[:])[:])
