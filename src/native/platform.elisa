@@ -52,7 +52,7 @@ module Platform:
         """
         struct LocalAddress layout(c):
             prefix: u16
-            path: u8[104]
+            path: mutable u8[104]
 
         const LONGEST_PATH: usize = 103
 

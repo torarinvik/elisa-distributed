@@ -30,7 +30,7 @@ module BlockStates:
 
         # How Elisa Learn describes a network of these layers for SAMPLES samples, after so many steps.
         def counts(layers: view[Layout::LayerLayout], samples: u32, steps: u64, adam_steps: u64) -> darray[u64] can[Memory.Allocate, Abort.Panic]:
-            fixed: darray[u64] =
+            fixed: mutable darray[u64] =
                 moments: u64 = 0 if layers[0].descent.velocity == Layout::ABSENT else (1 if layers[0].descent.second_moment == Layout::ABSENT else 2)
                 [samples.u64(), layers.len.u64(), steps, adam_steps, moments, layers[0].inputs.u64()]
             widths: darray[u64] = [layer.outputs.u64() for layer in layers]
