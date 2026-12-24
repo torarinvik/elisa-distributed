@@ -197,7 +197,8 @@ def learned_on(held: mutable DeviceNetwork&, place: SharedPlace, rules: Rules, l
             try SharedNetworks::on_device(held, place, rules.network, rules.block, lessons, losses, message, cancelled)
 
 def weights_of(network: u64) -> darray[f32] error[Mishap] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic]:
-    catch NetworkHandles::current(network):
+    message: mutable u8[256] = []
+    catch DeviceNetworks::up_to_date(network, message[:]):
         owned: weights(DenseNetworks::views(owned))
         error _: raise Mishap.Refused
 
