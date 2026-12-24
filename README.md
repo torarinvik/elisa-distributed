@@ -341,6 +341,10 @@ run with the same number of processes. Another number of processes gives the
 same model apart from rounding. If the command itself is killed, its processes
 notice and stop.
 
+A row that is not finite ends the command, and a checkpoint that was there
+before stays as it is. No parts are left then, since the same rows would be
+refused again. After any other failure the parts stay for `--resume`.
+
 The rows file starts with the letters `ELROWS01`. Then come the number of
 features, of responses and of rows, as 64-bit integers, and then each row's
 features and responses as 64-bit floats, all least significant byte first.

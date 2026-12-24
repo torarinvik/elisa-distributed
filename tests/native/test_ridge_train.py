@@ -250,6 +250,23 @@ class RidgeTrainTest(unittest.TestCase):
                              port=free_port(), timeout=1, retries=0)
             self.assertEqual(len([path for path in Path(folder).iterdir() if "part" in path.name]), 1)
 
+    def test_a_row_that_is_not_finite_leaves_no_parts(self) -> None:
+        """The other processes have kept theirs by then, and the one with the row what came before it."""
+        write_rows(self.rows, 24, 3, 4_000)
+        whole = self.rows.read_bytes()
+        self.rows.write_bytes(whole[:-8] + struct.pack("<d", float("nan")))
+        model = self.folder / "model"
+        model.write_bytes(b"what was there before")
+        for options in ((), ("--resume",)):
+            done = self.train("model", "--processes", 3, "--save-every", 100, *options)
+            self.assertEqual(done.returncode, 1)
+            self.assertIn("a row is not finite", done.stderr)
+            self.assertEqual((model.read_bytes(), self.left()), (b"what was there before", []))
+        with self.assertRaisesRegex(ReductionError, "finite"):
+            train_across(self.rows, model, penalty=0.5, rank=1, machines=2, address="127.0.0.1", port=free_port(), timeout=1,
+                         retries=0, save_every=100)
+        self.assertEqual((model.read_bytes(), self.left()), (b"what was there before", []))
+
     def test_unusable_input_is_refused_once(self) -> None:
         write_rows(self.rows, 4, 1, 50)
         whole = self.rows.read_bytes()
@@ -260,6 +277,7 @@ class RidgeTrainTest(unittest.TestCase):
             self.assertEqual(done.returncode, 1)
             self.assertNotIn("a process was lost", done.stderr)
             self.assertFalse((self.folder / "refused").exists())
+            self.assertEqual(self.left(), [])
         for options in (("--processes", 0), ("--retries",), ("--unknown", 1), ("--processes", "2x")):
             self.assertIn("usage:", self.train("refused", *options).stderr)
 
