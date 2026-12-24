@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import signal
 import struct
 import subprocess
 import tempfile
-import threading
 import time
 import unittest
 from array import array
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from elisa_learn.estimation import RidgeLearner
 from elisa_learn._library_binding import Cancellation, library
@@ -19,6 +20,9 @@ from harness import REPOSITORY, TIMEOUT, free_port, in_threads, launched
 
 from elisa_le_distributed import GroupError, ProcessGroup
 from elisa_le_distributed.ridge import ReductionCancelled, ReductionError, RidgePlan, _ridge, fit, train, train_across
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 PROGRAM = REPOSITORY / "build" / "ridge_train"
 
@@ -87,15 +91,54 @@ class RidgeTrainTest(unittest.TestCase):
     def left(self) -> list[str]:
         return sorted(path.name for path in self.folder.iterdir() if ".part-" in path.name)
 
-    def wait_for_a_part(self, name: str, command: subprocess.Popen[str]) -> None:
-        """Until a worker of the running command has kept its part whole. Drafts of a part have a further suffix."""
+    def wait_until(self, state: Callable[[], bool], awaited: str) -> None:
         deadline = time.monotonic() + TIMEOUT * 6
-        while not any(not path.suffixes[1:] for path in self.folder.glob(f"{name}.part-*")):
-            if command.poll() is not None:
-                self.fail(f"the trainer ended with status {command.returncode} before it kept a part")
+        while not state():
             if time.monotonic() > deadline:
-                self.fail(f"the trainer kept no part within {TIMEOUT * 6} seconds")
+                self.fail(f"waited in vain for {awaited}")
             time.sleep(0.005)
+
+    def part_kept(self, name: str) -> bool:
+        """Whether a worker has kept its part whole. Drafts of a part have a further suffix."""
+        return any(not path.suffixes[1:] for path in self.folder.glob(f"{name}.part-*"))
+
+    def wait_for_a_part(self, name: str, command: subprocess.Popen[str]) -> None:
+        self.wait_until(lambda: self.part_kept(name) or command.poll() is not None, "the trainer to keep a part of its work")
+        if command.poll() is not None:
+            self.fail(f"the trainer ended with status {command.returncode} before it kept a part")
+
+    def losses_in_a_fit(self, name: str) -> int:
+        """How often the trainer says that it lost a process. One worker is killed once a part of the work is kept, and
+        another once all have started again, unless the fit ends sooner than that."""
+        said = self.folder / "said"
+
+        def ended() -> bool:
+            return command.poll() is not None
+
+        def losses() -> int:
+            return said.read_text().count("a process was lost")
+
+        def workers() -> list[int]:
+            return [int(line) for line in subprocess.run(["pgrep", "-P", str(command.pid)], capture_output=True, text=True).stdout.split()]
+
+        def kill_one(place: int) -> None:
+            with contextlib.suppress(IndexError, ProcessLookupError):
+                os.kill(workers()[place], signal.SIGKILL)
+
+        with said.open("w") as errors:
+            command = subprocess.Popen([PROGRAM, self.rows, self.folder / name, "--penalty", "0.5", "--processes", "3",
+                                        "--save-every", "1024", "--retries", "9"], stderr=errors)
+        try:
+            self.wait_until(lambda: self.part_kept(name) or ended(), "the trainer to keep a part of its work")
+            kill_one(0)
+            self.wait_until(lambda: losses() > 0 or ended(), "the trainer to say that it lost a process")
+            self.wait_until(lambda: bool(workers()) or ended(), "the trainer to start its workers again")
+            kill_one(-1)
+            self.assertEqual(command.wait(TIMEOUT * 6), 0, said.read_text())
+        finally:
+            command.kill()
+            command.wait()
+        return losses()
 
     def test_agrees_with_one_learner_and_with_python(self) -> None:
         # More processes than rows leaves some without any.
@@ -135,21 +178,7 @@ class RidgeTrainTest(unittest.TestCase):
         write_rows(self.rows, 512, 4, 20_000)
         self.assertEqual(self.train("whole", "--processes", 3).returncode, 0)
 
-        def kill(rank: int) -> None:
-            listed = subprocess.run(["pgrep", "-P", str(command.pid)], capture_output=True, text=True).stdout.split()
-            if rank < len(listed):
-                os.kill(int(listed[rank]), signal.SIGKILL)
-
-        command = subprocess.Popen([PROGRAM, self.rows, self.folder / "lossy", "--penalty", "0.5", "--processes", "3",
-                                    "--save-every", "1024", "--retries", "9"], stderr=subprocess.PIPE, text=True)
-        timers = [threading.Timer(delay, kill, (rank,)) for delay, rank in ((0.05, 0), (0.12, 2), (0.19, 1))]
-        for timer in timers:
-            timer.start()
-        _, errors = command.communicate(timeout=TIMEOUT * 6)
-        for timer in timers:
-            timer.join()
-        self.assertEqual(command.returncode, 0, errors)
-        self.assertIn("a process was lost", errors)
+        self.assertTrue(any(self.losses_in_a_fit("lossy") == 2 for _ in range(20)), "no fit of twenty lost two workers")
         self.assertEqual((self.folder / "lossy").read_bytes(), (self.folder / "whole").read_bytes())
         self.assertEqual(self.left(), [])
 
