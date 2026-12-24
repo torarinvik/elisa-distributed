@@ -123,7 +123,7 @@ module BlockInterface:
         # The bits of everything that must be the same everywhere.
         def digest_of(layers: view[Layout::LayerLayout], words: view[u64]) -> darray[u8] can[Memory.Allocate, Abort.Panic]:
             known = for layer in layers |known: darray[u64] = words.clone()| -> known:
-                known <- known.push(layer.inputs.u64()).push(layer.outputs.u64()).push(layer.activation.u32().u64()).push(f64_to_bits(layer.descent.eta_scale.f64()))
+                known <- known.extend([layer.inputs.u64(), layer.outputs.u64(), layer.activation.u32().u64(), f64_to_bits(layer.descent.eta_scale.f64())])
             BlockGroups::digest_of(known[:])
 
         def rule_words(rule: ElisaBlockRule&) -> u64[17]:
