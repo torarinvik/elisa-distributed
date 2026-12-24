@@ -262,7 +262,7 @@ module BlockCheckpoints:
                     return false if curvature.count > 0 and not GpuBlocks::read_buffer(work, BlockBuffers.Curvature, curvature[:], 0)
                     cells <- cells.extend(curvature[:])
                 counts = description(work, progress, batch)
-                CheckpointFiles::sealed(magic(), counts[:], (&cells[0]).cast[void&], 4 * cells.count)
+                CheckpointFiles::sealed(magic(), counts[:], cells[:])
             catch CheckpointFiles::replace(bytes[:], path):
                 _: true
                 error _: false
