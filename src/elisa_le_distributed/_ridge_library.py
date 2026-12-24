@@ -67,9 +67,10 @@ def _library() -> CDLL:
                                           *VIEW]
     library.elisa_ridge_finish.argtypes = [*VIEW, *VIEW, *VIEW, c_uint64, c_uint32, c_uint32, c_void_p, c_uint32, c_int32,
                                            *VIEW, c_uint32, *VIEW, *VIEW, c_uint32, *VIEW]
-    library.elisa_ridge_train.argtypes = [c_void_p, c_void_p, c_void_p]
-    library.elisa_ridge_train_across.argtypes = [c_void_p, c_void_p, c_void_p, c_void_p, *VIEW]
-    for name in ("elisa_ridge_begin", "elisa_ridge_finish", "elisa_ridge_train", "elisa_ridge_train_across"):
+    library.elisa_ridge_train_rounded.argtypes = [c_void_p, c_uint32, c_void_p, c_void_p]
+    library.elisa_ridge_train_across_rounded.argtypes = [c_void_p, c_void_p, c_uint32, c_void_p, c_void_p, *VIEW]
+    for name in ("elisa_ridge_begin", "elisa_ridge_finish", "elisa_ridge_train_rounded",
+                 "elisa_ridge_train_across_rounded"):
         getattr(library, name).restype = c_int32
     return library
 
@@ -102,17 +103,18 @@ def _joined(group: ProcessGroup, status: int, message: Array[c_char]) -> int:
 
 
 def train(rows: FilePath, checkpoint: FilePath, penalty: float, processes: int, save_every: int, retries: int, timeout: int,
-          resume: bool, cancelled: object) -> tuple[int, int]:
+          resume: bool, rounding: int, cancelled: object) -> tuple[int, int]:
     """The status, and how often a process was lost."""
     lost = c_uint32()
     job = Job(os.fsencode(rows), os.fsencode(checkpoint), penalty, save_every, processes, retries, timeout, resume)
-    return _library().elisa_ridge_train(byref(job), byref(lost), cancelled), lost.value
+    return _library().elisa_ridge_train_rounded(byref(job), rounding, byref(lost), cancelled), lost.value
 
 
-def train_across(job: Job, place: Place, cancelled: object) -> tuple[int, int, str]:
+def train_across(job: Job, place: Place, rounding: int, cancelled: object) -> tuple[int, int, str]:
     """The status, how often the machines lost each other or could not meet, and why they last did."""
     lost, message = c_uint32(), create_string_buffer(_MESSAGE_BYTES)
-    status = _library().elisa_ridge_train_across(byref(job), byref(place), byref(lost), cancelled, message, _MESSAGE_BYTES)
+    status = _library().elisa_ridge_train_across_rounded(byref(job), byref(place), rounding, byref(lost), cancelled,
+                                                         message, _MESSAGE_BYTES)
     return status, lost.value, message.value.decode(errors="replace")
 
 

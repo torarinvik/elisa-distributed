@@ -29,6 +29,14 @@ module RidgeFit:
             for count in learner.counts[0:2] |manifest|:
                 for place in 0..<8 |manifest|:
                     manifest <- manifest.push(((count >> (8 * place).u64()) & 255).u8())
+            # Learners that drop what rounding takes agree with those of versions that knew no other.
+            _ = |manifest|
+                kind: u8 =
+                    catch RidgeLearners::checked(learner):
+                        _: 1 if RidgeLearners::rounding(learner) == Rounding.Kept else 0
+                        error _: 2
+                if kind != 0:
+                    manifest <- manifest.push(kind)
             manifest
 
     public:

@@ -51,6 +51,18 @@ static void loaded(const char *path, double *weights) {
     free(cells);
 }
 
+/* What the learner in the checkpoint at PATH does with what rounding takes. */
+static uint32_t kind_of(const char *path) {
+    uint64_t counts[COUNTS], needed = 0;
+    uint32_t kind = 9;
+    REQUIRE(elisa_learn_ridge_saved_cells(path, &needed, 1) == 0);
+    double *cells = calloc(needed, sizeof *cells);
+    REQUIRE(cells != NULL && elisa_learn_ridge_load(counts, COUNTS, cells, needed, path) == 0);
+    REQUIRE(elisa_learn_ridge_rounding(counts, COUNTS, cells, needed, &kind, 1) == 0);
+    free(cells);
+    return kind;
+}
+
 /* A call to withdraw once rank 0 has kept the part of its work named PART, unless the call has ended before. */
 typedef struct {
     char part[1300];
@@ -96,6 +108,14 @@ static void trained(const char *prefix, double *weights) {
     loaded(checkpoint, weights);
     job.processes = MEMBERS;
     REQUIRE(elisa_ridge_train(&job, &lost, NULL) == 0 && lost == 0);
+    loaded(checkpoint, other);
+    REQUIRE(alike(weights, other, WIDTH * OUTPUTS));
+    /* A learner that keeps what rounding takes is another kind, and gives the same weights here. */
+    REQUIRE(elisa_ridge_train_rounded(&job, 0, &lost, NULL) == 0);
+    REQUIRE(kind_of(checkpoint) == 0);
+    REQUIRE(elisa_ridge_train_rounded(&job, 1, &lost, NULL) == 0 && lost == 0);
+    REQUIRE(kind_of(checkpoint) == 1);
+    REQUIRE(elisa_ridge_train_rounded(&job, 2, &lost, NULL) == 1);
     loaded(checkpoint, other);
     REQUIRE(alike(weights, other, WIDTH * OUTPUTS));
     job.penalty = -1;

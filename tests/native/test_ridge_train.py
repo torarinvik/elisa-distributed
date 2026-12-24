@@ -14,7 +14,7 @@ from array import array
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from elisa_learn.estimation import RidgeLearner
+from elisa_learn.estimation import RidgeLearner, Rounding
 from elisa_learn._library_binding import Cancellation, library
 from harness import REPOSITORY, TIMEOUT, free_port, in_threads, launched
 
@@ -216,19 +216,49 @@ class RidgeTrainTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "processes"):
             train(self.rows, self.folder / "refused", penalty=0.5, processes=0)
 
+    def test_a_fit_can_keep_what_rounding_takes(self) -> None:
+        write_rows(self.rows, 24, 3, 2501)
+        self.assertEqual(self.train("command", "--processes", 3, "--keep-rounding").returncode, 0)
+        self.assertEqual(train(self.rows, self.folder / "library", penalty=0.5, processes=3, rounding=Rounding.KEPT), 0)
+        self.assertEqual((self.folder / "library").read_bytes(), (self.folder / "command").read_bytes())
+        kept = RidgeLearner.load(self.folder / "library")
+        self.assertEqual((kept.rounding, kept.observations), (Rounding.KEPT, 2501))
+        train(self.rows, self.folder / "dropping", penalty=0.5, processes=3)
+        dropping = RidgeLearner.load(self.folder / "dropping")
+        self.assertEqual(dropping.rounding, Rounding.DROPPED)
+        for one, other in zip(kept.coefficients(), dropping.coefficients()):
+            self.assertAlmostEqual(one, other, delta=1e-9)
+
+    def test_machines_must_choose_the_same_rounding(self) -> None:
+        write_rows(self.rows, 4, 1, 100)
+        port = free_port()
+
+        def machine(rank: int) -> int:
+            with self.assertRaisesRegex(ReductionError, "different work"):
+                train_across(self.rows, self.folder / f"model{rank}", penalty=0.5, rank=rank, machines=2, address="127.0.0.1",
+                             port=port, timeout=TIMEOUT, rounding=list(Rounding)[rank])
+            return rank
+
+        self.assertEqual(in_threads(2, machine), [0, 1])
+
     def test_machines_train_together_and_wait_for_one_that_comes_back(self) -> None:
         """Each thread stands for a machine. The last is started again after it withdrew, and then learns nothing anew."""
+        for rounding in Rounding:
+            with self.subTest(rounding=rounding):
+                self.machines_with(rounding)
+
+    def machines_with(self, rounding: Rounding) -> None:
         secret = "a secret for these tests"
         with tempfile.TemporaryDirectory() as folder:
             rows, single, across = (Path(folder) / name for name in ("rows", "single", "across"))
             write_rows(rows, 12, 2, 3001)
-            train(rows, single, penalty=0.5, processes=3)
+            train(rows, single, penalty=0.5, processes=3, rounding=rounding)
             port = free_port()
 
             def machine(rank: int) -> int:
                 def call(resume: bool, timeout: int = TIMEOUT, cancelled: Cancellation | None = None) -> int:
                     return train_across(rows, across, penalty=0.5, rank=rank, machines=3, address="127.0.0.1", port=port,
-                                        secret=secret, timeout=timeout, resume=resume, cancelled=cancelled)
+                                        secret=secret, timeout=timeout, resume=resume, rounding=rounding, cancelled=cancelled)
 
                 if rank == 2:
                     withdrawn = Cancellation()

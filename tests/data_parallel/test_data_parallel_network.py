@@ -331,8 +331,8 @@ class OwnMethodsTest(unittest.TestCase):
 
     def test_a_group_with_sums_of_its_own_is_refused(self) -> None:
         class Summing(ProcessGroup):
-            def all_reduce_sum_into(self, *arguments: Any, **settings: Any) -> None:
-                super().all_reduce_sum_into(*arguments, **settings)
+            def all_reduce_sum_into(self, buffer: object, *, method: str = "auto") -> object:
+                return super().all_reduce_sum_into(buffer, method=method)
 
         with Summing(0, 1, port=free_port()) as group, self.assertRaisesRegex(TypeError, "before_step"):
             DataParallelNetwork.from_widths(scenario.BATCH, scenario.WIDTHS, group=group, seed=scenario.SEED)
@@ -346,7 +346,7 @@ class OwnMethodsTest(unittest.TestCase):
                                                           device=device)
                 method = network.local.train_blocks
 
-                def counted(*lessons: Any, _method: Callable[..., float] = method, **settings: Any) -> float:
+                def counted(*lessons: object, _method: Callable[..., float] = method, **settings: object) -> float:
                     calls.append(1)
                     return _method(*lessons, **settings)
 

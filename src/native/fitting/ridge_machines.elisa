@@ -102,7 +102,7 @@ module RidgeMachines:
             if not options.resume:
                 _ = unlink(&own.name[0])
             counts: mutable darray[u64] = [0 for _ in 0..<RidgeLearners::Counts]
-            cells: mutable darray[f64] = try RidgeTraining::cells_for(shape)
+            cells: mutable darray[f64] = try RidgeTraining::cells_for(shape, options.rounding)
             learner = RidgeLearner{counts: counts[:], cells: cells[:]}
             can Cancellation with Flagged(cancelled):
                 catch RidgeTraining::accumulated(learner, &options, shape, &own):
