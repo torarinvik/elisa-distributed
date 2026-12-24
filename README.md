@@ -229,17 +229,40 @@ two runs on the same number of processes give the same bits.
 
 Networks train in FP32, whatever the device; only the sums are FP64. So the
 weights of several processes differ from those of one in their last digits.
-Measured after 24 blocks of a network of 25 neurons with 12 samples and
-weights up to 0.7, on the processor, with Metal and on an RTX 4090, for 2, 4
-and 8 processes:
+How far depends on how the network learns. `benchmarks/agreement.py` trains five
+new networks for every row, in one process and in 2, 4 and 8, and compares all
+their weights. The networks have 6 inputs, 20 hidden neurons and 5 outputs with
+`tanh`, and learn for 24 blocks of 5 steps on 12 samples of random numbers, with
+`dt` 0.1, `tau_m` 0.4 and `tau_r` 0.3. `eta` is 0.05 for plain steps and for a
+momentum of 0.5, 0.005 for Adam and 0.5 for a curvature, which takes a probe
+with every block. `damping` and `damping_floor` are 0.1 and 0.01, or both 1e-5
+in the last rows, which only the processor can take. Each row has the largest
+numbers of the processor, Metal and an RTX 4070 Ti SUPER, and the largest weight
+that a single process came to:
 
-| Steps | Largest difference of a weight | Mean difference |
-| --- | --- | --- |
-| Plain, with momentum, Adam | 1.2e-7 | 1.1e-8 |
-| Gauss-Newton and empirical Fisher | 8.6e-6 | 1.1e-6 |
-| Empirical Fisher with a `damping_floor` of 1e-5, on the processor | 5.9e-3 | 9.1e-4 |
+| Steps | `trust` | `step_bound` | Largest difference | Mean difference | Largest weight |
+| --- | --- | --- | --- | --- | --- |
+| Plain | | | 8.9e-8 | 1.0e-8 | 0.5 |
+| Momentum | | | 1.2e-7 | 1.1e-8 | 0.6 |
+| Adam | | | 6.0e-8 | 5.8e-9 | 0.6 |
+| Gauss-Newton | True | 0.005 | 3.0e-6 | 2.9e-7 | 0.6 |
+| Gauss-Newton | True | None | 1.9e-6 | 1.8e-7 | 1.0 |
+| Gauss-Newton | False | 0.005 | 3.3e-7 | 5.4e-8 | 0.6 |
+| Gauss-Newton | False | None | every training diverged | | |
+| Empirical Fisher | True | 0.005 | 2.0e-6 | 2.4e-7 | 0.5 |
+| Empirical Fisher | True | None | 1.8e-6 | 2.0e-7 | 0.9 |
+| Empirical Fisher | False | 0.005 | 3.0e-7 | 4.8e-8 | 0.6 |
+| Empirical Fisher | False | None | 3.3e-4 | 2.2e-5 | 59.9 |
+| Empirical Fisher, damping 1e-5 | True | 0.005 | 1.5e-6 | 1.2e-7 | 0.5 |
+| Empirical Fisher, damping 1e-5 | True | None | 1.2e-6 | 9.8e-8 | 1.0 |
+| Empirical Fisher, damping 1e-5 | False | 0.005 | 1.5e-6 | 1.2e-7 | 0.5 |
+| Empirical Fisher, damping 1e-5 | False | None | 1.4e6 | 4.3e3 | 6.5e5 |
 
-A curvature with little damping magnifies the last digits.
+A trust region and a bound keep the steps along a curvature short, and with
+either of them the weights differ by 3e-6 or less here. Without both, training
+can run away: the weights grow until one process's network and several
+processes' have nothing in common, or until a loss is infinite, which raises
+`FloatingPointError`.
 
 | Call | What it does |
 | --- | --- |
@@ -802,7 +825,7 @@ the core library has a backend for one.
 | `src/elisa_le_distributed/` | The Python library: process group, distributed population, launcher. Its `py.typed` tells type checkers to read its annotations; `make ridge` also writes the types of the ridge module. |
 | `src/native/` | The transport, the launcher and the ridge trainer, in Elisa. `group.elisa`, `launch.elisa` and `ridge_train.elisa` are their entry files. `fitting/` holds the fits of populations and ridge models, and `blocks/` the training of one network. |
 | `examples/` | Scripts to run through the launcher. |
-| `benchmarks/` | Timings of the transport, and of fits shared by more and more processes. |
+| `benchmarks/` | Timings of the transport, and of fits shared by more and more processes, and how far several processes' weights lie from one's. |
 | `tests/` | The tests: `group/` for the transport, `population/` for populations, `data_parallel/` for one network on many processes, `native/` for the C interfaces and the programs, `machines/` for groups of several machines, `windows/` for a run on Windows. |
 | `docs/` | How the transport works, and what comes next. |
 
