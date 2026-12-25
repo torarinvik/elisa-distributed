@@ -7,9 +7,13 @@ CORE ?= ../elisa-learn
 # Links the transports `make cross` builds for other systems: zig carries every system's C library.
 ZIG ?= zig
 
-# A source file and every file that it includes, so that a change to one of them builds again what is made of it. Files
-# of Elisa Learn are read from CORE.
-included = $(or $(shell sh scripts/included_sources.sh $(1) "$(CORE)/src"),$(error cannot read what $(1) includes))
+# A source file and its stamp, so that a change to a file that it includes builds again what is made of it. Files of Elisa
+# Learn are read from CORE. The stamp has the name of the source, with ~ for / and ^ for a space.
+space := $(subst ,, )
+included = $(subst $(space),\ ,$(1)) build/sources/$(subst /,~,$(subst $(space),^,$(1)))
+
+# When make was started. What a stamp is for was built before that, and a stamp that changes gets a later second.
+STARTED := $(shell date +%s)
 
 # The transport's entry file, and the launcher's.
 NATIVE_SOURCES := $(call included,src/native/group.elisa)
@@ -39,12 +43,14 @@ all: $(TRANSPORT) $(LAUNCHER)
 COMPILER_STAMP := build/compiler
 .PHONY: look-at-compiler
 $(COMPILER_STAMP): look-at-compiler
-	@mkdir -p build
-	@new="$@.$$$$"; if scripts/compiler_identity.sh "$(ELISAC)" > "$$new"; then \
-		if cmp -s "$$new" "$@"; then rm -f "$$new"; else mv -f "$$new" "$@"; fi; \
-	else \
-		rm -f "$$new"; [ -f "$@" ] || touch -t 197001020000 "$@"; \
-	fi
+	@scripts/write_if_changed.sh "$@" "$(STARTED)" scripts/compiler_identity.sh "$(ELISAC)" || \
+		[ -f "$@" ] || touch -t 197001020000 "$@"
+
+# The stamp of a source: what it and every file that it includes say. It is written only when that changes.
+.PHONY: look-at-sources
+.PRECIOUS: build/sources/%
+build/sources/%: look-at-sources
+	@scripts/note_sources.sh "$@" "$(STARTED)" "$(subst ^,$(space),$(subst ~,/,$*))" "$(CORE)/src"
 
 $(LAUNCHER): $(LAUNCHER_SOURCES) $(COMPILER_STAMP)
 	"$(ELISAC)" -Wnever-leak=strict -O2 -emit exe -o "$@" "$<"
@@ -256,8 +262,8 @@ MACHINE_ELISA = ELISA_STAGE1_PIC=1 "$(ELISAC)" -I "$(CORE)/src" -Wnever-leak=str
 MACHINE_COMMON := tests/machines/machine.h tests/machines/small_library.c
 # Elisa Learn's library for the containers' system, built here so that its checkout stays as it is.
 MACHINE_LEARN := $(MACHINES)/elisa_learn.o $(MACHINES)/elisa_learn_networks.o
-LEARN_SOURCES := $(call included,"$(CORE)"/src/interface/elisa_learn.elisa)
-LEARN_NETWORK_SOURCES := $(call included,"$(CORE)"/src/interface/elisa_learn_networks.elisa)
+LEARN_SOURCES := $(call included,$(CORE)/src/interface/elisa_learn.elisa)
+LEARN_NETWORK_SOURCES := $(call included,$(CORE)/src/interface/elisa_learn_networks.elisa)
 
 .PHONY: test-machines
 test-machines: $(foreach program,group ridge population blocks ridge_train network,$(MACHINES)/$(program))

@@ -2,9 +2,12 @@
 # Prints an Elisa source file and every file that it includes, directly or through others, each once.
 # Files of the standard library are left out, as the compiler's stamp stands for them.
 # An include is looked for beside the file that has it, then in each FOLDER, as the compiler's -I does. One that is
-# nowhere is printed with the last folder, so that make names it when it needs it. Spaces are escaped for make.
-# usage: scripts/included_sources.sh FILE [FOLDER...]
-exec awk '
+# nowhere is printed with the last folder, so that the compiler names it when it needs it.
+# With --contents each file's text follows its name.
+# usage: scripts/included_sources.sh [--contents] FILE [FOLDER...]
+contents=0
+if [ "$1" = --contents ]; then contents=1; shift; fi
+exec awk -v contents="$contents" '
 # A path without "." and "folder/.." in it.
 function plain(path,    parts, kept, count, place, depth) {
     count = split(path, parts, "/")
@@ -35,7 +38,9 @@ BEGIN {
         file = files[current]
         folder = file
         if (!sub(/\/[^\/]*$/, "/", folder)) folder = ""
+        print file
         while ((status = (getline line < file)) > 0) {
+            if (contents) print line
             if (line !~ /^[ \t]*include[ \t]+"/) continue
             split(line, quoted, "\"")
             if (quoted[2] ~ /^std:/) continue
@@ -43,7 +48,5 @@ BEGIN {
             if (!(path in known)) { known[path] = 1; files[++last] = path }
         }
         close(file)
-        gsub(/ /, "\\ ", file)
-        print file
     }
 }' "$@"
