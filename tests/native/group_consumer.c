@@ -17,6 +17,38 @@ enum { MEMBERS = 3, GROUPS = 4, ROUNDS = 200 };
         }                                                                                   \
     } while (0)
 
+/* Samples 3, 2 and 1 of a batch of 6, whose gradients and losses are 1, 2 and 3. Rank 0 alone keeps the running sums. */
+static void block(uint32_t rank, const int32_t *sockets, const int32_t *ring) {
+    static float gradient[8192];
+    static double sums[8192 + 5], lent[8192 + 5];
+    uint8_t message[256] = {0};
+    const size_t share = MEMBERS - rank, widths[] = {0, 5, 8192};
+    for (size_t width = 0; width < sizeof widths / sizeof *widths; width++) {
+        const size_t count = widths[width];
+        float calibration[6] = {1, 2, 3, 0, 1, 0.25f};
+        double loss = 1.0 + rank;
+        size_t whole = count + 5, room = elisa_group_sum_room(0, rank, MEMBERS, whole, sizeof *sums);
+        uint32_t by_ring = elisa_group_sum_route(0, whole * sizeof *sums) == 2;
+        for (size_t index = 0; index < count; index++) gradient[index] = 1.0f + (float)rank;
+        REQUIRE(elisa_group_exchange_block(rank, sockets, MEMBERS, ring, 2, 20, by_ring, share, 6, gradient, count, calibration, 6,
+                                           &loss, 1, sums, whole, lent, room, message, sizeof message));
+        REQUIRE(loss == 10.0 / 6.0);
+        for (size_t index = 0; index < count; index++) REQUIRE(gradient[index] == (float)(10.0 / 6.0));
+        for (size_t index = 0; index < 4; index++) REQUIRE(calibration[index] == (rank == 0 ? (float[]){3, 6, 9, 0}[index] : 0.0f));
+        REQUIRE(calibration[4] == (float)(1.0 / 3.0) && calibration[5] == 0.25f);
+    }
+    /* A replayed block has just its loss, and a refused one stays as it is. */
+    double loss = 1.0 + rank;
+    float one[1] = {2}, three[1] = {3};
+    REQUIRE(elisa_group_exchange_block(rank, sockets, MEMBERS, ring, 2, 20, 0, share, 6, NULL, 0, NULL, 0, &loss, 1, sums, 1, lent,
+                                       elisa_group_sum_room(1, rank, MEMBERS, 1, sizeof *sums), message, sizeof message) && loss == 10.0 / 6.0);
+    REQUIRE(!elisa_group_exchange_block(rank, sockets, MEMBERS, ring, 2, 20, 0, share, 6, one, 1, three, 1, &loss, 1, sums, 2, lent,
+                                        2, message, sizeof message));
+    REQUIRE(strstr((char *)message, "invalid training block") != NULL && one[0] == 2 && three[0] == 3);
+    REQUIRE(!elisa_group_exchange_block(rank, sockets, MEMBERS, ring, 2, 20, 0, 7, 6, one, 1, NULL, 0, &loss, 1, sums, 2, lent, 2,
+                                        message, sizeof message));
+}
+
 static void member(uint32_t rank, uint16_t port, const char *prefix) {
     uint8_t message[256] = {0}, word[4] = {0}, own[1] = {(uint8_t)(10 + rank)}, all[MEMBERS] = {0};
     int32_t sockets[MEMBERS], ring[2];
@@ -55,6 +87,7 @@ static void member(uint32_t rank, uint16_t port, const char *prefix) {
     REQUIRE(!elisa_group_mean(rank, sockets, MEMBERS, 1.0, 0.0, 1, &mean, message, sizeof message));
     REQUIRE(!elisa_group_sum_f64(rank, sockets, MEMBERS, ring, 2, 20, 3, values, 2, arrivals, 2, message, sizeof message) &&
             strstr((char *)message, "route") != NULL);
+    block(rank, sockets, ring);
     REQUIRE(elisa_group_tree(rank, sockets, MEMBERS, ring, 2, 20, 2, local, 2, incoming, 2, message, sizeof message));
     REQUIRE(rank != 0 || (incoming[0] == 2.0 && incoming[1] == 7.0));
     /* A refused call says why and leaves the group usable. */

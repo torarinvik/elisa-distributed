@@ -63,10 +63,6 @@ def _declared(native: CDLL) -> CDLL:
     native.elisa_group_meeting_prefix.restype = c_size_t
     native.elisa_group_join.argtypes = [c_uint32, *VIEW, c_uint16, *VIEW, *VIEW, c_uint32, c_uint32, c_void_p, *VIEW,
                                         *VIEW, *VIEW, *VIEW]
-    native.elisa_group_exchange_block.argtypes = [
-        c_uint32, *VIEW, *VIEW, c_uint32, c_uint32, c_size_t, c_size_t, *VIEW, *VIEW, *VIEW, *VIEW, *VIEW, *VIEW
-    ]
-    native.elisa_group_exchange_block.restype = c_int
     native.elisa_group_close.argtypes = [*VIEW]
     native.elisa_group_close.restype = None
     native.elisa_group_barrier.argtypes = [c_uint32, *VIEW, c_uint32, *VIEW]

@@ -13,7 +13,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from elisa_learn import BlockPause, MultilayerGLE
-    from elisa_le_distributed import DataParallelNetwork
+    from elisa_le_distributed import DataParallelNetwork, ProcessGroup
     from elisa_le_distributed._types import BlockSettings, NetworkOptions
     from typing_extensions import Unpack
 
@@ -54,6 +54,20 @@ def halving(pause: BlockPause) -> None:
         pause.set_gradient([value / 2 for value in pause.gradient()])
 
 
+def added_up(group: ProcessGroup, share: int, batch: int, gradient: array[float], calibration: array[float], loss: float) -> float:
+    """The loss of the whole batch, of which this process has `share` samples. `gradient` and `calibration` become the group's."""
+    neurons = len(calibration) // 3
+    sums = array("d", [*(value * share for value in gradient), *calibration[:2 * neurons], loss * share])
+    group.all_reduce_sum_into(sums)
+    gradient[:] = array("f", [total / batch for total in sums[:len(gradient)]])
+    products, squares = (array("f", sums[len(gradient) + first:len(gradient) + first + neurons]) for first in (0, neurons))
+    gains = array("f", [product / square if square > 0 else gain
+                        for product, square, gain in zip(products, squares, calibration[2 * neurons:])])
+    running = products + squares if group.is_root else array("f", bytes(8 * neurons))
+    calibration[:] = running + gains
+    return sums[-1] / batch
+
+
 def summed_in_python(network: DataParallelNetwork, inputs: list[list[list[float]]], targets: list[list[list[float]]],
                      **settings: Unpack[BlockSettings]) -> float:
     """What `network.train_blocks` does, with Python adding up each block's numbers: the reference for the library.
@@ -67,7 +81,7 @@ def summed_in_python(network: DataParallelNetwork, inputs: list[list[list[float]
     def exchanged(pause: BlockPause) -> None:
         gradient = pause.gradient() if pause.kind != "replay" else array("f")
         calibration = pause.calibration() if pause.kind == "gradient" else array("f")
-        pause.losses = [network.group._exchange_block(len(network.samples), network.batch, gradient, calibration, pause.losses[0])]
+        pause.losses = [added_up(network.group, len(network.samples), network.batch, gradient, calibration, pause.losses[0])]
         if gradient:
             pause.set_gradient(gradient)
         if calibration:

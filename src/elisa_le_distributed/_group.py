@@ -121,9 +121,6 @@ class ProcessGroup:
         self._sockets = (c_int * size)(*([-1] * size))
         self._ring = (c_int * 2)(-1, -1)
         self._open = False
-        self._block_sums: Array[c_double] | tuple[()] = ()
-        self._block_scratch: Array[c_double] | tuple[()] = ()
-        self._block_loss = (c_double * 1)()
         host = address.encode()
         prefix = _socket_prefix(address, port) if unix_sockets else b""
         secret = b"" if secret is None else secret.encode() if isinstance(secret, str) else _bytes_of(secret)
@@ -187,7 +184,6 @@ class ProcessGroup:
             if self._open:
                 self._closed_connections()
                 self._open = False
-                self._block_sums = self._block_scratch = ()
 
     def barrier(self) -> None:
         """Return once every process of the group has called `barrier`."""
@@ -277,28 +273,6 @@ class ProcessGroup:
         """Tell the processes that call `_mean` that this one found no value, so that they are refused too."""
         with contextlib.suppress(GroupError):
             self._called("elisa_group_mean", 0.0, 0.0, False, byref(c_double()))
-
-    def _exchange_block(self, share: int, batch: int, gradient: array[float], calibration: array[float], loss: float
-                        ) -> float:
-        """Lend a paused block and contiguous FP64 workspace for one native reduction."""
-        count = len(gradient) + 2 * (len(calibration) // 3) + 1
-        use_ring = transport().elisa_group_sum_route(_SUM_ROUTES["auto"], 8 * count) == _SUM_ROUTES["ring"]
-        room = transport().elisa_group_sum_room(_SUM_ROUTES["auto"], self._rank, self._size, count, 8)
-        gradients = (c_float * len(gradient)).from_buffer(gradient)
-        statistics = (c_float * len(calibration)).from_buffer(calibration)
-        with self._lock:
-            self._require_open()
-            # The transport overwrites every used element. Lend only the active
-            # prefix, especially when a gradient block is followed by replay.
-            if len(self._block_sums) < count:
-                self._block_sums = (c_double * count)()
-            if len(self._block_scratch) < room:
-                self._block_scratch = (c_double * room)()
-            self._block_loss[0] = loss
-            arguments = (self._ring, 2, self._timeout, use_ring, share, batch, *_view(gradients), *_view(statistics),
-                         self._block_loss, 1, self._block_sums, count, self._block_scratch if room else None, room)
-            self._call_locked(transport().elisa_group_exchange_block, arguments)
-            return self._block_loss[0]
 
     def broadcast_object(self, value: object = None, *, root: SupportsIndex = 0) -> Any:  # noqa: ANN401 - as JSON gives it
         """Every process's copy of `value`, which JSON can hold, as rank `root` passed it."""
