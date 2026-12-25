@@ -143,8 +143,7 @@ module Launch:
                 number("LOCAL_WORLD_SIZE", options.processes.u64()), text("MASTER_ADDR", "127.0.0.1"), number("MASTER_PORT", port.u64()),
                 number(Starter::VARIABLE, Program::number().u64())]
             if options.gpu_per_process:
-                variables <- variables.push(number("CUDA_VISIBLE_DEVICES", rank.u64()))
-                variables <- variables.push(number("HIP_VISIBLE_DEVICES", rank.u64()))
+                variables <- variables.extend([number("CUDA_VISIBLE_DEVICES", rank.u64()), number("HIP_VISIBLE_DEVICES", rank.u64())])
             if options.devices.len > 0:
                 variables <- variables.push(text("ELISA_DEVICE", device_at(options.devices, rank.usize() % device_count(options.devices))))
             variables

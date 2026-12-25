@@ -194,8 +194,7 @@ module RidgeTraining:
             texts: mutable darray[darray[u8]] =
                 numbers: u64[7] = [Program::number().u64(), port.u64(), f64_to_bits(options.penalty), options.processes.u64(), options.save_every.u64(), options.timeout.u64(), 1 if options.rounding == Rounding.Kept else 0]
                 [CommandLine::digits([], number) for number in numbers[:]]
-            texts <- texts.push([byte for byte in options.rows[:]])
-            texts <- texts.push([byte for byte in options.checkpoint[:]])
+            texts <- texts.extend([[byte for byte in options.rows[:]], [byte for byte in options.checkpoint[:]]])
             texts
 
         def number_at(arguments: view[cstr], index: usize) -> u64 error[TrainError] can[Abort.Panic]:
