@@ -7,7 +7,13 @@ CORE ?= ../elisa-learn
 # Links the transports `make cross` builds for other systems: zig carries every system's C library.
 ZIG ?= zig
 
-NATIVE_SOURCES := $(filter-out src/native/ridge.elisa src/native/ridge_train.elisa src/native/launch.elisa,$(wildcard src/native/*.elisa src/native/placement/*.elisa))
+# A source file and every file that it includes, so that a change to one of them builds again what is made of it. Files
+# of Elisa Learn are read from CORE.
+included = $(or $(shell sh scripts/included_sources.sh $(1) "$(CORE)/src"),$(error cannot read what $(1) includes))
+
+# The transport's entry file, and the launcher's.
+NATIVE_SOURCES := $(call included,src/native/group.elisa)
+LAUNCHER_SOURCES := $(call included,src/native/launch.elisa)
 # Python loads the transport with ctypes: a .dylib on macOS, a .dll on Windows and a .so elsewhere.
 ifeq ($(OS),Windows_NT)
   EXTENSION := .dll
@@ -40,13 +46,12 @@ $(COMPILER_STAMP): look-at-compiler
 		rm -f "$$new"; [ -f "$@" ] || touch -t 197001020000 "$@"; \
 	fi
 
-$(LAUNCHER): src/native/launch.elisa $(NATIVE_SOURCES) $(COMPILER_STAMP)
+$(LAUNCHER): $(LAUNCHER_SOURCES) $(COMPILER_STAMP)
 	"$(ELISAC)" -Wnever-leak=strict -O2 -emit exe -o "$@" "$<"
 
 $(TRANSPORT): build/transport.o
 	$(CC) -shared -o "$@" "$<" $(SYSTEM_LIBRARIES)
 
-# The transport's entry file includes every other native source.
 build/transport.o: $(NATIVE_SOURCES) $(COMPILER_STAMP)
 	mkdir -p build
 	ELISA_STAGE1_PIC=1 "$(ELISAC)" -Wnever-leak=strict -O2 -emit obj -o "$@" src/native/group.elisa
@@ -71,8 +76,7 @@ clean:
 	rm -rf build src/elisa_le_distributed/_transport.dylib src/elisa_le_distributed/_transport.so src/elisa_le_distributed/_transport.dll $(LAUNCHER) $(RIDGE_WORKER) $(RIDGE_MODULE) $(RIDGE_STUB) $(POPULATION) $(BLOCKS) $(RIDGE_LIBRARY)
 
 # The C header of the transport, and a trainer that needs neither Python nor any other program.
-FITTING_SOURCES := src/native/ridge_train.elisa $(wildcard src/native/fitting/*.elisa) $(NATIVE_SOURCES) $(CORE)/src/checkpoints/files.elisa $(wildcard $(CORE)/src/estimation/ridge_*.elisa) $(CORE)/src/estimation/square_root_ridge.elisa $(CORE)/src/estimation/linear.elisa \
-	$(CORE)/src/control/cancellation.elisa $(CORE)/src/interface/flag.elisa
+TRAINER_SOURCES := $(call included,src/native/ridge_train.elisa)
 # Lists the libraries a program needs.
 LINKED := $(if $(filter Darwin,$(shell uname -s 2>/dev/null)),otool -L,ldd)
 
@@ -85,7 +89,7 @@ native: build/ridge_train build/elisa_group.h $(LAUNCHER)
 $(RIDGE_WORKER): build/ridge_train
 	cp "$<" "$@"
 
-build/ridge_train: $(FITTING_SOURCES) $(COMPILER_STAMP)
+build/ridge_train: $(TRAINER_SOURCES) $(COMPILER_STAMP)
 	mkdir -p build
 	"$(ELISAC)" -Wnever-leak=strict -fstrict-fp -O2 -I "$(CORE)/src" -emit exe -o "$@" "$<"
 
@@ -170,24 +174,22 @@ ridge: $(RIDGE_MODULE) ridge-library
 ridge-library: $(RIDGE_LIBRARY) $(RIDGE_WORKER) build/elisa_ridge.h
 
 # Ridge fits by several processes: in a group, and with processes of the library's own.
+FITTING_SOURCES := $(call included,src/native/fitting/ridge_interface.elisa)
 $(RIDGE_LIBRARY): build/ridge_fit.o
 	$(CC) -shared -o "$@" "$<" $(SYSTEM_LIBRARIES) -lm
 
-build/ridge_fit.o: src/native/fitting/ridge_interface.elisa $(FITTING_SOURCES) $(COMPILER_STAMP)
+build/ridge_fit.o: $(FITTING_SOURCES) $(COMPILER_STAMP)
 	mkdir -p build
 	ELISA_STAGE1_PIC=1 "$(ELISAC)" -I "$(CORE)/src" -Wnever-leak=strict -fstrict-fp -O2 -emit obj -o "$@" "$<"
 
-build/elisa_ridge.h: src/native/fitting/ridge_interface.elisa $(FITTING_SOURCES) $(COMPILER_STAMP)
+build/elisa_ridge.h: $(FITTING_SOURCES) $(COMPILER_STAMP)
 	mkdir -p build
 	"$(ELISAC)" -I "$(CORE)/src" -emit header -o "$@" "$<"
 
 # The fit of a population shared out among processes, which trains with Elisa Learn's networks. Like them it may fuse
 # a product and a sum, which a ridge fit must not.
 POPULATION := src/elisa_le_distributed/_population_fit$(EXTENSION)
-POPULATION_SOURCES := src/native/fitting/population.elisa src/native/fitting/population_fit.elisa $(NATIVE_SOURCES) \
-	$(wildcard src/native/populations/*.elisa) src/native/blocks/block_group.elisa $(wildcard $(CORE)/src/checkpoints/*.elisa) \
-	$(wildcard $(CORE)/src/*.elisa $(CORE)/src/networks/*.elisa $(CORE)/src/matrices/*.elisa) $(CORE)/src/objectives/grouping.elisa \
-	$(CORE)/src/control/cancellation.elisa $(CORE)/src/interface/flag.elisa $(CORE)/src/interface/network_settings.elisa
+POPULATION_SOURCES := $(call included,src/native/fitting/population.elisa)
 .PHONY: population
 population: $(POPULATION) build/elisa_population.h
 
@@ -209,25 +211,24 @@ build/elisa_population.h: $(POPULATION_SOURCES) $(COMPILER_STAMP)
 # One network that several processes train over blocks. Its gradients are added up as the transport adds them, without
 # fusing a product and a sum.
 BLOCKS := src/elisa_le_distributed/_blocks$(EXTENSION)
-LEARN_SOURCES := $(wildcard $(CORE)/src/*.elisa $(CORE)/src/*/*.elisa $(CORE)/src/gpu/blocks/*.elisa $(CORE)/src/gpu/newton/*.elisa)
-BLOCK_SOURCES := $(wildcard src/native/blocks/*.elisa) $(NATIVE_SOURCES) $(LEARN_SOURCES)
+BLOCK_SOURCES := $(call included,src/native/blocks/blocks.elisa)
 .PHONY: blocks
 blocks: $(BLOCKS) build/elisa_blocks.h
 
 $(BLOCKS): build/blocks.o
 	$(CC) -shared -o "$@" "$<" $(SYSTEM_LIBRARIES) -lm -lpthread $(if $(filter Darwin,$(shell uname -s 2>/dev/null)),-framework Accelerate)
 
-build/blocks.o: src/native/blocks/blocks.elisa $(BLOCK_SOURCES) $(COMPILER_STAMP)
+build/blocks.o: $(BLOCK_SOURCES) $(COMPILER_STAMP)
 	mkdir -p build
 	ELISA_STAGE1_PIC=1 "$(ELISAC)" -I "$(CORE)/src" -Wnever-leak=strict -fstrict-fp -O2 -emit obj -o "$@" "$<"
 
-build/elisa_blocks.h: src/native/blocks/blocks.elisa $(BLOCK_SOURCES) $(COMPILER_STAMP)
+build/elisa_blocks.h: $(BLOCK_SOURCES) $(COMPILER_STAMP)
 	mkdir -p build
 	"$(ELISAC)" -I "$(CORE)/src" -emit header -o "$@" "$<"
 
 # Processes that train one of Elisa Learn's networks, or share a population of them, from programs in Elisa alone.
-build/shared_networks: $(BLOCK_SOURCES)
-build/shared_populations: $(wildcard src/native/populations/*.elisa) src/native/fitting/population_fit.elisa $(BLOCK_SOURCES)
+build/shared_networks: $(call included,tests/native/shared_networks.elisa)
+build/shared_populations: $(call included,tests/native/shared_populations.elisa)
 build/shared_networks build/shared_populations: build/%: tests/native/%.elisa $(COMPILER_STAMP)
 	mkdir -p build
 	"$(ELISAC)" -I "$(CORE)/src" -Wnever-leak=strict -fstrict-fp -O2 -emit exe \
@@ -242,6 +243,8 @@ MACHINE_ELISA = ELISA_STAGE1_PIC=1 "$(ELISAC)" -I "$(CORE)/src" -Wnever-leak=str
 MACHINE_COMMON := tests/machines/machine.h tests/machines/small_library.c
 # Elisa Learn's library for the containers' system, built here so that its checkout stays as it is.
 MACHINE_LEARN := $(MACHINES)/elisa_learn.o $(MACHINES)/elisa_learn_networks.o
+LEARN_SOURCES := $(call included,"$(CORE)"/src/interface/elisa_learn.elisa)
+LEARN_NETWORK_SOURCES := $(call included,"$(CORE)"/src/interface/elisa_learn_networks.elisa)
 
 .PHONY: test-machines
 test-machines: $(foreach program,group ridge population blocks ridge_train network,$(MACHINES)/$(program))
@@ -251,11 +254,11 @@ $(MACHINES)/transport.o: $(NATIVE_SOURCES) $(COMPILER_STAMP)
 	mkdir -p "$(@D)"
 	$(MACHINE_ELISA) -o "$@" src/native/group.elisa
 
-$(MACHINES)/ridge_fit.o: src/native/fitting/ridge_interface.elisa $(FITTING_SOURCES) $(COMPILER_STAMP)
+$(MACHINES)/ridge_fit.o: $(FITTING_SOURCES) $(COMPILER_STAMP)
 	mkdir -p "$(@D)"
 	$(MACHINE_ELISA) -fstrict-fp -o "$@" "$<"
 
-$(MACHINES)/ridge_train.o: $(FITTING_SOURCES) $(COMPILER_STAMP)
+$(MACHINES)/ridge_train.o: $(TRAINER_SOURCES) $(COMPILER_STAMP)
 	mkdir -p "$(@D)"
 	$(MACHINE_ELISA) -fstrict-fp -o "$@" "$<"
 
@@ -263,19 +266,23 @@ $(MACHINES)/population.o: $(POPULATION_SOURCES) $(COMPILER_STAMP)
 	mkdir -p "$(@D)"
 	$(MACHINE_ELISA) -o "$@" "$<"
 
-$(MACHINES)/blocks.o: src/native/blocks/blocks.elisa $(BLOCK_SOURCES) $(COMPILER_STAMP)
+$(MACHINES)/blocks.o: $(BLOCK_SOURCES) $(COMPILER_STAMP)
 	mkdir -p "$(@D)"
 	$(MACHINE_ELISA) -fstrict-fp -o "$@" "$<"
 
-$(MACHINES)/elisa_learn.o: $(CORE)/src/interface/elisa_learn.elisa $(LEARN_SOURCES) $(COMPILER_STAMP)
+$(MACHINES)/elisa_learn.o: $(LEARN_SOURCES) $(COMPILER_STAMP)
 	mkdir -p "$(@D)"
 	$(MACHINE_ELISA) -fstrict-fp -o "$@" "$<"
 
-$(MACHINES)/elisa_learn_networks.o: $(CORE)/src/interface/elisa_learn_networks.elisa $(LEARN_SOURCES) $(COMPILER_STAMP)
+$(MACHINES)/elisa_learn_networks.o: $(LEARN_NETWORK_SOURCES) $(COMPILER_STAMP)
 	mkdir -p "$(@D)"
 	$(MACHINE_ELISA) -o "$@" "$<"
 
-build/machines/elisa_learn.h build/machines/elisa_learn_networks.h: build/machines/%.h: $(CORE)/src/interface/%.elisa $(LEARN_SOURCES) $(COMPILER_STAMP)
+build/machines/elisa_learn.h: $(LEARN_SOURCES) $(COMPILER_STAMP)
+	mkdir -p "$(@D)"
+	"$(ELISAC)" -emit header -o "$@" "$<"
+
+build/machines/elisa_learn_networks.h: $(LEARN_NETWORK_SOURCES) $(COMPILER_STAMP)
 	mkdir -p "$(@D)"
 	"$(ELISAC)" -emit header -o "$@" "$<"
 
@@ -295,10 +302,8 @@ $(MACHINES)/network: tests/machines/network.c
 	mkdir -p "$(@D)"
 	$(MACHINE_CC) -o "$@" "$<"
 
-empty :=
-space := $(empty) $(empty)
-learn_estimation := $(subst $(space),\$(space),$(CORE))/src/estimation
-$(RIDGE_MODULE): src/native/ridge.elisa src/native/fitting/ridge_tree.elisa src/native/training.elisa $(learn_estimation)/square_root_ridge.elisa $(learn_estimation)/linear.elisa $(COMPILER_STAMP)
+RIDGE_MODULE_SOURCES := $(call included,src/native/ridge.elisa)
+$(RIDGE_MODULE): $(RIDGE_MODULE_SOURCES) $(COMPILER_STAMP)
 	mkdir -p build
 	PYTHON_BIN="$(PYTHON)" "$(ELISAC)" -I "$(CORE)/src" -Wnever-leak=strict -fstrict-fp -O2 -emit pymodule-so -o "build/$(@F)" "$<"
 	cp "build/$(notdir $(RIDGE_STUB))" "$(RIDGE_STUB)"
