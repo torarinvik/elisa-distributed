@@ -145,6 +145,28 @@ class FailingProcessTest(unittest.TestCase):
         for outcome in of_sizes((3, 4)):
             self.assertRegex(f"{type(outcome).__name__}: {outcome}", "^ValueError: every process must build its share")
 
+    def test_a_population_takes_the_networks_over_once_all_agree(self) -> None:
+        def work(rank: int, group: ProcessGroup) -> tuple[bool, str, bool]:
+            def made(hidden: int) -> MultilayerGLE:
+                return MultilayerGLE.from_widths(2, (2, hidden, 1), seed=rank)
+
+            kept, given = made(3 + rank), made(3)
+            before = kept.state_dict(), given.state_dict()
+            with self.assertRaisesRegex(ValueError, "every process must build its share"):
+                DistributedPopulation([kept], group=group, count=2)
+            population = DistributedPopulation([given], group=group, count=2)
+            copies = [population.network(place).state_dict() for place in range(2)]
+            try:
+                given.state_dict()
+            except RuntimeError as error:
+                return kept.state_dict() == before[0], str(error), copies[rank] == before[1]
+            return False, "the network can still be used", False
+
+        for kept, refusal, copied in self.outcomes(work):
+            self.assertTrue(kept)
+            self.assertRegex(refusal, "this is network 0 of GLEPopulation.* now, which took it over")
+            self.assertTrue(copied)
+
     def test_shares_of_different_kinds_are_refused_by_all(self) -> None:
         """Each process has networks of one kind, which one process with all of them would refuse too."""
         for name, other in {"logistic": {"activation": "logistic"}, "tau_m": {"tau_m": [2.0, 2.0]}}.items():

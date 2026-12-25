@@ -51,6 +51,13 @@ while they train. They exchange only what reports on every network:
 Predictions stay with the process that made them, since rates are large
 and a score needs only its own networks'.
 
+A population takes over the networks that a process gives its constructor.
+Using one of them afterwards raises an error that says so, and `network(n)`
+gives a copy of one on every process. Pass `network.copy()` to keep a network
+too. If the shares do not go together, every process keeps its networks. If a
+process then cannot make its own share, for want of a GPU for example, the
+others have given theirs away already.
+
 All networks of a population are of one kind: each layer has the same
 activation, and time constants or backward weights of its own in every network
 or in none. That holds across processes too. Shares of one kind each, but not

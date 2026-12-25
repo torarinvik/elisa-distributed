@@ -87,7 +87,8 @@ class DistributedPopulation(PopulationFitting):
                  device: str = "cpu") -> None:
         """`networks` are the CPU MultilayerGLEs of this process: those `shard_bounds(count, group.size,
         group.rank)` names of a population of `count`. Every process of `group` constructs its share
-        together, and all agree on the population before it takes the networks."""
+        together, and all agree on the population before it takes the networks over, as GLEPopulation does:
+        using one of them afterwards says so. Give the population `network.copy()` to keep a network too."""
         owned = shard_bounds(count, group.size, group.rank)
         with _telling_all(group):
             population_library()
