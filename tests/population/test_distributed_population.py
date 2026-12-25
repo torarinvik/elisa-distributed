@@ -10,7 +10,8 @@ import unittest
 from unittest.mock import patch
 
 from elisa_learn import GLEPopulation, MultilayerGLE
-from elisa_le_distributed import DistributedPopulation, GroupError, ProcessGroup, _population
+from elisa_le_distributed import DistributedPopulation, GroupError, ProcessGroup, _population, _population_library
+from elisa_le_distributed._population_library import population_library
 from harness import TESTS, TIMEOUT, free_port, in_threads, launched
 from population import scenario
 
@@ -130,9 +131,16 @@ class FailingProcessTest(unittest.TestCase):
         self.assertEqual(heard[1], told[1])
 
     def test_a_missing_library_is_named_and_refused_by_all(self) -> None:
-        with patch.object(_population, "population_library", side_effect=[None, ImportError("make population")]):
+        self.addCleanup(population_library.cache_clear)
+        population_library.cache_clear()
+        with patch.object(_population_library, "library_path", lambda stem: Path(self.id(), stem)):
+            with self.assertRaisesRegex(ImportError, "make population") as missing:
+                population_library()
+        with patch.object(_population, "population_library", side_effect=[None, missing.exception]):
             outcomes = self.outcomes(lambda _, group: DistributedPopulation.from_widths(3, 2, (2, 3, 1), group=group))
         self.assertEqual({type(outcome) for outcome in outcomes}, {GroupError, ImportError})
+        for outcome in outcomes:
+            self.assertRegex(str(outcome), "make population")
 
 
 if __name__ == "__main__":

@@ -368,6 +368,12 @@ try SharedPopulations::trained(SharedPopulations::views(&own), seat, network_rul
 try SharedPopulations::save(SharedPopulations::views(&own), seat, PopulationFile.Checkpoint, path)
 ```
 
+`SharedPopulations::views` lends the networks to a call and owns nothing. It
+may serve many calls and shows what they changed, but it must not outlive the
+population, nor be used after the population was lent to a GPU or given room
+for more moments. For networks on a GPU, `current` brings the numbers up to
+date; ask it again after each call that trains them.
+
 Every process brings the lessons of its own networks and hears the losses of
 all. The files in [`populations/`](src/native/populations) have the rest:
 

@@ -44,7 +44,8 @@ extend SharedPopulations:
             released(there.networks)
 
         # The networks with all that they have learned on the GPU, to save them or to take one out. The next call that trains them
-        # goes on from there.
+        # goes on from there, and the numbers shown here stay behind until `current` is asked again. They are gone after
+        # `given_back` or `ended`.
         def current(there: DevicePopulation, message: mutable view[u8]) -> PopulationShare error[SharedError] can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
             catch DeviceNetworks::up_to_date(there.networks, message):
                 owned: PopulationShare{networks: DenseNetworks::views(owned), first: there.first, whole: there.whole}

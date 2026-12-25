@@ -60,7 +60,8 @@ module SharedPopulations:
             try met(seat, views(&own), 0)
             move own
 
-        # The networks of a process, for the calls that work on them. No other call may give them more moments meanwhile.
+        # The networks of a process, for the calls that work on them. The answer owns nothing: it shows the networks as they are,
+        # through every call that takes it, until the population is freed, lent to a GPU or given room for more moments.
         def views(own: mutable SharedPopulation&) -> PopulationShare can[Abort.Panic]:
             PopulationShare{networks: DenseNetworks::views(&own.networks), first: own.first, whole: own.whole}
 

@@ -79,7 +79,8 @@ class DistributedPopulation(PopulationFitting):
             raise
         described = group.all_gather_objects({"count": self._count, "shape": [list(layer) for layer in self._shape]})
         if None in described:
-            raise GroupError(f"rank {group.rank} of {group.size}: another process lacks the library for populations")
+            raise GroupError(f"rank {group.rank} of {group.size}: another process lacks the library for "
+                             "populations: build it there with `make population`")
         if any(other != described[0] for other in described):
             raise ValueError("every process must build its share of one population, with the same number of networks, "
                              f"batch size and layer widths; the processes described {described}")
