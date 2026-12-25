@@ -130,6 +130,21 @@ class FailingProcessTest(unittest.TestCase):
         self.assertRegex(" ".join(told[0]), "^ValueError.* ValueError")
         self.assertEqual(heard[1], told[1])
 
+    def test_networks_that_one_process_cannot_give_are_refused_by_all(self) -> None:
+        def of_sizes(widths: tuple[int, int]) -> list[Any]:
+            """Two processes with a network each, whose hidden layers are this wide, or none for a width of nought."""
+            def work(rank: int, group: ProcessGroup) -> object:
+                networks = [MultilayerGLE.from_widths(2, (2, widths[rank], 1), seed=0)] if widths[rank] else []
+                return DistributedPopulation(networks, group=group, count=2)
+
+            return self.outcomes(work)
+
+        lacking, other = of_sizes((0, 3))
+        self.assertIsInstance(lacking, ValueError)
+        self.assertRegex(f"{type(other).__name__}: {other}", "^GroupError: .*rank 0 could not .* needs 1 networks, not 0")
+        for outcome in of_sizes((3, 4)):
+            self.assertRegex(f"{type(outcome).__name__}: {outcome}", "^ValueError: every process must build its share")
+
     def test_a_missing_library_is_named_and_refused_by_all(self) -> None:
         self.addCleanup(population_library.cache_clear)
         population_library.cache_clear()

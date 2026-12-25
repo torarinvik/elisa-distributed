@@ -38,6 +38,27 @@ if TYPE_CHECKING:
 _Entry = TypeVar("_Entry")
 
 
+@contextmanager
+def _telling_all(group: ProcessGroup) -> Iterator[None]:
+    """Tell the other processes, which wait in `_heard`, why this one fails."""
+    try:
+        yield
+    except BaseException as error:
+        with suppress(GroupError):
+            group.all_gather_objects({"failed": f"{type(error).__name__}: {error}"})
+        raise
+
+
+def _heard(group: ProcessGroup, own: dict[str, Any]) -> list[dict[str, Any]]:
+    """What every process says of itself, once none has failed."""
+    told = group.all_gather_objects(own)
+    for rank, other in enumerate(told):
+        if "failed" in other:
+            raise GroupError(f"rank {group.rank} of {group.size}: rank {rank} could not make its networks: "
+                             f"{other['failed']}")
+    return told
+
+
 class DistributedPopulation(PopulationFitting):
     """A `GLEPopulation` whose networks are shared out among the processes of a group.
 
@@ -65,25 +86,23 @@ class DistributedPopulation(PopulationFitting):
                  device: str = "cpu") -> None:
         """`networks` are the CPU MultilayerGLEs of this process: those `shard_bounds(count, group.size,
         group.rank)` names of a population of `count`. Every process of `group` constructs its share
-        together."""
+        together, and all agree on the population before it takes the networks."""
         owned = shard_bounds(count, group.size, group.rank)
-        members = tuple(networks)
-        if len(members) != len(owned):
-            raise ValueError(f"rank {group.rank} of {group.size} trains networks {owned.start} to {owned.stop - 1} of "
-                             f"{count}, so it needs {len(owned)} networks, not {len(members)}")
-        self._adopt(GLEPopulation(members, device=device), group, owned, index(count))
-        try:
+        with _telling_all(group):
             population_library()
-        except (ImportError, OSError, RuntimeError):
-            group.all_gather_objects(None)
-            raise
-        described = group.all_gather_objects({"count": self._count, "shape": [list(layer) for layer in self._shape]})
-        if None in described:
-            raise GroupError(f"rank {group.rank} of {group.size}: another process lacks the library for "
-                             "populations: build it there with `make population`")
+            members = tuple(networks)
+            if len(members) != len(owned):
+                raise ValueError(f"rank {group.rank} of {group.size} trains networks {owned.start} to {owned.stop - 1} "
+                                 f"of {count}, so it needs {len(owned)} networks, not {len(members)}")
+            own = {"count": index(count),
+                   "shape": [(layer.batch, layer.inputs, layer.outputs) for layer in members[0].layers]}
+        described = _heard(group, own)
         if any(other != described[0] for other in described):
             raise ValueError("every process must build its share of one population, with the same number of networks, "
                              f"batch size and layer widths; the processes described {described}")
+        with _telling_all(group):
+            self._adopt(GLEPopulation(members, device=device), group, owned, index(count))
+        _heard(group, {})
 
     def _adopt(self, local: GLEPopulation, group: ProcessGroup, owned: range, count: int) -> None:
         """Take `local`, this process's networks `owned` of a population of `count`, as this population's share."""
