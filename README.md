@@ -387,7 +387,9 @@ all. The files in [`populations/`](src/native/populations) have the rest:
 | `trained_on_device`, `judged_on_device` | The same as above on the GPU |
 | `trained_blocks_on_device`, `trained_sequences_on_device` | Learn over blocks, or from sequences with a rate each |
 
-A checkpoint opens in a group of any size, whatever size wrote it. Where there
+A checkpoint opens in a group of any size, whatever size wrote it. Networks that
+keep fewer moments of their gradients than others are saved with zeros for the
+missing ones. Where there
 are more processes than networks, the last ranks have none: they make every call
 with no lessons and hear what the others hear. `loaded` goes by what a file
 holds and refuses the JSON, which programs in Elisa cannot read yet. A process

@@ -216,6 +216,29 @@ def reads(seat: BlockGroups::Seat, path: cstr, whole: DenseNetwork) -> bool can[
             own.whole == Networks.u64() and agrees(SharedPopulations::views(&own), whole)
         error _: false
 
+# A population of which only the first network keeps velocities, on its own process, has a file in which all have some.
+def files_moments(seat: BlockGroups::Seat, path: cstr) -> bool error[Mishap] can[Unsafe.PointerCast, Memory{Allocate,Release}, Abort.Panic, Blocking.IO]:
+    own: mutable SharedPopulation = try shared(seat, 0)
+    before = own.networks.counts[4]
+    if seat.rank == 0:
+        own.networks <- try with_velocity(DenseNetworks::views(&own.networks))
+    whole: mutable OwnedNetwork = try with_velocity(DenseNetworks::views(&(try alone(0))))
+    saves(seat, SharedPopulations::views(&own), PopulationFile.Checkpoint, path) and reads(seat, path, DenseNetworks::views(&whole)) and own.networks.counts[4] == (1 if seat.rank == 0 else before)
+
+# The networks with room for velocities, of which the first has one that is not zero.
+def with_velocity(networks: DenseNetwork) -> OwnedNetwork error[Mishap] can[Memory.Allocate, Abort.Panic]:
+    catch moving(networks):
+        moving: move moving
+        error _: raise Mishap.Refused
+
+def moving(networks: DenseNetwork) -> OwnedNetwork error[NetworkError] can[Memory.Allocate, Abort.Panic]:
+    wider: mutable OwnedNetwork = try DenseNetworks::cloned(networks)
+    try DenseNetworks::remember(&wider, 1)
+    _ = |wider|
+        velocity = try DenseNetworks::values(DenseNetworks::views(&wider), 0, 1, NetworkPart::Velocity)
+        velocity[0] <- 0.5
+    move wider
+
 # Whether the file is refused for this REASON.
 def refuses(seat: BlockGroups::Seat, path: cstr, reason: SharedError) -> bool can[Unsafe.PointerCast, Memory{Allocate,Release}, Abort.Panic, Blocking.IO]:
     catch SharedPopulations::loaded(seat, path):
@@ -336,6 +359,8 @@ def failing(seat: BlockGroups::Seat, arguments: view[cstr]) -> i32 error[Mishap]
     return 7 if not try takes_out(seat)
     return 8 if not try refuses_together(seat)
     return 9 if not try files_alike(seat, arguments[1], arguments[2], arguments[3][0] == 'k'.u8())
+    # In the place of the JSON, since the next run reads the other file.
+    return 10 if not try files_moments(seat, arguments[2])
     return try on_device(seat, arguments[4], arguments[5]) if arguments.len > 5
     0
 

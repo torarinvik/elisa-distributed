@@ -98,19 +98,32 @@ extend SharedPopulations:
                 else:
                     try PopulationExchange::spread[f32](seat, 0, own if rank == seat.rank else passing[0:share.count.usize() * size])
 
-        # The counts of all networks together, once those of every process fit each other.
+        # As many moments of its gradient as the networks of any process keep, so that all fit into one file.
+        def moments_in_common(own: PopulationShare, seat: BlockGroups::Seat) -> u64 error[SharedError] can[Abort.Panic, Memory.Allocate, Unsafe.PointerCast]:
+            kept: u64[1] = [own.networks.counts[4] if count(own) > 0 else 0]
+            told = BlockGroups::gathered(seat, kept[:])
+            raise SharedError.Parted if told.count == 0
+            (moments if moments > most else most for moments in told with most: u64 = 0)
+
+        # A copy of this process's networks that keeps so many moments, zero where a network had none.
+        def widened(own: PopulationShare, moments: u64) -> OwnedNetwork error[SharedError] can[Abort.Panic, Memory.Allocate]:
+            networks: mutable OwnedNetwork = run_of(own.networks, 0, count(own))
+            if count(own) == 0:
+                networks.counts[4] <- moments
+                return move networks
+            catch DenseNetworks::remember(&networks, moments):
+                _: move networks
+                error reason: raise reported_as(reason)
+
+        # The counts of all networks together.
         def counts_of_all(own: PopulationShare, seat: BlockGroups::Seat) -> darray[u64] error[SharedError] can[Abort.Panic, Memory.Allocate, Unsafe.PointerCast]:
-            shared = own.networks.counts[0:shared_length(own.networks.counts)]
-            moments = BlockGroups::gathered(seat, shared[4:5])
-            raise SharedError.Parted if moments.count == 0
-            raise PopulationExchange::told_why(seat, SharedError.Shape, "the processes' networks keep different moments of their gradients") if any rank, kept in moments.enumerate() where kept != moments[0] and Shares::of(own.whole, seat.sockets.len.u32(), rank.u32()).count > 0
             steps =
                 sent: mutable darray[u64] = steps_of(own.networks, 0, count(own))
                 all_steps: mutable darray[u64] = [0 for _ in 0..<(2 * own.whole).usize()]
                 lengths = lengths_of(own, seat, 16)
                 raise SharedError.Parted if Group::all_gather(seat.rank, seat.sockets, seat.timeout, PopulationExchange::bytes_of[u64](sent[:]), PopulationExchange::bytes_of[u64](all_steps[:]), lengths[:], seat.message) == 0
                 all_steps
-            steps_joined(shared, steps[:])
+            steps_joined(own.networks.counts[0:shared_length(own.networks.counts)], steps[:])
 
         # How many bytes each process sends that takes so many for a network.
         def lengths_of(own: PopulationShare, seat: BlockGroups::Seat, each: u64) -> darray[u64] can[Memory.Allocate]:
@@ -133,6 +146,14 @@ extend SharedPopulations:
 
         # How writing the file went, on rank 0.
         def stored(own: PopulationShare, seat: BlockGroups::Seat, form: PopulationFile, path: cstr) -> FileState error[SharedError] can[Abort.Panic, Memory{Allocate,Release}, Blocking.IO, Unsafe.PointerCast]:
+            networks: mutable OwnedNetwork =
+                moments = try moments_in_common(own, seat)
+                return try stored_alike(own, seat, form, path) if own.networks.counts[4] == moments
+                try widened(own, moments)
+            try stored_alike(PopulationShare{..own, networks: DenseNetworks::views(&networks)}, seat, form, path)
+
+        # The same where the networks of every process keep as many moments.
+        def stored_alike(own: PopulationShare, seat: BlockGroups::Seat, form: PopulationFile, path: cstr) -> FileState error[SharedError] can[Abort.Panic, Memory{Allocate,Release}, Blocking.IO, Unsafe.PointerCast]:
             whole: mutable OwnedNetwork = try collected(own, seat)
             return FileState.Whole if seat.rank != 0
             catch written(DenseNetworks::views(&whole), form, path):
@@ -149,7 +170,9 @@ extend SharedPopulations:
             SharedPopulation{networks: move networks, first: share.first, whole: (found.steps.count / 2).u64()}
 
     public:
-        # Write all networks to PATH, replacing a file there in one step. Every process returns once it is written.
+        # Write all networks to PATH, replacing a file there in one step. Every process returns once it is written. Where some
+        # networks keep fewer moments of their gradients than others, the file has zeros for the missing ones. The networks stay
+        # as they are.
         def save(own: PopulationShare, seat: BlockGroups::Seat, form: PopulationFile, path: cstr) -> void error[SharedError] can[Abort.Panic, Memory{Allocate,Release}, Blocking.IO, Unsafe.PointerCast]:
             answers: mutable u64[1] = [(try stored(own, seat, form, path)).u64()]
             try PopulationExchange::spread[u64](seat, 0, answers[:])
