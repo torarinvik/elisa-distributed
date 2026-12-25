@@ -12,7 +12,7 @@ WHOLE_TRIPLES := $(filter %-windows-gnu %-linux-gnu,$(CROSS_TRIPLES))
 zig_target = $(lastword $(subst =, ,$(filter $(1)=%,$(CROSS))))
 cross_library = build/cross/$(1)/$(2)$(if $(findstring windows,$(1)),.dll,$(if $(findstring apple,$(1)),.dylib,.so))
 cross_program = build/cross/$(1)/$(2)$(if $(findstring windows,$(1)),.exe)
-cross_libraries = $(if $(findstring windows,$(1)),-lws2_32) -lm -lpthread
+cross_libraries = $(if $(findstring windows,$(1)),-lws2_32 -lbcrypt) -lm -lpthread
 
 CROSS_LIBRARIES := _ridge_fit _population_fit _blocks
 CROSS_PROGRAMS := _launch ridge_train
