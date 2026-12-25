@@ -54,10 +54,12 @@ class NativeFitTest(unittest.TestCase):
                     self.assertEqual(report["report"][:3], expected[:3])
                 self.assertEqual([state for report in reports for state in report["report"][3]], expected[3])
 
-    def test_python_takes_every_share_where_one_process_must(self) -> None:
+    def test_networks_of_two_kinds_are_refused_on_every_process(self) -> None:
         first, second = self.reports("mixed", 2)
-        self.assertEqual(first, second)
-        self.assertEqual(first["calls"], 0)
+        self.assertEqual([first["error"], second["error"]], ["ValueError", "GroupError"])
+        for report in (first, second):
+            self.assertIn("network 1, layer 0 is logistic, and that of network 0 tanh", report["message"])
+            self.assertEqual(report["together"], [0, 1])
 
     def test_an_interrupted_process_ends_the_fit_of_all(self) -> None:
         first, second, third = self.reports("withdrawn", 3)

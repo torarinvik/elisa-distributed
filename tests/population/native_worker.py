@@ -102,12 +102,14 @@ def aged(group: ProcessGroup) -> dict[str, Any]:
 
 
 def mixed(group: ProcessGroup) -> dict[str, Any]:
-    """Networks that only rank 0's share holds in a kind the library cannot mix, so no process may go native."""
+    """Only rank 0's share holds networks of two kinds, which no population takes, and afterwards the group goes on."""
     networks = [MultilayerGLE([DenseGLE.initialized(BATCH, 3, 2, seed=place, activation="tanh" if place == 0 else "logistic")])
                 for place in range(COUNT)]
-    population = DistributedPopulation.from_state_dicts([network.state_dict() for network in networks], group=group)
-    report, calls = fitted(population, {})
-    return {"report": report[:3], "calls": calls}
+    try:
+        DistributedPopulation.from_state_dicts([network.state_dict() for network in networks], group=group)
+    except (GroupError, ValueError) as error:
+        return {"error": type(error).__name__, "message": str(error), "together": group.all_gather_objects(group.rank)}
+    return {"error": None}
 
 
 def interrupted_once_it_learns(function: Callable[..., int]) -> Callable[..., int]:

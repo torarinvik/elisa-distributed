@@ -145,7 +145,7 @@ def is_nth(network: OwnedNetwork, whole: DenseNetwork, place: usize) -> bool can
 
 def takes_out_one(seat: BlockGroups::Seat, own: PopulationShare, whole: DenseNetwork, place: usize) -> bool can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
     catch SharedPopulations::network(own, seat, place.u64()):
-        network: is_nth(network, whole, place)
+        network: is_nth(move network, whole, place)
         error _: false
 
 # Every process gets every network, and hears of one that there is not.
