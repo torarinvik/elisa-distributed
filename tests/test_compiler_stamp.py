@@ -1,4 +1,4 @@
-"""What the compiler wrote is written anew when the compiler changes, and only then."""
+"""What the compiler wrote is written anew when the compiler changes or a source that it was made of, and only then."""
 
 from __future__ import annotations
 
@@ -83,6 +83,16 @@ class CompilerStampTests(unittest.TestCase):
                 self.release(f"second for {compiler.parent.name}")
                 self.assertEqual(self.built(compiler), everything)
                 self.assertEqual(self.built(compiler), set())
+
+    def test_an_edit_builds_what_includes_the_file(self) -> None:
+        self.built(self.launcher)
+        for source, reached in (("messages", TARGETS), ("launch", TARGETS[2:]), ("ridge_train", ())):
+            with self.subTest(source=source):
+                path = self.root / f"src/native/{source}.elisa"
+                os.utime(path)
+                self.assertEqual(self.built(self.launcher), set(reached))
+                os.utime(path, (0, 0))
+                self.assertEqual(self.built(self.launcher), set())
 
     def test_sources_that_the_compiler_names_count_too(self) -> None:
         provenance = self.product.with_name("elisac-stage1.provenance.json")

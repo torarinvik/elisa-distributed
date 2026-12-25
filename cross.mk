@@ -44,22 +44,20 @@ build/cross/%/blocks.o: $(BLOCK_SOURCES) $(COMPILER_STAMP)
 	mkdir -p "$(@D)"
 	$(CROSS_COMPILE) $(STRICT) -o "$@" src/native/blocks/blocks.elisa
 
-build/cross/%/launch.o: src/native/launch.elisa $(NATIVE_SOURCES) $(COMPILER_STAMP)
+build/cross/%/launch.o: $(LAUNCHER_SOURCES) $(COMPILER_STAMP)
 	mkdir -p "$(@D)"
 	$(CROSS_COMPILE) -o "$@" src/native/launch.elisa
 
-build/cross/%/ridge_train.o: $(FITTING_SOURCES) $(COMPILER_STAMP)
+build/cross/%/ridge_train.o: $(TRAINER_SOURCES) $(COMPILER_STAMP)
 	mkdir -p "$(@D)"
 	$(CROSS_COMPILE) $(STRICT) -o "$@" src/native/ridge_train.elisa
 
 # Elisa Learn's library, which the C tests take their learners and networks from.
-LEARN_SOURCES := $(wildcard $(CORE)/src/*.elisa $(CORE)/src/*/*.elisa $(CORE)/src/*/*/*.elisa)
-
 build/cross/%/learn.o: $(LEARN_SOURCES) $(COMPILER_STAMP)
 	mkdir -p "$(@D)"
 	$(CROSS_COMPILE) $(STRICT) -o "$@" "$(CORE)/src/interface/elisa_learn.elisa"
 
-build/cross/%/learn_networks.o: $(LEARN_SOURCES) $(COMPILER_STAMP)
+build/cross/%/learn_networks.o: $(LEARN_NETWORK_SOURCES) $(COMPILER_STAMP)
 	mkdir -p "$(@D)"
 	$(CROSS_COMPILE) -o "$@" "$(CORE)/src/interface/elisa_learn_networks.elisa"
 
@@ -67,7 +65,7 @@ build/cross/elisa_learn.h: $(LEARN_SOURCES) $(COMPILER_STAMP)
 	mkdir -p "$(@D)"
 	"$(ELISAC)" -emit header -o "$@" "$(CORE)/src/interface/elisa_learn.elisa"
 
-build/cross/elisa_learn_networks.h: $(LEARN_SOURCES) $(COMPILER_STAMP)
+build/cross/elisa_learn_networks.h: $(LEARN_NETWORK_SOURCES) $(COMPILER_STAMP)
 	mkdir -p "$(@D)"
 	"$(ELISAC)" -emit header -o "$@" "$(CORE)/src/interface/elisa_learn_networks.elisa"
 
