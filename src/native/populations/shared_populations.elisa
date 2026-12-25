@@ -1,0 +1,183 @@
+"""
+A population of Elisa Learn's networks that is shared out among the processes
+of a group. The networks learn on their own, each from its own lessons, so the
+processes train without a word to each other and then tell all what became of
+every network. The whole is the population that one process would have made
+from the same seed, network by network and bit by bit.
+
+`Shares` says which networks a process has: neighbouring ones, as many as the
+others have or one more. Where there are fewer networks than processes the last
+ranks have none. They take part in every call all the same, with no lessons,
+and hear what the others hear.
+
+Every process makes the same calls in the same order. One that cannot do its
+part says so, and the others are refused with `SharedError.Parted`; their own
+networks may have learned by then.
+"""
+include "networks/owned_copies.elisa"
+include "networks/trials.elisa"
+include "./population_exchange.elisa"
+
+error PopulationError:
+    # The population has no network with this number.
+    Absent
+
+# This process's networks of a population. It owns their memory.
+struct SharedPopulation:
+    # Without cells where this process has no network.
+    networks: mutable OwnedNetwork
+    # The place of the first of them in the whole population, and how many networks that has.
+    first: u64
+    whole: u64
+
+# What a process's networks are and where they belong, wherever they learn.
+struct PopulationShare:
+    networks: DenseNetwork
+    first: u64
+    whole: u64
+
+module SharedPopulations:
+    public:
+        # A population of so many networks at rest. Network N draws its weights from the seed SEED + N * layers and those that
+        # follow, on whichever process it is.
+        def made(seat: BlockGroups::Seat, whole: u64, batch: u64, inputs: u64, layers: view[LayerPlan], descent: Descent, seed: u64) -> SharedPopulation error[SharedError] can[Abort.Panic, Memory.Allocate, Unsafe.PointerCast]:
+            requires seat.rank.usize() < seat.sockets.len
+            share = Shares::of(whole, seat.sockets.len.u32(), seat.rank)
+            catch drawn(whole, share, batch, inputs, layers, descent, seed):
+                networks:
+                    own: mutable SharedPopulation = SharedPopulation{networks: move networks, first: share.first, whole: whole}
+                    try met(seat, views(&own), seed)
+                    move own
+                error reason: raise PopulationExchange::absent(seat, reported_as(reason))
+
+        # This process's networks of a POPULATION that every process has whole. They are copies.
+        def shared_out(seat: BlockGroups::Seat, population: DenseNetwork) -> SharedPopulation error[SharedError] can[Abort.Panic, Memory.Allocate, Unsafe.PointerCast]:
+            requires seat.rank.usize() < seat.sockets.len
+            raise PopulationExchange::absent(seat, SharedError.Shape) if counted(population) == 0
+            own: mutable SharedPopulation =
+                share = Shares::of(counted(population), seat.sockets.len.u32(), seat.rank)
+                SharedPopulation{networks: run_of(population, share.first.usize(), share.count.usize()), first: share.first, whole: counted(population)}
+            try met(seat, views(&own), 0)
+            move own
+
+        # The networks of a process, for the calls that work on them. No other call may give them more moments meanwhile.
+        def views(own: mutable SharedPopulation&) -> PopulationShare can[Abort.Panic]:
+            PopulationShare{networks: DenseNetworks::views(&own.networks), first: own.first, whole: own.whole}
+
+        # How many networks this process has.
+        def count(own: PopulationShare) -> usize can[Abort.Panic]:
+            counted(own.networks).usize()
+
+        # Learn from the frames of this process's networks and their targets, as `DenseNetworks::train` does. LOSSES receives the
+        # loss of every network of the whole population, on every process.
+        def trained(own: PopulationShare, seat: BlockGroups::Seat, rule: NetworkRule, inputs: view[f32], targets: view[f32], losses: mutable view[f64]) -> void error[SharedError] can[Abort.Panic, Memory.Allocate, Unsafe.PointerCast]:
+            requires losses.len.u64() == own.whole
+            here: mutable darray[f64] = try room(own, seat, inputs, targets)
+            _ = |here|
+                if here.count > 0:
+                    catch DenseNetworks::train(own.networks, rule, inputs, targets, here[:]):
+                        _: pass
+                        error reason: raise PopulationExchange::withdrawn(seat, own.whole, 1, reported_as(reason))
+            try PopulationExchange::reported(seat, own.whole, 1, here[:], losses)
+
+        # Every network's loss without learning from it. The networks stay as they are.
+        def judged(own: PopulationShare, seat: BlockGroups::Seat, rule: NetworkRule, trial: NetworkTrial, inputs: view[f32], targets: view[f32], losses: mutable view[f64]) -> void error[SharedError] can[Abort.Panic, Memory.Allocate, Unsafe.PointerCast]:
+            requires losses.len.u64() == own.whole
+            here: mutable darray[f64] = try room(own, seat, inputs, targets)
+            _ = |here|
+                if here.count > 0:
+                    catch DenseNetworks::judge(own.networks, rule, trial, inputs, targets, here[:]):
+                        _: pass
+                        error reason: raise PopulationExchange::withdrawn(seat, own.whole, 1, reported_as(reason))
+            try PopulationExchange::reported(seat, own.whole, 1, here[:], losses)
+
+        # The network at PLACE of the whole population as a network of its own, on every process. `PopulationError.Absent` on
+        # all of them where there is none.
+        def network(own: PopulationShare, seat: BlockGroups::Seat, place: u64) -> OwnedNetwork error[SharedError, PopulationError] can[Abort.Panic, Memory.Allocate, Unsafe.PointerCast]:
+            _ =
+                asked: u64[1] = [place]
+                try PopulationExchange::agreed(seat, asked[:], "the processes asked for different networks")
+            if place >= own.whole:
+                _ = Messages::refusal(seat.message, "the population has no network with this number")
+                raise PopulationError.Absent
+            try sent_by(own, seat, Shares::owner(own.whole, seat.sockets.len.u32(), place), place)
+
+        # So many networks of a population from the one at FIRST on, as a population of its own that goes on from the steps that
+        # each has taken. None are a population without cells.
+        def run_of(population: DenseNetwork, first: usize, count: usize) -> OwnedNetwork can[Abort.Panic, Memory.Allocate]:
+            requires count == 0 or (first + count) * size_of_one(population.counts) <= population.cells.len
+            own: mutable OwnedNetwork =
+                counts: darray[u64] = steps_joined(population.counts[0:shared_length(population.counts)], steps_of(population, first, count)[:])
+                DenseNetworks::holding(counts[:], count * size_of_one(population.counts))
+            if count > 0:
+                own.cells[:] <- population.cells[first * size_of_one(population.counts):(first + count) * size_of_one(population.counts)]
+            move own
+
+        # The counts of a population whose networks have taken STEPS, two numbers for each: one pair for all where they agree.
+        def steps_joined(shared: view[u64], steps: view[u64]) -> darray[u64] can[Abort.Panic, Memory.Allocate]:
+            counts: mutable darray[u64] = shared.clone()
+            return counts if steps.len == 0
+            counts[2:4] <- steps[0:2]
+            return counts if not any index, taken in steps.enumerate() where taken != steps[index % 2]
+            counts <- counts.extend(steps)
+            counts
+
+        # The steps and the Adam steps of so many networks from the one at FIRST on.
+        def steps_of(population: DenseNetwork, first: usize, count: usize) -> darray[u64] can[Abort.Panic, Memory.Allocate]:
+            each = DenseNetworks::each_taken(population.counts)
+            [each[2 * first + index] if each.len > 0 else population.counts[2 + index % 2] for index in 0..<2 * count]
+
+        # How many counts the networks of a population share.
+        def shared_length(counts: view[u64]) -> usize can[Abort.Panic]:
+            NetworkLayout::count(NetworkLayout::layers(counts))
+
+        # How many cells one network has, or none where the counts are not those of a network.
+        def size_of_one(counts: view[u64]) -> usize can[Abort.Panic]:
+            catch DenseNetworks::cells(counts[0:shared_length(counts)]):
+                size: size
+                error _: 0
+
+        def reported_as(reason: NetworkError) -> SharedError:
+            match reason:
+                NetworkError.Shape: SharedError.Shape
+                NetworkError.Setting: SharedError.Setting
+
+    private:
+        const Different: sview = "every process must have its share of one population, with networks of the same shape"
+
+        # This process's networks. A network is drawn even where the process has none, so that wrong sizes are refused on all.
+        def drawn(whole: u64, share: Shares::Share, batch: u64, inputs: u64, layers: view[LayerPlan], descent: Descent, seed: u64) -> OwnedNetwork error[NetworkError] can[Abort.Panic, Memory.Allocate]:
+            raise NetworkError.Shape if whole == 0
+            networks: mutable OwnedNetwork = try DenseNetworks::made_together(1 if share.count == 0 else share.count.usize(), batch, inputs, layers, descent, seed + share.first * layers.len.u64())
+            return run_of(DenseNetworks::views(&networks), 0, 0) if share.count == 0
+            move networks
+
+        # The network at PLACE, which the process of rank OWNER has, on every process.
+        def sent_by(own: PopulationShare, seat: BlockGroups::Seat, owner: u32, place: u64) -> OwnedNetwork error[SharedError] can[Abort.Panic, Memory.Allocate, Unsafe.PointerCast]:
+            # The owner may keep more moments than the others know of.
+            counts: mutable darray[u64] = own.networks.counts[0:shared_length(own.networks.counts)].clone()
+            if seat.rank == owner:
+                counts[2:4] <- steps_of(own.networks, (place - own.first).usize(), 1)[:]
+            try PopulationExchange::spread[u64](seat, owner, counts[:])
+            network: mutable OwnedNetwork = run_of(own.networks, (place - own.first).usize(), 1) if seat.rank == owner else DenseNetworks::holding(counts[:], size_of_one(counts[:]))
+            try PopulationExchange::spread[f32](seat, owner, network.cells[:])
+            move network
+
+        # How many networks a population has, and none where the arrays do not fit.
+        def counted(population: DenseNetwork) -> u64 can[Abort.Panic]:
+            return 0 if population.cells.len == 0
+            catch DenseNetworks::networks_together(population):
+                count: count.u64()
+                error _: 0
+
+        # Learn that every process has its share of one population.
+        def met(seat: BlockGroups::Seat, own: PopulationShare, seed: u64) -> void error[SharedError] can[Abort.Panic, Memory.Allocate, Unsafe.PointerCast]:
+            words: mutable darray[u64] = [own.whole, seed]
+            # Not the steps that the networks have taken, which may differ.
+            try PopulationExchange::agreed(seat, words.extend([count for index, count in own.networks.counts[0:shared_length(own.networks.counts)].enumerate() if index != 2 and index != 3])[:], Different)
+
+        # Room for the losses of this process's networks. One without networks must bring no lessons.
+        def room(own: PopulationShare, seat: BlockGroups::Seat, inputs: view[f32], targets: view[f32]) -> darray[f64] error[SharedError] can[Abort.Panic, Memory.Allocate, Unsafe.PointerCast]:
+            networks = count(own)
+            raise PopulationExchange::withdrawn(seat, own.whole, 1, SharedError.Shape) if networks.u64() != Shares::of(own.whole, seat.sockets.len.u32(), seat.rank).count or (networks == 0 and inputs.len + targets.len > 0)
+            [0.0 for _ in 0..<networks]

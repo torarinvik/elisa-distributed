@@ -15,7 +15,7 @@ news, so that nobody waits for it in vain.
 include "std:elisacore_fmt_float.elisa"
 include "blocks/block_training.elisa"
 include "interface/flag.elisa"
-include "./block_group.elisa"
+include "./block_errors.elisa"
 
 # What the other processes wait for this one to send next.
 enum Awaited:
@@ -168,16 +168,7 @@ module SharedTraining:
                 Halt.Withdrawn: SharedError.Cancelled
                 Halt.Diverged: SharedError.Diverged
                 Halt.Parted: SharedError.Parted
-                Halt.None:
-                    match reason:
-                        BlockError.Shape: SharedError.Shape
-                        BlockError.Setting: SharedError.Setting
-                        BlockError.Cancelled: SharedError.Cancelled
-                        BlockError.Diverged: SharedError.Diverged
-                        # No damped factor without an inverse has only finite numbers.
-                        BlockError.Unsolved: SharedError.Diverged
-                        BlockError.Device: SharedError.Device
-                        BlockError.Running: SharedError.Running
+                Halt.None: BlockGroups::error_of(reason)
 
     private:
         const NotANumber: u64 = 0x7ff8000000000000

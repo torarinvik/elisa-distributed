@@ -1,0 +1,16 @@
+"""What the errors of Elisa Learn's blocks are to the processes of a group."""
+include "blocks/block_learner.elisa"
+include "./block_group.elisa"
+
+extend BlockGroups:
+    public:
+        def error_of(reason: BlockError) -> SharedError:
+            match reason:
+                BlockError.Shape: SharedError.Shape
+                BlockError.Setting: SharedError.Setting
+                BlockError.Cancelled: SharedError.Cancelled
+                BlockError.Diverged: SharedError.Diverged
+                # No damped factor without an inverse has only finite numbers.
+                BlockError.Unsolved: SharedError.Diverged
+                BlockError.Device: SharedError.Device
+                BlockError.Running: SharedError.Running

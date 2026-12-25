@@ -354,6 +354,38 @@ with `AddingUp` and `Agreeing` of
 [`shared_networks.elisa`](tests/native/shared_networks.elisa) among the tests is
 a complete program, which the launcher starts.
 
+A population whose networks are shared out is a value too, a
+`SharedPopulation`. Each process has the networks that `Shares` gives it, and
+the whole is the population that one process makes from the same seed, bit by
+bit:
+
+```elisa
+seat = BlockGroups::seat_in(&group, message[:])
+own: mutable SharedPopulation = try SharedPopulations::made(seat, networks, batch, inputs, layers[:], descent, seed)
+try SharedPopulations::trained(SharedPopulations::views(&own), seat, network_rule, own_inputs, own_targets, losses)
+try SharedPopulations::save(SharedPopulations::views(&own), seat, PopulationFile.Checkpoint, path)
+```
+
+Every process brings the lessons of its own networks and hears the losses of
+all. The files in [`populations/`](src/native/populations) have the rest:
+
+| Call | What it does |
+| --- | --- |
+| `made`, `shared_out`, `loaded` | A population from a seed, from one that every process has whole, or from a file |
+| `trained`, `judged`, `fitted` | Learn from a chunk, measure without learning, or take the passes of a fit |
+| `network` | One network of the whole, on every process |
+| `save` | Write Elisa Learn's checkpoint of a population, or the JSON that Python reads |
+| `lent`, `given_back` | Hand this process's networks to a GPU, and take them back with what they learned |
+| `trained_on_device`, `judged_on_device` | The same as above on the GPU |
+| `trained_blocks_on_device`, `trained_sequences_on_device` | Learn over blocks, or from sequences with a rate each |
+
+A checkpoint opens in a group of any size, whatever size wrote it. Where there
+are more processes than networks, the last ranks have none: they make every call
+with no lessons and hear what the others hear. `loaded` goes by what a file
+holds and refuses the JSON, which programs in Elisa cannot read yet. A process
+that cannot do its part has its own error, and the others get
+`SharedError.Parted`.
+
 ## Train a ridge model without Python
 
 `build/ridge_train` trains a ridge model on several processes of one

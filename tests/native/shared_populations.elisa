@@ -1,0 +1,357 @@
+"""
+Processes that share a population of Elisa Learn's networks, from a program in
+Elisa alone. The launcher starts it as a group, with a folder that all of its
+runs use. Whatever the processes do together, one population on this process
+does alone, and every number must be the same, bit for bit. Each run opens the
+file that the one before it wrote, which had another number of processes. Where
+the arguments name a device and the folder of its backend, the networks learn
+there too.
+"""
+include "../../src/native/populations/population_learning.elisa"
+include "../../src/native/populations/population_files.elisa"
+include "../../src/native/populations/population_devices.elisa"
+include "std:elisacore_program.elisa"
+
+const Networks: usize = 5
+const Batch: usize = 4
+const Inputs: usize = 3
+const Hidden: usize = 7
+const Outputs: usize = 2
+const Steps: usize = 12
+const Passes: usize = 8
+const Seed: u64 = 11
+
+# Anything that a test runs into besides a wrong number.
+error Mishap:
+    Refused
+
+struct Frames:
+    inputs: darray[f32]
+    targets: darray[f32]
+
+def descent_of(number: usize) -> Descent:
+    match number:
+        1: Descent.Momentum(0.9, true)
+        2: Descent.Adam(0.8, 0.99, 0.00000001)
+        # A curvature goes with plain steps.
+        _: Descent.Plain
+
+def rule_of(number: usize) -> NetworkRule can[Abort.Panic]:
+    rows = DenseNetworks::rule_for_rows(0.02, descent_of(number))
+    NetworkRule{..rows, dt: 0.1, tau_m: 0.4, tau_r: 0.3}
+
+def layers() -> LayerPlan[2]:
+    [LayerPlan{outputs: Hidden.u64(), activation: Activation::Kind.HyperbolicTangent}, LayerPlan{outputs: Outputs.u64()}]
+
+# The lessons of the networks FIRST up to FIRST + COUNT, which no two networks share.
+def frames(first: u64, count: usize) -> Frames can[Memory.Allocate]:
+    Frames{
+        inputs: [sin(0.37 * place.f64() + 1.7 * (first.usize() + network).f64()).f32() for network in 0..<count for place in 0..<Steps * Batch * Inputs],
+        targets: [(0.5 * cos(0.23 * place.f64() + 0.9 * (first.usize() + network).f64())).f32() for network in 0..<count for place in 0..<Steps * Batch * Outputs]
+    }
+
+def same[Number](left: view[Number], right: view[Number]) -> bool can[Abort.Panic]:
+    left.len == right.len and all index, value in left.enumerate() where value == right[index]
+
+# One population that this process has whole.
+def alone(number: usize) -> OwnedNetwork error[Mishap] can[Memory.Allocate, Abort.Panic]:
+    plan = layers()
+    catch DenseNetworks::made_together(Networks, Batch.u64(), Inputs.u64(), plan[:], descent_of(number), Seed):
+        whole: move whole
+        error _: raise Mishap.Refused
+
+def shared(seat: BlockGroups::Seat, number: usize) -> SharedPopulation error[Mishap] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+    plan = layers()
+    catch SharedPopulations::made(seat, Networks.u64(), Batch.u64(), Inputs.u64(), plan[:], descent_of(number), Seed):
+        own: move own
+        error _: raise Mishap.Refused
+
+# Whether this process's networks are those of the whole that it should have, with the steps that they have taken.
+def agrees(own: PopulationShare, whole: DenseNetwork) -> bool can[Memory.Allocate, Abort.Panic]:
+    expected: mutable OwnedNetwork = SharedPopulations::run_of(whole, own.first.usize(), SharedPopulations::count(own))
+    same[f32](own.networks.cells, expected.cells[:]) and (own.networks.cells.len == 0 or same[u64](own.networks.counts, expected.counts[:]))
+
+# Learn alone and together, call by call, and compare every loss and then every number of the networks.
+def learns_alike(seat: BlockGroups::Seat, number: usize) -> bool error[Mishap] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+    whole: mutable OwnedNetwork = try alone(number)
+    own: mutable SharedPopulation = try shared(seat, number)
+    return false if not agrees(SharedPopulations::views(&own), DenseNetworks::views(&whole))
+    for _ in 0..<3 |own, whole|:
+        return false if not try step_alike(SharedPopulations::views(&own), DenseNetworks::views(&whole), seat, rule_of(number))
+    agrees(SharedPopulations::views(&own), DenseNetworks::views(&whole))
+
+def step_alike(own: PopulationShare, whole: DenseNetwork, seat: BlockGroups::Seat, rule: NetworkRule) -> bool error[Mishap] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+    expected: mutable f64[2 * Networks] = []
+    _ = |expected|
+        everything = frames(0, Networks)
+        catch DenseNetworks::train(whole, rule, everything.inputs[:], everything.targets[:], expected[0:Networks]):
+            _: pass
+            error _: raise Mishap.Refused
+        catch DenseNetworks::judge(whole, rule, NetworkTrial{}, everything.inputs[:], everything.targets[:], expected[Networks:]):
+            _: pass
+            error _: raise Mishap.Refused
+    found: mutable f64[2 * Networks] = []
+    _ = |found|
+        given = frames(own.first, SharedPopulations::count(own))
+        catch SharedPopulations::trained(own, seat, rule, given.inputs[:], given.targets[:], found[0:Networks]):
+            _: pass
+            error _: raise Mishap.Refused
+        catch SharedPopulations::judged(own, seat, rule, NetworkTrial{}, given.inputs[:], given.targets[:], found[Networks:]):
+            _: pass
+            error _: raise Mishap.Refused
+    same[f64](found[:], expected[:])
+
+struct Record:
+    losses: darray[f64]
+    validation: darray[f64]
+    seconds: darray[f64]
+    passes: darray[u64]
+
+def blank() -> Record can[Memory.Allocate]:
+    Record{losses: [0.0 for _ in 0..<Passes * Networks], validation: [0.0 for _ in 0..<Passes * Networks], seconds: [0.0 for _ in 0..<Passes], passes: [0 for _ in 0..<2]}
+
+def places_of(record: mutable Record&) -> NetworkFitting::FitRecord can[Abort.Panic]:
+    NetworkFitting::FitRecord{losses: record.losses[:], validation: record.validation[:], seconds: record.seconds[:], passes: record.passes[:]}
+
+# A fit whose rates grow until its patience runs out, which ends with the best pass.
+def fits_alike(seat: BlockGroups::Seat, number: usize) -> bool error[Mishap] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+    rates: darray[f64] = [0.01 * (1 << (2 * place)).f64() for place in 0..<Passes]
+    plan = NetworkFitting::FitPlan{rates: rates[:], chunk: 0, copies: 1, shuffled: true, hold: 1, seed: 5, below: false, rested: true, patience: 2, margin: 0.0, restored: true}
+    expected: mutable Record = blank()
+    whole: mutable OwnedNetwork = try alone(number)
+    _ = |expected, whole|
+        lessons = frames(0, Networks)
+        held_out = frames(40, Networks)
+        can Cancellation with Uncancelled():
+            can Companions with Alone():
+                catch NetworkFitting::fit(DenseNetworks::views(&whole), rule_of(number), plan, NetworkFitting::Lessons{inputs: lessons.inputs[:], targets: lessons.targets[:]}, NetworkFitting::Lessons{inputs: held_out.inputs[:], targets: held_out.targets[:]}, places_of(&expected)):
+                    _: pass
+                    error _: raise Mishap.Refused
+    found: mutable Record = blank()
+    own: mutable SharedPopulation = try shared(seat, number)
+    _ = |found, own|
+        lessons = frames(own.first, SharedPopulations::count(SharedPopulations::views(&own)))
+        held_out = frames(40 + own.first, SharedPopulations::count(SharedPopulations::views(&own)))
+        can Cancellation with Uncancelled():
+            catch SharedPopulations::fitted(SharedPopulations::views(&own), seat, rule_of(number), plan, NetworkFitting::Lessons{inputs: lessons.inputs[:], targets: lessons.targets[:]}, NetworkFitting::Lessons{inputs: held_out.inputs[:], targets: held_out.targets[:]}, places_of(&found)):
+                _: pass
+                error _: raise Mishap.Refused
+    return false if not same[u64](found.passes[:], expected.passes[:]) or not same[f64](found.losses[:], expected.losses[:]) or not same[f64](found.validation[:], expected.validation[:])
+    agrees(SharedPopulations::views(&own), DenseNetworks::views(&whole))
+
+def is_nth(network: OwnedNetwork, whole: DenseNetwork, place: usize) -> bool can[Memory.Allocate, Abort.Panic]:
+    expected: mutable OwnedNetwork = SharedPopulations::run_of(whole, place, 1)
+    same[f32](network.cells[:], expected.cells[:]) and same[u64](network.counts[:], expected.counts[:])
+
+def takes_out_one(seat: BlockGroups::Seat, own: PopulationShare, whole: DenseNetwork, place: usize) -> bool can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+    catch SharedPopulations::network(own, seat, place.u64()):
+        network: is_nth(network, whole, place)
+        error _: false
+
+# Every process gets every network, and hears of one that there is not.
+def takes_out(seat: BlockGroups::Seat) -> bool error[Mishap] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+    whole: mutable OwnedNetwork = try alone(1)
+    own: mutable SharedPopulation = try shared(seat, 1)
+    for place in 0..<Networks |own, whole|:
+        return false if not takes_out_one(seat, SharedPopulations::views(&own), DenseNetworks::views(&whole), place)
+    catch SharedPopulations::network(SharedPopulations::views(&own), seat, Networks.u64()):
+        _: false
+        error reason: reason == PopulationError.Absent
+
+# A process whose lessons do not fit knows why, and the others hear that one could not take part. Then all go on.
+def refuses_together(seat: BlockGroups::Seat) -> bool error[Mishap] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+    own: mutable SharedPopulation = try shared(seat, 0)
+    given = frames(own.first, SharedPopulations::count(SharedPopulations::views(&own)))
+    losses: mutable f64[Networks] = []
+    refused =
+        catch SharedPopulations::trained(SharedPopulations::views(&own), seat, rule_of(0), given.inputs[:], given.targets[0:0 if seat.rank == 0 else given.targets.count], losses[:]):
+            _: false
+            error reason: reason == (SharedError.Shape if seat.rank == 0 else SharedError.Parted)
+    refused and try learns_alike(seat, 0)
+
+# A population whose first network has learned for longer than the others.
+def uneven() -> OwnedNetwork error[Mishap] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+    whole: mutable OwnedNetwork = try alone(2)
+    ahead: mutable OwnedNetwork = SharedPopulations::run_of(DenseNetworks::views(&whole), 0, 1)
+    _ = |ahead|
+        losses: mutable f64[1] = []
+        given = frames(0, 1)
+        catch DenseNetworks::train(DenseNetworks::views(&ahead), rule_of(2), given.inputs[:], given.targets[:], losses[:]):
+            _: pass
+            error _: raise Mishap.Refused
+    others: mutable OwnedNetwork = SharedPopulations::run_of(DenseNetworks::views(&whole), 1, Networks - 1)
+    catch joined_from(DenseNetworks::views(&ahead), DenseNetworks::views(&others)):
+        population: move population
+        error _: raise Mishap.Refused
+
+def joined_from(first: DenseNetwork, others: DenseNetwork) -> OwnedNetwork error[NetworkError] can[Memory.Allocate, Abort.Panic]:
+    sources: darray[DenseNetwork] = [first if index == 0 else try DenseNetworks::nth(others, index - 1) for index in 0..<Networks]
+    try DenseNetworks::gathered(sources[:])
+
+# Whatever wrote the file, this group reads it, and what it writes is a file of Elisa Learn's. KEPT says that there is one already.
+def files_alike(seat: BlockGroups::Seat, path: cstr, text: cstr, kept: bool) -> bool error[Mishap] can[Unsafe.PointerCast, Memory{Allocate,Release}, Abort.Panic, Blocking.IO]:
+    whole: mutable OwnedNetwork = try uneven()
+    if kept:
+        return false if not reads(seat, path, DenseNetworks::views(&whole))
+    else:
+        return false if not refuses(seat, path, SharedError.Storage)
+    own: mutable SharedPopulation =
+        catch SharedPopulations::shared_out(seat, DenseNetworks::views(&whole)):
+            own: move own
+            error _: raise Mishap.Refused
+    return false if not saves(seat, SharedPopulations::views(&own), PopulationFile.Checkpoint, path) or not reads(seat, path, DenseNetworks::views(&whole))
+    return false if seat.rank == 0 and not is_of_learn(path, DenseNetworks::views(&whole))
+    # JSON is written, and refused by its contents until it can be read.
+    saves(seat, SharedPopulations::views(&own), PopulationFile.Text, text) and refuses(seat, text, SharedError.Format)
+
+def saves(seat: BlockGroups::Seat, own: PopulationShare, form: PopulationFile, path: cstr) -> bool can[Unsafe.PointerCast, Memory{Allocate,Release}, Abort.Panic, Blocking.IO]:
+    catch SharedPopulations::save(own, seat, form, path):
+        _: true
+        error _: false
+
+def reads(seat: BlockGroups::Seat, path: cstr, whole: DenseNetwork) -> bool can[Unsafe.PointerCast, Memory{Allocate,Release}, Abort.Panic, Blocking.IO]:
+    catch SharedPopulations::loaded(seat, path):
+        found:
+            own: mutable SharedPopulation = move found
+            own.whole == Networks.u64() and agrees(SharedPopulations::views(&own), whole)
+        error _: false
+
+# Whether the file is refused for this REASON.
+def refuses(seat: BlockGroups::Seat, path: cstr, reason: SharedError) -> bool can[Unsafe.PointerCast, Memory{Allocate,Release}, Abort.Panic, Blocking.IO]:
+    catch SharedPopulations::loaded(seat, path):
+        _: false
+        error found: found == reason
+
+def is_of_learn(path: cstr, whole: DenseNetwork) -> bool can[Unsafe.PointerCast, Memory{Allocate,Release}, Abort.Panic, Blocking.IO]:
+    catch NetworkCheckpoints::loaded(path):
+        found: same[f32](found.cells[:], whole.cells) and same[u64](found.counts[:], whole.counts)
+        error _: false
+
+# How the networks learn over blocks: the three descents, and then with a curvature of each kind.
+def block_rule_of(number: usize, sequence: usize) -> BlockRule can[Abort.Panic]:
+    plain = BlockRules::plain(4, 0.1)
+    return BlockRule{..plain, sequence: sequence} if number < 3
+    BlockRule{..plain, sequence: sequence, curvature: CurvatureRule{source: CurvatureSource.GaussNewton if number == 3 else CurvatureSource.EmpiricalFisher, damping: 0.1, floor: 0.01, decay: 0.95, bound: 0.005, probe_every: 2, invert_every: 1, block: 0, seed: 7, trust: false}}
+
+# The losses of all networks over steps, over blocks and over sequences, and without learning.
+struct DeviceLosses:
+    steps: darray[f64]
+    blocks: darray[f64]
+    sequences: darray[f64]
+    judged: darray[f64]
+
+const Turns: usize = 3
+
+def silent() -> DeviceLosses can[Memory.Allocate]:
+    DeviceLosses{steps: [0.0 for _ in 0..<Networks], blocks: [0.0 for _ in 0..<2 * Networks], sequences: [0.0 for _ in 0..<Turns * Networks], judged: [0.0 for _ in 0..<Networks]}
+
+# What becomes of the whole population on one GPU, and what every network loses on the way.
+def alone_there(whole: OwnedNetwork, device: uintptr, number: usize, losses: mutable DeviceLosses&) -> OwnedNetwork error[Mishap] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic]:
+    networks =
+        catch NetworkHandles::held(move whole):
+            number: number
+            error _: raise Mishap.Refused
+    catch learned_on_copy(networks, device, number, losses):
+        _: pass
+        error _: raise Mishap.Refused
+    catch NetworkHandles::taken(networks):
+        networks: move networks
+        error _: raise Mishap.Refused
+
+def learned_on_copy(networks: u64, device: uintptr, number: usize, losses: mutable DeviceLosses&) -> void error[BlockError, NetworkHandleError] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic]:
+    message: mutable u8[256] = []
+    copy = try DeviceNetworks::lent(networks, device, message[:])
+    defer block:
+        DeviceNetworks::released(copy)
+    try learned_there(DeviceNetworks::lying_at(copy), number, losses, message[:])
+    _ = try DeviceNetworks::up_to_date(networks, message[:])
+
+def learned_there(held: mutable DeviceNetwork&, number: usize, losses: mutable DeviceLosses&, message: mutable view[u8]) -> void error[BlockError] can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+    given = frames(0, Networks)
+    found: mutable f32[Networks] = []
+    _ = |held, found|
+        chunk = DeviceChunk{frames: ChunkFrames.Here(given.inputs[:], given.targets[:]), supervised: true, recording: DenseNetworks::Recording.Nothing, pace: Pace.Fastest}
+        try DeviceNetworks::ran(held, rule_of(number), &chunk, found[:], message)
+    losses.steps[:] <- [loss.f64() for loss in found]
+    try DeviceNetworks::judge(held, rule_of(number), NetworkTrial{}, given.inputs[:], given.targets[:], losses.judged[:], message)
+    lessons = BlockLessons{rates: BlockRates[0:2], inputs: given.inputs[:], targets: given.targets[:]}
+    can Cancellation with Uncancelled():
+        can BlockPauses with Unwatched():
+            try DeviceNetworks::trained(held, rule_of(number), block_rule_of(number, 0), lessons, losses.blocks[:], message)
+            try DeviceNetworks::trained_each(held, rule_of(number), block_rule_of(number, Steps / Turns), BlockLessons{..lessons, rates: BlockRates[:]}, losses.sequences[:], message)
+
+const BlockRates: f64[Turns] = [0.02, 0.01, 0.005]
+
+def together_there(there: DevicePopulation, seat: BlockGroups::Seat, number: usize, losses: mutable DeviceLosses&) -> void error[SharedError] can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+    given = frames(there.first, Shares::of(there.whole, seat.sockets.len.u32(), seat.rank).count.usize())
+    try SharedPopulations::trained_on_device(there, seat, rule_of(number), given.inputs[:], given.targets[:], losses.steps[:])
+    try SharedPopulations::judged_on_device(there, seat, rule_of(number), NetworkTrial{}, given.inputs[:], given.targets[:], losses.judged[:])
+    lessons = BlockLessons{rates: BlockRates[0:2], inputs: given.inputs[:], targets: given.targets[:]}
+    can Cancellation with Uncancelled():
+        can BlockPauses with Unwatched():
+            try SharedPopulations::trained_blocks_on_device(there, seat, rule_of(number), block_rule_of(number, 0), lessons, losses.blocks[:])
+            try SharedPopulations::trained_sequences_on_device(there, seat, rule_of(number), block_rule_of(number, Steps / Turns), BlockLessons{..lessons, rates: BlockRates[:]}, losses.sequences[:])
+
+# Learn on the GPU, together and alone, in one of the five ways, and compare every loss and number.
+def learns_alike_there(seat: BlockGroups::Seat, device: uintptr, number: usize) -> bool error[Mishap] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic]:
+    expected: mutable DeviceLosses = silent()
+    whole: mutable OwnedNetwork = try alone_there(try alone(number), device, number, &expected)
+    found: mutable DeviceLosses = silent()
+    own: mutable SharedPopulation = try shared_there(try shared(seat, number), seat, device, number, &found)
+    return false if not same[f64](found.steps[:], expected.steps[:]) or not same[f64](found.blocks[:], expected.blocks[:]) or not same[f64](found.sequences[:], expected.sequences[:]) or not same[f64](found.judged[:], expected.judged[:])
+    agrees(SharedPopulations::views(&own), DenseNetworks::views(&whole))
+
+def shared_there(own: SharedPopulation, seat: BlockGroups::Seat, device: uintptr, number: usize, losses: mutable DeviceLosses&) -> SharedPopulation error[Mishap] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic]:
+    there =
+        catch SharedPopulations::lent(move own, seat, device):
+            there: there
+            error _: raise Mishap.Refused
+    catch together_there(there, seat, number, losses):
+        _: pass
+        error _: raise Mishap.Refused
+    catch SharedPopulations::given_back(there, seat.message):
+        learned: move learned
+        error _: raise Mishap.Refused
+
+def on_device(seat: BlockGroups::Seat, name: cstr, folder: cstr) -> i32 error[Mishap] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic, Blocking.IO, SharedLibrary.Load]:
+    device =
+        chosen =
+            catch DeviceNames::chosen(sview(name, 0, -1)):
+                choice: choice
+                error _: raise Mishap.Refused
+        catch GpuLibrary::open(chosen, folder, seat.message):
+            handle: handle
+            error _: raise Mishap.Refused
+    defer block:
+        GpuLibrary::close(device)
+    for number in 0..<5:
+        return 11 + number.i32() if not try learns_alike_there(seat, device, number)
+    0
+
+# The number of the first test that fails, or zero.
+def failing(seat: BlockGroups::Seat, arguments: view[cstr]) -> i32 error[Mishap] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic, Blocking.IO, SharedLibrary.Load]:
+    for number in 0..<3:
+        return 1 + number.i32() if not try learns_alike(seat, number)
+        return 4 + number.i32() if not try fits_alike(seat, number)
+    return 7 if not try takes_out(seat)
+    return 8 if not try refuses_together(seat)
+    return 9 if not try files_alike(seat, arguments[1], arguments[2], arguments[3][0] == 'k'.u8())
+    return try on_device(seat, arguments[4], arguments[5]) if arguments.len > 5
+    0
+
+def tested(arguments: view[cstr]) -> i32 error[Mishap] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic, Blocking.IO, SharedLibrary.Load, Thread.Sleep]:
+    message: mutable u8[512] = []
+    group: mutable JoinedGroup[Held] =
+        catch JoinedGroups::from_environment(20, message[:]):
+            group: move group
+            error _: raise Mishap.Refused
+    defer block:
+        JoinedGroups::leave(move group)
+    try failing(BlockGroups::seat_in(&group, message[:]), arguments)
+
+def main(argc: i64, argv: mutable void&) -> i32 can[Unsafe, Memory{Allocate,Release}, Abort.Panic, Blocking.IO, SharedLibrary.Load, Thread.Sleep]:
+    arguments: darray[cstr] = Program::arguments(argc, argv)
+    return 31 if arguments.count < 4
+    catch tested(arguments[:]):
+        status: status
+        error _: 30

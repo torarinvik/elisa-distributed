@@ -1,0 +1,167 @@
+"""
+Saving a population that is shared out among processes, and loading one. The
+file is the one that Elisa Learn writes for a population in one process, so any
+number of processes opens it, whoever wrote it. Rank 0 alone reads and writes
+it, and holds the whole population in memory meanwhile. The others never hold
+more than their own networks and one other process's.
+"""
+include "networks/network_checkpoint.elisa"
+include "networks/network_text.elisa"
+include "./shared_populations.elisa"
+
+# The two forms in which Elisa Learn keeps a population.
+const enum PopulationFile of u32:
+    # Counts and cells, bit for bit.
+    Checkpoint = 0
+    # JSON, which Python reads. `loaded` does not read it yet.
+    Text = 1
+
+# How rank 0 found a file.
+const enum FileState of u64:
+    Whole = 0
+    Unreadable = 1
+    Strange = 2
+    Text = 3
+
+extend SharedPopulations:
+    private:
+        # What rank 0 read, whose networks have no counts unless the file is whole.
+        struct ReadFile:
+            networks: mutable OwnedNetwork
+            state: FileState
+
+        # What the networks of a file share, and the steps that each has taken.
+        struct Announced:
+            shared: darray[u64]
+            steps: darray[u64]
+
+        def unread(state: FileState) -> ReadFile can[Abort.Panic, Memory.Allocate]:
+            none: darray[u64] = []
+            ReadFile{networks: DenseNetworks::holding(none[:], 0), state: state}
+
+        def state_for(reason: CheckpointError) -> FileState:
+            match reason:
+                CheckpointError.Storage: FileState.Unreadable
+                CheckpointError.Format: FileState.Strange
+
+        # Whether the first thing in the file is a brace.
+        def begins_as_text(path: cstr) -> bool error[CheckpointError] can[Abort.Panic, Memory{Allocate,Release}, Blocking.IO, Unsafe.PointerCast]:
+            bytes = try CheckpointFiles::read(path)
+            first = while place < bytes.count and bytes[place] <= 32 |place: mutable usize = 0| -> place:
+                place <- place + 1
+            first < bytes.count and bytes[first] == '{'.u8()
+
+        # Whether the file at PATH seems to be a checkpoint, by how it begins.
+        def form_of(path: cstr) -> FileState can[Abort.Panic, Memory{Allocate,Release}, Blocking.IO, Unsafe.PointerCast]:
+            catch begins_as_text(path):
+                text: FileState.Text if text else FileState.Whole
+                error reason: state_for(reason)
+
+        def read_file(path: cstr) -> ReadFile can[Abort.Panic, Memory{Allocate,Release}, Blocking.IO, Unsafe.PointerCast]:
+            _ =
+                state = form_of(path)
+                return unread(state) if state != FileState.Whole
+            catch NetworkCheckpoints::loaded(path):
+                networks: ReadFile{networks: move networks, state: FileState.Whole}
+                error reason: unread(state_for(reason))
+
+        # Tell every process how rank 0 found the file and what networks it has.
+        def announced(read: DenseNetwork, state: FileState, seat: BlockGroups::Seat) -> Announced error[SharedError] can[Abort.Panic, Memory.Allocate, Unsafe.PointerCast]:
+            sizes: mutable u64[3] = [state.u64(), 0, 0]
+            if seat.rank == 0 and state == FileState.Whole:
+                sizes[1] <- shared_length(read.counts).u64()
+                sizes[2] <- counted(read)
+            try PopulationExchange::spread[u64](seat, 0, sizes[:])
+            match sizes[0].FileState():
+                FileState.Whole: pass
+                FileState.Unreadable: raise PopulationExchange::told_why(seat, SharedError.Storage, "rank 0 could not read the population's file")
+                FileState.Strange: raise PopulationExchange::told_why(seat, SharedError.Format, "the file is no checkpoint of a population, or is damaged")
+                FileState.Text: raise PopulationExchange::told_why(seat, SharedError.Format, "the file holds a population as JSON, which only Python reads so far: save it as a checkpoint")
+            shared: mutable darray[u64] = read.counts[0:sizes[1].usize()].clone() if seat.rank == 0 else [0 for _ in 0..<sizes[1].usize()]
+            steps: mutable darray[u64] = steps_of(read, 0, sizes[2].usize()) if seat.rank == 0 else [0 for _ in 0..<(2 * sizes[2]).usize()]
+            try PopulationExchange::spread[u64](seat, 0, shared[:])
+            try PopulationExchange::spread[u64](seat, 0, steps[:])
+            Announced{shared: shared, steps: steps}
+
+        # Send every process the cells of its networks, one process after another.
+        def handed_out(read: mutable view[f32], own: mutable view[f32], seat: BlockGroups::Seat, whole: u64, size: usize) -> void error[SharedError] can[Abort.Panic, Memory.Allocate, Unsafe.PointerCast]:
+            size_of_group = seat.sockets.len.u32()
+            # Rank 0 has the most networks of all.
+            passing: mutable darray[f32] = [0.0.f32() for _ in 0..<(0 if seat.rank == 0 else Shares::of(whole, size_of_group, 0).count.usize() * size)]
+            for rank in 0..<size_of_group |own, passing|:
+                share = Shares::of(whole, size_of_group, rank)
+                if rank == 0:
+                    if seat.rank == 0:
+                        own[:] <- read[0:own.len]
+                elif seat.rank == 0:
+                    try PopulationExchange::spread[f32](seat, 0, read[share.first.usize() * size:(share.first + share.count).usize() * size])
+                else:
+                    try PopulationExchange::spread[f32](seat, 0, own if rank == seat.rank else passing[0:share.count.usize() * size])
+
+        # The counts of all networks together, once those of every process fit each other.
+        def counts_of_all(own: PopulationShare, seat: BlockGroups::Seat) -> darray[u64] error[SharedError] can[Abort.Panic, Memory.Allocate, Unsafe.PointerCast]:
+            shared = own.networks.counts[0:shared_length(own.networks.counts)]
+            moments = BlockGroups::gathered(seat, shared[4:5])
+            raise SharedError.Parted if moments.count == 0
+            raise PopulationExchange::told_why(seat, SharedError.Shape, "the processes' networks keep different moments of their gradients") if any rank, kept in moments.enumerate() where kept != moments[0] and Shares::of(own.whole, seat.sockets.len.u32(), rank.u32()).count > 0
+            steps =
+                sent: mutable darray[u64] = steps_of(own.networks, 0, count(own))
+                all_steps: mutable darray[u64] = [0 for _ in 0..<(2 * own.whole).usize()]
+                lengths = lengths_of(own, seat, 16)
+                raise SharedError.Parted if Group::all_gather(seat.rank, seat.sockets, seat.timeout, PopulationExchange::bytes_of[u64](sent[:]), PopulationExchange::bytes_of[u64](all_steps[:]), lengths[:], seat.message) == 0
+                all_steps
+            steps_joined(shared, steps[:])
+
+        # How many bytes each process sends that takes so many for a network.
+        def lengths_of(own: PopulationShare, seat: BlockGroups::Seat, each: u64) -> darray[u64] can[Memory.Allocate]:
+            [each * Shares::of(own.whole, seat.sockets.len.u32(), rank.u32()).count for rank in 0..<seat.sockets.len]
+
+        # The whole population on rank 0, and its counts alone on the others.
+        def collected(own: PopulationShare, seat: BlockGroups::Seat) -> OwnedNetwork error[SharedError] can[Abort.Panic, Memory.Allocate, Unsafe.PointerCast]:
+            whole: mutable OwnedNetwork =
+                counts = try counts_of_all(own, seat)
+                DenseNetworks::holding(counts[:], own.whole.usize() * size_of_one(own.networks.counts) if seat.rank == 0 else 0)
+            _ = |whole|
+                lengths = lengths_of(own, seat, 4 * size_of_one(own.networks.counts).u64())
+                raise SharedError.Parted if Group::gather(seat.rank, seat.sockets, seat.timeout, PopulationExchange::bytes_of[f32](own.networks.cells), PopulationExchange::bytes_of[f32](whole.cells[:]), lengths[:], seat.message) == 0
+            move whole
+
+        def written(whole: DenseNetwork, form: PopulationFile, path: cstr) -> void error[CheckpointError] can[Abort.Panic, Memory{Allocate,Release}, Blocking.IO, Unsafe.PointerCast]:
+            match form:
+                PopulationFile.Checkpoint: try NetworkCheckpoints::save(whole, path)
+                PopulationFile.Text: try NetworkText::save(whole, true, path)
+
+        # How writing the file went, on rank 0.
+        def stored(own: PopulationShare, seat: BlockGroups::Seat, form: PopulationFile, path: cstr) -> FileState error[SharedError] can[Abort.Panic, Memory{Allocate,Release}, Blocking.IO, Unsafe.PointerCast]:
+            whole: mutable OwnedNetwork = try collected(own, seat)
+            return FileState.Whole if seat.rank != 0
+            catch written(DenseNetworks::views(&whole), form, path):
+                _: FileState.Whole
+                error reason: state_for(reason)
+
+        # This process's networks of those that rank 0 READ.
+        def shared_from(read: DenseNetwork, seat: BlockGroups::Seat, found: Announced) -> SharedPopulation error[SharedError] can[Abort.Panic, Memory.Allocate, Unsafe.PointerCast]:
+            share = Shares::of((found.steps.count / 2).u64(), seat.sockets.len.u32(), seat.rank)
+            networks: mutable OwnedNetwork =
+                counts = steps_joined(found.shared[:], found.steps[(2 * share.first).usize():(2 * (share.first + share.count)).usize()])
+                DenseNetworks::holding(counts[:], share.count.usize() * size_of_one(found.shared[:]))
+            try handed_out(read.cells, networks.cells[:], seat, (found.steps.count / 2).u64(), size_of_one(found.shared[:]))
+            SharedPopulation{networks: move networks, first: share.first, whole: (found.steps.count / 2).u64()}
+
+    public:
+        # Write all networks to PATH, replacing a file there in one step. Every process returns once it is written.
+        def save(own: PopulationShare, seat: BlockGroups::Seat, form: PopulationFile, path: cstr) -> void error[SharedError] can[Abort.Panic, Memory{Allocate,Release}, Blocking.IO, Unsafe.PointerCast]:
+            answers: mutable u64[1] = [(try stored(own, seat, form, path)).u64()]
+            try PopulationExchange::spread[u64](seat, 0, answers[:])
+            match answers[0].FileState():
+                FileState.Whole: pass
+                FileState.Unreadable: raise PopulationExchange::told_why(seat, SharedError.Storage, "rank 0 could not write the population's file")
+                _: raise PopulationExchange::told_why(seat, SharedError.Format, "the networks cannot be saved, since some of their numbers are not finite")
+
+        # The networks that this process has of the population in the file at PATH, which rank 0 alone needs to see. What the
+        # file holds decides how it is read, not its name.
+        def loaded(seat: BlockGroups::Seat, path: cstr) -> SharedPopulation error[SharedError] can[Abort.Panic, Memory{Allocate,Release}, Blocking.IO, Unsafe.PointerCast]:
+            requires seat.rank.usize() < seat.sockets.len
+            read: mutable ReadFile = read_file(path) if seat.rank == 0 else unread(FileState.Whole)
+            found = try announced(DenseNetworks::views(&read.networks), read.state, seat)
+            try shared_from(DenseNetworks::views(&read.networks), seat, found)

@@ -69,7 +69,7 @@ module SharedNetworks:
             _ = |losses|
                 catch DeviceNetworks::judge(held, rule, trial, inputs, targets, losses[:], message):
                     _: pass
-                    error reason: raise withdrawn(seat, SharedTraining::error_of(Halt.None, reason))
+                    error reason: raise withdrawn(seat, BlockGroups::error_of(reason))
             try mean_of(seat, losses[0], DeviceNetworks::counts(held)[0])
 
     private:

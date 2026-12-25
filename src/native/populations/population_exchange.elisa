@@ -1,0 +1,79 @@
+"""What the processes of a group tell each other about networks that are shared out among them."""
+include "../blocks/block_group.elisa"
+include "networks/owned_network.elisa"
+
+module PopulationExchange:
+    public:
+        """
+        Every network's values, in the order of the whole population: ROWS times one for
+        each of WHOLE networks. OWN has those of this process's networks, row after row,
+        and is null where it found none, so that the others hear of that instead of
+        waiting.
+        """
+        def reported(seat: BlockGroups::Seat, whole: u64, rows: usize, own: view[f64]?, values: mutable view[f64]) -> void error[SharedError] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            requires seat.rank.usize() < seat.sockets.len and values.len.u64() == rows.u64() * whole
+            words = try told(seat, whole, rows, own)
+            for rank in 0..<seat.sockets.len |values, start: usize = 0|:
+                share = Shares::of(whole, seat.sockets.len.u32(), rank.u32())
+                raise refused(seat, Another) if words[start] != 0
+                for row in 0..<rows |values|:
+                    first = row * whole.usize() + share.first.usize()
+                    values[first:first + share.count.usize()] <- [f64_from_bits(word) for word in words[start + 1 + row * share.count.usize():start + 1 + (row + 1) * share.count.usize()]]
+                start <- start + 1 + rows * share.count.usize()
+
+        # Tell the others that this process could not do its part, for REASON.
+        def withdrawn(seat: BlockGroups::Seat, whole: u64, rows: usize, reason: SharedError) -> SharedError can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            catch told(seat, whole, rows, null):
+                _: reason
+                error _: reason
+
+        # Raise on every process unless all were given the same WORDS. TEXT says what differs.
+        def agreed(seat: BlockGroups::Seat, words: view[u64], text: sview) -> void error[SharedError] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            told =
+                digest = BlockGroups::digest_of(words)
+                sent: u64[Agreement] = [0, CheckpointFiles::word(digest[:], 0), CheckpointFiles::word(digest[:], 8), CheckpointFiles::word(digest[:], 16), CheckpointFiles::word(digest[:], 24)]
+                BlockGroups::gathered(seat, sent[:])
+            raise SharedError.Parted if told.count == 0
+            raise refused(seat, Another) if any index in 0..<seat.sockets.len where told[index * Agreement] != 0
+            raise refused(seat, text) if any index, word in told.enumerate() where index % Agreement > 0 and word != told[index % Agreement]
+
+        # Tell the others, who wait in `agreed`, that this process cannot, for REASON.
+        def absent(seat: BlockGroups::Seat, reason: SharedError) -> SharedError can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            _ =
+                sent: u64[Agreement] = [1, 0, 0, 0, 0]
+                _ = BlockGroups::gathered(seat, sent[:])
+            reason
+
+        # Give every process the numbers that the process of ROOT has.
+        def spread[Element](seat: BlockGroups::Seat, root: u32, values: mutable view[Element]) -> void error[SharedError] can[Unsafe.PointerCast]:
+            return if values.len == 0
+            raise SharedError.Parted if Group::broadcast(seat.rank, seat.sockets, root, bytes_of[Element](values), seat.message) == 0
+
+        # The memory of VALUES as bytes, for the transport to send and to fill.
+        def bytes_of[Element](values: mutable view[Element]) -> mutable view[u8] can[Unsafe.PointerCast]:
+            view_from_parts[u8](Memory::start_of[Element](values).cast[mutable void&], Memory::bytes_of[Element](values))
+
+        # REASON, once the message says TEXT.
+        def told_why(seat: BlockGroups::Seat, reason: SharedError, text: sview) -> SharedError:
+            _ = Messages::refusal(seat.message, text)
+            reason
+
+        def refused(seat: BlockGroups::Seat, text: sview) -> SharedError:
+            told_why(seat, SharedError.Parted, text)
+
+    private:
+        const Another: sview = "another process could not take its part with its networks"
+        # The verdict and the four words of a digest.
+        const Agreement: usize = 5
+
+        # A verdict from every process and, after it, its values as they were sent.
+        def told(seat: BlockGroups::Seat, whole: u64, rows: usize, own: view[f64]?) -> darray[u64] error[SharedError] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            lengths: darray[u64] = [8 * (1 + rows.u64() * Shares::of(whole, seat.sockets.len.u32(), rank.u32()).count) for rank in 0..<seat.sockets.len]
+            sent: mutable darray[u64] = [0 for _ in 0..<(lengths[seat.rank.usize()] / 8).usize()]
+            if own is values and values.len + 1 == sent.count:
+                sent[1:] <- [f64_to_bits(value) for value in values]
+            else:
+                sent[0] <- 1
+            words: mutable darray[u64] = [0 for _ in 0..<((total + length for length in lengths with total: u64 = 0) / 8).usize()]
+            raise SharedError.Parted if Group::all_gather(seat.rank, seat.sockets, seat.timeout, bytes_of[u64](sent[:]), bytes_of[u64](words[:]), lengths[:], seat.message) == 0
+            words

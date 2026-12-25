@@ -8,6 +8,8 @@ A process that cannot go on says so in place of its losses, and the others
 then end their fits too. What a process sends is a verdict and then, first of
 all, its number of networks and a digest of the plan, and after each pass one
 loss for each network. All of it travels as 64-bit words, the lowest byte first.
+A process without networks hears the losses of the others, and so knows when the
+fit ends.
 """
 
 module PopulationFit:
@@ -53,7 +55,7 @@ module PopulationFit:
             worst[0] <- verdict
             refused(place, "another process withdrew from the fit" if verdict == Withdrawn else "another process could not take its part in the fit")
 
-        # Note how many networks each process has. False unless all of them bring networks and the same plan.
+        # Note how many networks each process has. False unless there are any and all processes bring the same plan.
         def introduced(place: Place, verdict: u64, own: u64, digest: view[u64], shares: mutable view[u64], worst: mutable view[u64]) -> bool can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
             words =
                 sent: u64[Introduction] = [verdict, own, digest[0], digest[1], digest[2], digest[3]]
@@ -63,7 +65,11 @@ module PopulationFit:
             return false if not going_on(place, (words[index * Introduction] if words[index * Introduction] > found else found for index in 0..<place.sockets.len with found: u64 = Fine), worst)
             return refused(place, "the processes were given different plans for the fit") if any index, word in words.enumerate() where index % Introduction >= 2 and word != digest[index % Introduction - 2]
             shares[:] <- [words[index * Introduction + 1] for index in 0..<shares.len]
-            all share in shares where share > 0
+            everywhere(shares) > 0 or refused(place, "there are no networks to fit")
+
+        # How many networks all processes have, which is none before `introduced`.
+        def everywhere(shares: view[u64]) -> usize:
+            (total + share.usize() for share in shares with total: usize = 0)
 
         # Fill in every process's losses from the words they sent. False unless each of them has some.
         def noted(place: Place, words: view[u64], shares: view[u64], worst: mutable view[u64], losses: mutable view[f64]) -> bool can[Abort.Panic]:
@@ -88,7 +94,7 @@ module PopulationFit:
             def everyone(own: usize) -> usize:
                 can Memory.Allocate, Abort.Panic, Unsafe.PointerCast:
                     return 0 if not introduced(place, Fine, own.u64(), digest, shares, worst)
-                (total + share.usize() for share in shares with total: usize = 0)
+                everywhere(shares)
 
             def assembled(own: view[f64], losses: mutable view[f64]) -> bool:
                 can Memory.Allocate, Abort.Panic, Unsafe.PointerCast:
@@ -117,24 +123,59 @@ module PopulationFit:
 
         # Tell the others, who wait for this process's losses or its introduction, that there will be none.
         def withdrawn(place: Place, verdict: u64, digest: view[u64], shares: mutable view[u64], worst: mutable view[u64]) -> void can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
-            if shares[place.rank.usize()] == 0:
+            if everywhere(shares) == 0:
                 _ = introduced(place, verdict, 0, digest, shares, worst)
             else:
                 none: darray[f64] = [0.0 for _ in 0..<shares[place.rank.usize()].usize()]
-                losses: mutable darray[f64] = [0.0 for _ in 0..<(total + share.usize() for share in shares with total: usize = 0)]
+                losses: mutable darray[f64] = [0.0 for _ in 0..<everywhere(shares)]
                 _ = reported(place, verdict, none[:], shares, worst, losses[:])
 
+        # Hear the losses of a pass, which this process has no part in.
+        def heard(losses: mutable view[f64]) -> void error[FitError] can[Memory.Allocate, Abort.Panic, Companions]:
+            none: darray[f64] = []
+            raise FitError.Parted if not Companions.assembled(none[:], losses)
+
+        # The fit of a process without networks. It takes the course that the losses of the others give it, as they do.
+        def followed(plan: NetworkFitting::FitPlan, record: NetworkFitting::FitRecord) -> void error[FitError] can[Memory.Allocate, Abort.Panic, Cancellation, Companions]:
+            _ =
+                networks = Companions.everyone(0)
+                raise FitError.Parted if networks == 0
+                raise FitError.Shape if not FitCourse::plan_valid(plan, record, 0, networks, plan.hold, record.validation.len > 0)
+            record.passes[:] <- [0 for _ in record.passes]
+            for pass_number in 0..<plan.rates.len |record|:
+                break if FitCourse::exhausted(plan, record)
+                raise FitError.Cancelled if Cancellation.requested()
+                record.seconds[pass_number] <-
+                    started = monotonic_microseconds() can Time.Read
+                    try listened(plan, record, pass_number)
+                    ((monotonic_microseconds() can Time.Read) - started).f64() / 1000000.0
+                _ = FitCourse::judged(plan, record, record.validation[0:0], pass_number)
+
+        # Hear all that the others tell of a pass.
+        def listened(plan: NetworkFitting::FitPlan, record: NetworkFitting::FitRecord, pass_number: usize) -> void error[FitError] can[Memory.Allocate, Abort.Panic, Companions]:
+            try heard(FitCourse::pass_of(record.losses, plan.rates.len, pass_number))
+            record.passes[0] <- pass_number.u64() + 1
+            raise FitError.Diverged if any loss in FitCourse::pass_of(record.losses, plan.rates.len, pass_number) where not FitCourse::finite(loss)
+            if record.validation.len > 0:
+                try heard(FitCourse::pass_of(record.validation, plan.rates.len, pass_number))
+
+        def taken(network: DenseNetwork, rule: NetworkRule, plan: NetworkFitting::FitPlan, lessons: NetworkFitting::Lessons, held_out: NetworkFitting::Lessons, record: NetworkFitting::FitRecord) -> void error[FitError] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast, Cancellation, Companions]:
+            return try NetworkFitting::fit(network, rule, plan, lessons, held_out, record) if network.cells.len > 0
+            raise FitError.Shape if lessons.inputs.len + lessons.targets.len + held_out.inputs.len + held_out.targets.len > 0
+            try followed(plan, record)
+
     public:
-        # `NetworkFitting::fit` over the networks of all processes. RECORD has room for all of their losses.
+        # `NetworkFitting::fit` over the networks of all processes. RECORD has room for all of their losses. A process may have no
+        # networks, and then has no lessons: its NETWORK has the counts of the others' and no cells.
         # Every process makes this call at the same time, with the same plan.
         def fit(place: Place, network: DenseNetwork, rule: NetworkRule, plan: NetworkFitting::FitPlan, lessons: NetworkFitting::Lessons, held_out: NetworkFitting::Lessons, record: NetworkFitting::FitRecord) -> void error[FitError] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast, Cancellation]:
             digest =
                 shape = shape_of(network)
-                digest_of(shape[:], plan, held_out.inputs.len > 0)
+                digest_of(shape[:], plan, record.validation.len > 0)
             shares: mutable darray[u64] = [0 for _ in place.sockets]
             worst: mutable u64[1] = [Fine]
             can Companions with Processes(place, digest[:], shares[:], worst[:]):
-                catch NetworkFitting::fit(network, rule, plan, lessons, held_out, record):
+                catch taken(network, rule, plan, lessons, held_out, record):
                     _:
                         pass
                     error reason:

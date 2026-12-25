@@ -124,14 +124,17 @@ build/process_checks: tests/native/process_checks.c tests/native/arguments.h tes
 	$(CC) -Wall -Wextra -Werror -O2 -Ibuild -o "$@" "$<" -lpthread
 
 # `make test-native PYTHON=` runs what needs no Python: a C group, and a trainer whose results agree with themselves.
-test-native: native ridge-library population blocks build/ridge_consumer build/group_consumer build/population_consumer build/blocks_consumer build/shared_networks build/process_checks
+test-native: native ridge-library population blocks build/ridge_consumer build/group_consumer build/population_consumer build/blocks_consumer build/shared_networks build/shared_populations build/process_checks
 	./build/group_consumer
 	./build/ridge_consumer
 	./build/population_consumer
 	./build/blocks_consumer "$(CORE)/src/elisa_learn"
 	for processes in 1 2 4; do "$(LAUNCHER)" --processes $$processes build/shared_networks $(SHARED_ON) || exit 1; done
+	# Each run reads the population that the one before it wrote. There are fewer networks than the most processes.
+	rm -f build/population.checkpoint && kept=new && for processes in 4 8 2 1 3; do \
+		"$(LAUNCHER)" --processes $$processes build/shared_populations build/population.checkpoint build/population.json $$kept $(SHARED_ON) || exit 1; kept=kept; done
 	./build/process_checks "$(LAUNCHER)" build/ridge_train "$(RIDGE_LIBRARY)"
-	for file in build/ridge_train build/ridge_consumer $(RIDGE_LIBRARY) build/group_consumer build/population_consumer build/blocks_consumer build/shared_networks $(POPULATION) $(BLOCKS) $(LAUNCHER); do \
+	for file in build/ridge_train build/ridge_consumer $(RIDGE_LIBRARY) build/group_consumer build/population_consumer build/blocks_consumer build/shared_networks build/shared_populations $(POPULATION) $(BLOCKS) $(LAUNCHER); do \
 		$(LINKED) "$$file" > build/linked || exit 1; \
 		if grep -i 'libpython\|Python\.framework' build/linked; then echo "$$file needs Python" >&2; exit 1; fi; \
 	done
@@ -221,8 +224,10 @@ build/elisa_blocks.h: src/native/blocks/blocks.elisa $(BLOCK_SOURCES) $(COMPILER
 	mkdir -p build
 	"$(ELISAC)" -I "$(CORE)/src" -emit header -o "$@" "$<"
 
-# Processes that train one of Elisa Learn's networks, from a program in Elisa alone.
-build/shared_networks: tests/native/shared_networks.elisa $(BLOCK_SOURCES) $(COMPILER_STAMP)
+# Processes that train one of Elisa Learn's networks, or share a population of them, from programs in Elisa alone.
+build/shared_networks: $(BLOCK_SOURCES)
+build/shared_populations: $(wildcard src/native/populations/*.elisa) src/native/fitting/population_fit.elisa $(BLOCK_SOURCES)
+build/shared_networks build/shared_populations: build/%: tests/native/%.elisa $(COMPILER_STAMP)
 	mkdir -p build
 	"$(ELISAC)" -I "$(CORE)/src" -Wnever-leak=strict -fstrict-fp -O2 -emit exe \
 		$(if $(filter Darwin,$(shell uname -s 2>/dev/null)),-link "-framework Accelerate") -o "$@" "$<"

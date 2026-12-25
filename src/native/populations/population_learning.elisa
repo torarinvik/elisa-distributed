@@ -1,0 +1,13 @@
+"""Fits of a population that is shared out among processes."""
+include "networks/fitting.elisa"
+include "../fitting/population_fit.elisa"
+include "./shared_populations.elisa"
+
+extend SharedPopulations:
+    public:
+        # Take the plan's passes, as `NetworkFitting::fit` does. RECORD receives the losses of every network of the whole
+        # population, on every process, and all stop at the same pass and end with the same best one. LESSONS and HELD_OUT are
+        # for this process's networks. Without held-out lessons RECORD has no room for their losses.
+        def fitted(own: PopulationShare, seat: BlockGroups::Seat, rule: NetworkRule, plan: NetworkFitting::FitPlan, lessons: NetworkFitting::Lessons, held_out: NetworkFitting::Lessons, record: NetworkFitting::FitRecord) -> void error[FitError] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast, Cancellation]:
+            requires record.losses.len.u64() == own.whole * plan.rates.len.u64()
+            try PopulationFit::fit(PopulationFit::Place{rank: seat.rank, timeout: seat.timeout, sockets: seat.sockets, message: seat.message}, own.networks, rule, plan, lessons, held_out, record)

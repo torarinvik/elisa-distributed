@@ -1,0 +1,130 @@
+"""
+A shared population whose networks learn on GPUs, each process's as a copy on
+its own. Losses, seeds and files are those of a population on the processor,
+and a group may have some of its processes on a GPU and others not.
+"""
+include "blocks/device_learning.elisa"
+include "blocks/device_trials.elisa"
+include "../blocks/block_errors.elisa"
+include "./shared_populations.elisa"
+
+# This process's networks while a GPU has a copy of them. `given_back` ends that; until then their memory is not freed.
+struct DevicePopulation:
+    # Their number among `NetworkHandles`, and the copy's among `Handles`, or zero where this process has no network.
+    networks: u64
+    copy: u64
+    first: u64
+    whole: u64
+
+extend SharedPopulations:
+    public:
+        # Give this process's networks to a device that `GpuLibrary::open` opened. A process without networks may name none.
+        def lent(own: SharedPopulation, seat: BlockGroups::Seat, device: uintptr) -> DevicePopulation error[SharedError] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic]:
+            there = try copied_to(move own, seat, device)
+            words: u64[1] = [there.whole]
+            catch PopulationExchange::agreed(seat, words[:], "the processes gave their devices different populations"):
+                _: there
+                error reason:
+                    ended(there)
+                    raise reason
+
+        # The networks as they are now, with all that they have learned on the GPU, which has no copy of them any more.
+        def given_back(there: DevicePopulation, message: mutable view[u8]) -> SharedPopulation error[SharedError] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic]:
+            _ = try current(there, message)
+            if there.copy != 0:
+                DeviceNetworks::released(there.copy)
+            catch NetworkHandles::taken(there.networks):
+                networks: SharedPopulation{networks: move networks, first: there.first, whole: there.whole}
+                error _: raise SharedError.Running
+
+        # Free the networks and their copy.
+        def ended(there: DevicePopulation) -> void can[Unsafe{PointerCast,IndirectCall}, Memory.Release, Abort.Panic]:
+            if there.copy != 0:
+                DeviceNetworks::released(there.copy)
+            released(there.networks)
+
+        # The networks with all that they have learned on the GPU, to save them or to take one out. The next call that trains them
+        # goes on from there.
+        def current(there: DevicePopulation, message: mutable view[u8]) -> PopulationShare error[SharedError] can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+            catch DeviceNetworks::up_to_date(there.networks, message):
+                owned: PopulationShare{networks: DenseNetworks::views(owned), first: there.first, whole: there.whole}
+                error _: raise SharedError.Device
+
+        # `trained` on the GPU, in one chunk of steps.
+        def trained_on_device(there: DevicePopulation, seat: BlockGroups::Seat, rule: NetworkRule, inputs: view[f32], targets: view[f32], losses: mutable view[f64]) -> void error[SharedError] can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+            requires losses.len.u64() == there.whole
+            here: mutable darray[f32] = [0.0.f32() for _ in 0..<networks_there(there)]
+            _ = |here|
+                if here.count > 0:
+                    chunk = DeviceChunk{frames: ChunkFrames.Here(inputs, targets), supervised: true, recording: DenseNetworks::Recording.Nothing, pace: Pace.Fastest}
+                    catch DeviceNetworks::ran(DeviceNetworks::lying_at(there.copy), rule, &chunk, here[:], seat.message):
+                        _: pass
+                        error reason: raise PopulationExchange::withdrawn(seat, there.whole, 1, BlockGroups::error_of(reason))
+            found: darray[f64] = [loss.f64() for loss in here]
+            try PopulationExchange::reported(seat, there.whole, 1, found[:], losses)
+
+        # `judged` on the GPU.
+        def judged_on_device(there: DevicePopulation, seat: BlockGroups::Seat, rule: NetworkRule, trial: NetworkTrial, inputs: view[f32], targets: view[f32], losses: mutable view[f64]) -> void error[SharedError] can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+            requires losses.len.u64() == there.whole
+            here: mutable darray[f64] = [0.0 for _ in 0..<networks_there(there)]
+            _ = |here|
+                if here.count > 0:
+                    catch DeviceNetworks::judge(DeviceNetworks::lying_at(there.copy), rule, trial, inputs, targets, here[:], seat.message):
+                        _: pass
+                        error reason: raise PopulationExchange::withdrawn(seat, there.whole, 1, BlockGroups::error_of(reason))
+            try PopulationExchange::reported(seat, there.whole, 1, here[:], losses)
+
+        # Train over blocks, as `DeviceNetworks::trained` does. LOSSES receives, for each of the lessons' rates, the loss of every
+        # network of the whole population.
+        def trained_blocks_on_device(there: DevicePopulation, seat: BlockGroups::Seat, network_rule: NetworkRule, rule: BlockRule, lessons: BlockLessons, losses: mutable view[f64]) -> void error[SharedError] can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic, BlockPauses, Cancellation]:
+            requires losses.len.u64() == there.whole * lessons.rates.len.u64()
+            here: mutable darray[f64] = try block_room(there, seat, lessons)
+            _ = |here|
+                if here.count > 0:
+                    catch DeviceNetworks::trained(DeviceNetworks::lying_at(there.copy), network_rule, rule, lessons, here[:], seat.message):
+                        _: pass
+                        error reason: raise PopulationExchange::withdrawn(seat, there.whole, lessons.rates.len, BlockGroups::error_of(reason))
+            try PopulationExchange::reported(seat, there.whole, lessons.rates.len, here[:], losses)
+
+        # Take every sequence of the lessons from rest at a rate of its own, as `DeviceNetworks::trained_each` does. LOSSES receives
+        # every network's loss on the first sequence, then on the second.
+        def trained_sequences_on_device(there: DevicePopulation, seat: BlockGroups::Seat, network_rule: NetworkRule, rule: BlockRule, lessons: BlockLessons, losses: mutable view[f64]) -> void error[SharedError] can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic, BlockPauses, Cancellation]:
+            requires losses.len.u64() == there.whole * lessons.rates.len.u64()
+            here: mutable darray[f64] = try block_room(there, seat, lessons)
+            _ = |here|
+                if here.count > 0:
+                    catch DeviceNetworks::trained_each(DeviceNetworks::lying_at(there.copy), network_rule, rule, lessons, here[:], seat.message):
+                        _: pass
+                        error reason: raise PopulationExchange::withdrawn(seat, there.whole, lessons.rates.len, BlockGroups::error_of(reason))
+            try PopulationExchange::reported(seat, there.whole, lessons.rates.len, here[:], losses)
+
+    private:
+        # The networks and their copy, before the others know. One that fails tells them.
+        def copied_to(own: SharedPopulation, seat: BlockGroups::Seat, device: uintptr) -> DevicePopulation error[SharedError] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic]:
+            place = DevicePopulation{networks: 0, copy: 0, first: own.first, whole: own.whole}
+            networks =
+                catch NetworkHandles::held(move own.networks):
+                    number: number
+                    error _: raise PopulationExchange::absent(seat, SharedError.Device)
+            return DevicePopulation{..place, networks: networks} if networks_there(DevicePopulation{..place, networks: networks}) == 0
+            catch DeviceNetworks::lent(networks, device, seat.message):
+                copy: DevicePopulation{..place, networks: networks, copy: copy}
+                error reason:
+                    released(networks)
+                    raise PopulationExchange::absent(seat, BlockGroups::error_of(reason))
+
+        def released(networks: u64) -> void can[Unsafe.PointerCast, Memory.Release]:
+            catch NetworkHandles::release(networks):
+                _: pass
+                error _: pass
+
+        # How many networks this process has. The cells need not be up to date for that.
+        def networks_there(there: DevicePopulation) -> usize can[Abort.Panic, Unsafe.PointerCast]:
+            counted(DenseNetworks::views(NetworkHandles::network(there.networks))).usize()
+
+        # Room for the losses of this process's networks, once every process is known to take as many turns.
+        def block_room(there: DevicePopulation, seat: BlockGroups::Seat, lessons: BlockLessons) -> darray[f64] error[SharedError] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+            _ =
+                turns: u64[1] = [lessons.rates.len.u64()]
+                try PopulationExchange::agreed(seat, turns[:], "every process must give its networks as many sequences")
+            [0.0 for _ in 0..<networks_there(there) * lessons.rates.len]
