@@ -295,7 +295,37 @@ static void ended_together(void) {
     released(&one);
 }
 
+/* A network for the whole batch is cut into the processes' samples and put together again. All must have the same one. */
+static void cut(void) {
+    Network whole = made(1, 0, BATCH), part = own(1), again = made(1, 0, BATCH);
+    ElisaBlockSeat place = seat();
+    for (size_t index = 0; index < whole.cell_count; index++) whole.cells[index] = (float)index;
+    memset(again.cells, 0, again.cell_count * sizeof *again.cells);
+    whole.counts[2] = 9;
+    REQUIRE(elisa_blocks_divide(&place, held_on, whole.counts, COUNTS, whole.cells, whole.cell_count, part.counts, COUNTS, part.cells,
+                                part.cell_count, message, sizeof message) == 0);
+    uint64_t here[2], there[2];
+    REQUIRE(elisa_learn_network_place(part.counts, COUNTS, 0, 2, here, 2) == 0 && elisa_learn_network_place(whole.counts, COUNTS, 0, 2, there, 2) == 0);
+    REQUIRE(here[1] == part.samples * HIDDEN && part.cells[here[0]] == (float)(there[0] + part.range.first * HIDDEN));
+    REQUIRE(elisa_blocks_whole(&place, &part.range, part.counts, COUNTS, part.cells, part.cell_count, again.counts, COUNTS, again.cells,
+                               again.cell_count, message, sizeof message) == 0);
+    REQUIRE(memcmp(again.counts, whole.counts, sizeof whole.counts) == 0);
+    REQUIRE(memcmp(again.cells, whole.cells, whole.cell_count * sizeof *whole.cells) == 0);
+    if (rank == 1) whole.cells[0] = 1;
+    REQUIRE(elisa_blocks_divide(&place, held_on, whole.counts, COUNTS, whole.cells, whole.cell_count, part.counts, COUNTS, part.cells,
+                                part.cell_count, message, sizeof message) == (size > 1 ? SETTING : 0));
+    REQUIRE(size == 1 || strstr((char *)message, "rank 1 differs from rank 0") != NULL);
+    /* One whose arrays do not fit tells the others. */
+    const int32_t status = elisa_blocks_whole(&place, &part.range, part.counts, COUNTS, part.cells, part.cell_count, again.counts, COUNTS,
+                                              again.cells, again.cell_count - (rank == 0), message, sizeof message);
+    REQUIRE(status == (rank == 0 ? SHAPE : PARTED));
+    released(&whole);
+    released(&part);
+    released(&again);
+}
+
 static void tested(void) {
+    cut();
     for (size_t place = 0; place < CASES; place++) learned_together(&cases[place]);
     watched();
     ended_together();

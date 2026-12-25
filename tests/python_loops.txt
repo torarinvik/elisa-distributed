@@ -1,9 +1,9 @@
 # loops, statements of the functions that hold them, file: see test_python_loops.py
-17 78 src/elisa_le_distributed/_data_parallel.py
+5 31 src/elisa_le_distributed/_data_parallel.py
 1 6 src/elisa_le_distributed/_environment.py
 7 21 src/elisa_le_distributed/_group.py
 9 46 src/elisa_le_distributed/_population.py
 1 15 src/elisa_le_distributed/_ridge_library.py
-3 37 src/elisa_le_distributed/_shared_blocks.py
+2 24 src/elisa_le_distributed/_shared_blocks.py
 3 30 src/elisa_le_distributed/_transport_library.py
 5 55 src/elisa_le_distributed/ridge.py

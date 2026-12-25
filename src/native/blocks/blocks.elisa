@@ -381,6 +381,8 @@ export fn elisa_blocks_join(seat: ElisaBlockSeat&, held_on: u32, counts: view[u6
 export fn elisa_blocks_ends(context: mutable void&?, cancelled: u32) -> i32 = SharedCalls::ends
 export fn elisa_blocks_paused(context: mutable void&?, kind: u32, block: u64, steps: u64, numbers: mutable f32&?, count: u64, losses: mutable f64&?, networks: u64) -> i32 = SharedCalls::paused
 export fn elisa_blocks_leave(context: u64, status: i32) -> i32 = SharedCalls::leave
+export fn elisa_blocks_divide(seat: ElisaBlockSeat&, held_on: u32, whole_counts: mutable view[u64], whole_cells: mutable view[f32], counts: mutable view[u64], cells: mutable view[f32], message: mutable view[u8]) -> i32 = SharedCalls::divide
+export fn elisa_blocks_whole(seat: ElisaBlockSeat&, samples: ElisaLearnSampleRange&, counts: mutable view[u64], cells: mutable view[f32], whole_counts: mutable view[u64], whole_cells: mutable view[f32], message: mutable view[u8]) -> i32 = SharedCalls::whole
 export fn elisa_blocks_frames(frames: view[f32], width: u64, samples: ElisaLearnSampleRange&, own: mutable view[f32]) -> i32 = SharedCalls::frames
 export fn elisa_blocks_keep(seat: ElisaBlockSeat&, samples: ElisaLearnSampleRange&, counts: mutable view[u64], cells: mutable view[f32], progress: mutable view[u64], values: mutable view[f64], invert_every: u32, path: cstr, message: mutable view[u8]) -> i32 = SharedCalls::keep
 export fn elisa_blocks_go_on(seat: ElisaBlockSeat&, samples: ElisaLearnSampleRange&, counts: mutable view[u64], cells: mutable view[f32], progress: mutable view[u64], values: mutable view[f64], path: cstr, message: mutable view[u8]) -> i32 = SharedCalls::go_on

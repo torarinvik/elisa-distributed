@@ -189,14 +189,42 @@ class _Learning:
 class SharedBlocks:
     """One process's share of a network that a group trains."""
 
-    def __init__(self, group: ProcessGroup, model: MultilayerGLE, batch: int, samples: range, threads: int) -> None:
-        self._group, self._model, self._batch, self._own, self._threads = group, model, batch, samples, threads
+    def __init__(self, group: ProcessGroup, network: MultilayerGLE, samples: range, device: str, threads: int) -> None:
+        """Take these samples of a network for the whole batch, which lies here and is the caller's no longer."""
+        self._group, self._batch, self._own, self._threads = group, network._layers[0].batch, samples, threads
         self._lock, self._kept = threading.Lock(), None
         self._message = array("B", bytes(_MESSAGE_BYTES))
+        share = network if group.size == 1 else self._divided(network, choice(_PROCESSOR if device == "cpu" else _GPU))
+        self._model = share if device == "cpu" else share.copy(device=device)
         # How often the curvature was last inverted, which a checkpoint counts by.
         self._invert_every = 1
 
     _kept: _Learning | None
+
+    @property
+    def model(self) -> MultilayerGLE:
+        return self._model
+
+    def _divided(self, network: MultilayerGLE, held_on: object) -> MultilayerGLE:
+        """This process's samples of a network that every process passes alike."""
+        share = network.with_batch(len(self._own))
+        given = at_home(network)
+        own = at_home(share, given.counts[MOMENTS])
+        self._explain(self._called(lambda seat: _shared("elisa_blocks_divide")(
+            byref(seat), held_on, *given.lent(), *own.lent(), *lend(self._message))))
+        own.show_scales()
+        return share
+
+    def whole(self) -> MultilayerGLE:
+        """The network for the whole batch, on the processor of every process."""
+        if self._group.size == 1:
+            return self._model.copy(device="cpu")
+        network = self._model.with_batch(self._batch, device="cpu")
+        counts, cells = self._network()
+        found = at_home(network, counts[MOMENTS])
+        self._explain(self._called(lambda seat: _shared("elisa_blocks_whole")(
+            byref(seat), byref(self._range()), *lend(counts), *lend(cells), *found.lent(), *lend(self._message))))
+        return network
 
     @property
     def _learning(self) -> _Learning:

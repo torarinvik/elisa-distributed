@@ -20,6 +20,13 @@ ended it. Until then the seat, its connections and the message have to stay.
 `elisa_blocks_save` for such a network, whose progress and values are those of a block
 learner of Elisa Learn's, wherever it learns. `elisa_blocks_saved` says whether the
 learner of a file has a curvature, which is so where it has folded gradients.
+
+`elisa_blocks_divide` fills a process's network from one for the whole batch, which must
+be the same on all, and `elisa_blocks_whole` fills such a one on every process from the
+networks that they have. Both take the counts and cells of networks that
+`elisa_learn_network_describe` laid out, with room for as many moments. What all
+processes must agree on is refused as a setting, with status 11, and the message says
+which process differs; the group can take the next call.
 """
 include "handles/handles.elisa"
 include "interface/block_plans.elisa"
@@ -37,6 +44,7 @@ module SharedCalls:
     private:
         const Success: i32 = 0
         const Shape: i32 = 1
+        const Setting: i32 = 11
         const Ended: i32 = 1
 
         def place_of(seat: ElisaBlockSeat&, samples: ElisaLearnSampleRange&, message: mutable view[u8]) -> SharedPlace can[Unsafe.PointerCast]:
@@ -80,6 +88,19 @@ module SharedCalls:
 
         def learner_of(counts: mutable view[u64], cells: mutable view[f32], progress: mutable view[u64], values: mutable view[f64]) -> BlockLearner:
             BlockLearner{network: DenseNetwork{counts: counts, cells: cells}, progress: progress, values: values}
+
+        def divided(whole: DenseNetwork, seat: BlockGroups::Seat, held_on: HeldOn, own: DenseNetwork) -> i32 can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+            catch SharedNetworks::divide(whole, seat, held_on, own):
+                _: Success
+                error reason: agreed_on(reason)
+
+        def joined(own: DenseNetwork, place: SharedPlace, whole: DenseNetwork) -> i32 can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+            catch SharedNetworks::join(own, place, whole):
+                _: Success
+                error reason: agreed_on(reason)
+
+        def agreed_on(reason: SharedError) -> i32:
+            Setting if reason == SharedError.Unlike else BlockCallers::status(reason)
 
         def shaped(learner: BlockLearner) -> bool can[Abort.Panic]:
             catch BlockLearners::shaped(learner):
@@ -132,6 +153,16 @@ module SharedCalls:
             found = outcome(run_of(Handles::at[SharedCall](context)), status)
             Handles::release[SharedCall](context)
             found
+
+        # Fill the network OWN of this process with its samples of a WHOLE one.
+        def divide(seat: ElisaBlockSeat&, held_on: u32, whole_counts: mutable view[u64], whole_cells: mutable view[f32], counts: mutable view[u64], cells: mutable view[f32], message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+            return Shape if not BlockCallers::seated(seat) or message.len == 0 or held_on > HeldOn.Device.u8().u32()
+            divided(DenseNetwork{counts: whole_counts, cells: whole_cells}, BlockCallers::seat_of(seat, message), held_on.u8().HeldOn(), DenseNetwork{counts: counts, cells: cells})
+
+        # Fill a WHOLE network on every process with the samples of all.
+        def whole(seat: ElisaBlockSeat&, samples: ElisaLearnSampleRange&, counts: mutable view[u64], cells: mutable view[f32], whole_counts: mutable view[u64], whole_cells: mutable view[f32], message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+            return Shape if not BlockCallers::seated(seat) or message.len == 0
+            joined(DenseNetwork{counts: counts, cells: cells}, place_of(seat, samples, message), DenseNetwork{counts: whole_counts, cells: whole_cells})
 
         # Take this process's samples out of FRAMES of the whole batch, a step after another. Each sample has WIDTH numbers.
         def frames(frames: view[f32], width: u64, samples: ElisaLearnSampleRange&, own: mutable view[f32]) -> i32 can[Abort.Panic]:

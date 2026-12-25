@@ -10,7 +10,9 @@ until it starts anew: rank 0 alone carries what the gains are fitted from.
 include "blocks/host_device.elisa"
 include "blocks/device_learning.elisa"
 include "blocks/device_trials.elisa"
+include "networks/owned_copies.elisa"
 include "networks/trials.elisa"
+include "./network_shares.elisa"
 include "./shared_checkpoint.elisa"
 include "./shared_training.elisa"
 
@@ -85,6 +87,47 @@ module SharedNetworks:
                 shares: shares
                 error reason: raise (reason if own == Verdict.Fine else SharedError.Shape)
 
+        # This process's part of a network for the WHOLE batch, which every process passes alike and lets learn where HELD_ON says.
+        def part_of(whole: DenseNetwork, seat: BlockGroups::Seat, held_on: HeldOn) -> OwnedNetwork error[SharedError] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+            owned: mutable OwnedNetwork = try like(whole, Shares::of(whole.counts[0] if whole.counts.len > 0 else 0, seat.sockets.len.u32(), seat.rank).count, seat)
+            try divide(whole, seat, held_on, DenseNetworks::views(&owned))
+            move owned
+
+        # The same into the network OWN, which has this process's number of samples.
+        def divide(whole: DenseNetwork, seat: BlockGroups::Seat, held_on: HeldOn, own: DenseNetwork) -> void error[SharedError] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+            raise absent(seat) if not alike(whole, own)
+            share = Shares::of(whole.counts[0], seat.sockets.len.u32(), seat.rank)
+            raise absent(seat) if own.counts[0] != share.count
+            digest = digest_of(whole)
+            _ = try BlockGroups::introduced(seat, Verdict.Fine, held_on, share.first.u32(), share.count.u32(), whole.counts[0].u32(), digest[:])
+            NetworkShares::cut(whole, share.first, own)
+
+        # The network for the whole batch, put together from every process's part, on all of them.
+        def whole_of(own: DenseNetwork, place: SharedPlace) -> OwnedNetwork error[SharedError] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+            owned: mutable OwnedNetwork = try like(own, place.samples.whole.u64(), place.seat)
+            try join(own, place, DenseNetworks::views(&owned))
+            move owned
+
+        # The same into the network WHOLE, which has the batch's number of samples.
+        def join(own: DenseNetwork, place: SharedPlace, whole: DenseNetwork) -> void error[SharedError] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+            raise absent(place.seat) if not alike(own, whole) or whole.counts[0] != place.samples.whole.u64()
+            shares =
+                rates: darray[f64] = []
+                try met(place, HeldOn.Unnamed, own.counts, DenseNetworks::rule_for_rows(0.0, Descent.Plain), keeping(place), 0, rates[:])
+            gathered =
+                sent =
+                    numbers = NetworkShares::gathered(own)
+                    BlockFormat::bytes_of(numbers[:])
+                lengths: darray[u64] = [4 * NetworkShares::size(own.counts, samples).u64() for samples in shares]
+                BlockGroups::assembled(place.seat, sent[:], lengths[:])
+            raise SharedError.Parted if gathered.count == 0
+            NetworkShares::widen(own, whole)
+            for samples in shares |first: u64 = 0, start: usize = 0|:
+                numbers = BlockFormat::numbers_in(gathered[:], start, NetworkShares::size(own.counts, samples))
+                NetworkShares::paste(numbers[:], first, samples, whole)
+                first <- first + samples
+                start <- start + 4 * numbers.count
+
         # Write the network that the processes train to the file at PATH, from rank 0, with all that a training needs to go on as if it
         # had never stopped. LEARNER has this process's samples, as a `HostLearning` keeps them or `DeviceNetworks::learned` copies them
         # from a GPU. INVERT_EVERY is that of the curvature. Every process returns once the file is there.
@@ -103,6 +146,43 @@ module SharedNetworks:
                     raise reason
 
     private:
+        # A network like SOURCE for so many samples. The others hear where there is none.
+        def like(source: DenseNetwork, samples: u64, seat: BlockGroups::Seat) -> OwnedNetwork error[SharedError] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+            catch DenseNetworks::with_batch(source, samples):
+                owned: move owned
+                error _: raise absent(seat)
+
+        # Tell the others that this process has no network that fits.
+        def absent(seat: BlockGroups::Seat) -> SharedError can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+            digest =
+                words: darray[u64] = []
+                BlockGroups::digest_of(words[:])
+            catch BlockGroups::introduced(seat, Verdict.Failed, HeldOn.Unnamed, 0, 0, 0, digest[:]):
+                _: SharedError.Shape
+                error _: SharedError.Shape
+
+        # Whether these are one network each, which only their numbers of samples tell apart.
+        def alike(one: DenseNetwork, other: DenseNetwork) -> bool can[Abort.Panic]:
+            return false if not holds(one) or not holds(other) or one.counts.len != other.counts.len
+            all place in 1..<one.counts.len where place == 2 or place == 3 or one.counts[place] == other.counts[place]
+
+        def holds(network: DenseNetwork) -> bool can[Abort.Panic]:
+            return false if not one_network(network.counts)
+            catch DenseNetworks::cells(network.counts):
+                size: size == network.cells.len
+                error _: false
+
+        # What tells one network from any other, with all that it has learned.
+        def digest_of(network: DenseNetwork) -> darray[u8] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+            words =
+                learned: darray[u64] =
+                    cells =
+                        bytes = BlockFormat::bytes_of(network.cells)
+                        Sha256::digest(bytes[:])
+                    [CheckpointFiles::word(cells[:], 8 * place) for place in 0..<4]
+                network.counts.clone().extend(learned[:])
+            BlockGroups::digest_of(words[:])
+
         # The mean of all processes' losses by their samples.
         def mean_of(seat: BlockGroups::Seat, loss: f64, samples: u64) -> f64 error[SharedError] can[Unsafe.PointerCast]:
             catch Group::mean(seat.rank, seat.sockets, Group::Weighed{value: loss, weight: samples.f64()}, seat.message):

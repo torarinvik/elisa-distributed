@@ -19,6 +19,8 @@ error SharedError:
     Storage
     # The file is no checkpoint of this network.
     Format
+    # The processes disagree on what they do together, and the message says in what. The group goes on.
+    Unlike
     # Another process ended the training, or the group was lost.
     Parted
 
@@ -110,13 +112,15 @@ module BlockGroups:
             raise SharedError.Parted if words.count == 0
             raise SharedError.Parted if own != Verdict.Fine
             raise refused(seat, "another process could not take its part in the training") if any index in 0..<seat.sockets.len where words[index * Introduction] != 0
-            raise refused(seat, "every process must train on the processor or every one on a GPU, since the two round differently") if any index in 0..<seat.sockets.len where words[index * Introduction + 7] != words[7]
-            raise refused(seat, "the processes were given different networks, settings or frames to train") if any index, word in words.enumerate() where index % Introduction >= 3 and word != words[index % Introduction]
+            for index in 0..<seat.sockets.len:
+                own_words = words[index * Introduction:(index + 1) * Introduction]
+                raise unlike(seat, "every process must train on the processor or every one on a GPU, since the two round differently", index) if own_words[7] != words[7]
+                raise unlike(seat, "the processes were given different networks, settings or frames to train", index) if any place in 3..<7 where own_words[place] != words[place]
             _ =
                 covered = for index in 0..<seat.sockets.len |next: u64 = 0| -> next:
-                    raise refused(seat, "the processes' samples must follow each other in rank order") if words[index * Introduction + 1] != next
+                    raise disagreed(seat, "the processes' samples must follow each other in rank order") if words[index * Introduction + 1] != next
                     next <- next + words[index * Introduction + 2]
-                raise refused(seat, "the processes' samples must make up the whole batch") if covered != batch.u64()
+                raise disagreed(seat, "the processes' samples must make up the whole batch") if covered != batch.u64()
             [words[index * Introduction + 2] for index in 0..<seat.sockets.len]
 
         # Every process's BYTES, one after another, on every process. None where the group is lost.
@@ -139,3 +143,12 @@ module BlockGroups:
         def refused(seat: Seat, text: sview) -> SharedError:
             _ = Messages::refusal(seat.message, text)
             SharedError.Parted
+
+        def disagreed(seat: Seat, text: sview) -> SharedError:
+            _ = Messages::refusal(seat.message, text)
+            SharedError.Unlike
+
+        # The process at INDEX does something else than the first.
+        def unlike(seat: Seat, text: sview, index: usize) -> SharedError:
+            Messages::unlike(seat.message, text, index.u32())
+            SharedError.Unlike

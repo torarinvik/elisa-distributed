@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 import unittest
 from unittest.mock import patch
 
-from elisa_learn import MultilayerGLE
+from elisa_learn import DenseGLE, MultilayerGLE
 from elisa_learn._library_binding import Cancellation
 from elisa_learn.networks import BlockLearner, DenseNetwork
 from elisa_le_distributed import DataParallelNetwork, GroupError, ProcessGroup, TrainingCancelled, _shared_blocks
@@ -480,7 +480,7 @@ class ProcessorTest(unittest.TestCase):
 
         for outcome in in_threads(2, run):
             self.assertIsInstance(outcome, ValueError)
-            self.assertRegex(str(outcome), r"only ranks \[0\] chose the processor")
+            self.assertRegex(str(outcome), r"on the processor or every one on a GPU.*rank 1 differs from rank 0")
 
     def test_the_device_is_the_one_asked_for_and_told(self) -> None:
         with ProcessGroup(0, 1, port=free_port()) as group:
@@ -546,12 +546,24 @@ class SharingTest(unittest.TestCase):
         self.assertEqual([samples for samples, _ in outcomes], [[0, 1, 2], [3, 4, 5], [6, 7]])
         self.assertTrue(all(checkpoint == whole.state_dict() for _, checkpoint in outcomes))
 
+    def test_everything_that_a_network_learns_is_shared_out_and_put_back(self) -> None:
+        """Time constants that learn keep traces of every sample, and feedback weights a slope."""
+        layers = [DenseGLE(4, 2, 3, [[0.1, 0.2]] * 3, tau_m=[1.0] * 3, tau_r=[0.5] * 3, learns_time_constants=True),
+                  DenseGLE(4, 3, 1, [[0.2] * 3], backward_weights=[[0.3]] * 3)]
+        whole = MultilayerGLE(layers)
+        for number, layer in enumerate(layers):
+            for buffer in (layer.soma, layer.time_state, layer.error_slope):
+                if buffer is not None:
+                    buffer[:] = array("f", (number + place for place in range(len(buffer))))
+        for checkpoint in self.shared(3, lambda group: DataParallelNetwork(whole, group=group).state_dict()):
+            self.assertEqual(checkpoint, whole.state_dict())
+
     def test_every_process_starts_from_the_same_network(self) -> None:
         outcomes = self.shared(2, lambda group: DataParallelNetwork.from_widths(4, (2, 3, 1), group=group,
                                                                                seed=group.rank))
         for outcome in outcomes:
             self.assertIsInstance(outcome, ValueError)
-            self.assertRegex(str(outcome), r"every process must start from the same network, but ranks \[1\]")
+            self.assertRegex(str(outcome), r"different networks.*rank 1 differs from rank 0")
 
     def test_a_batch_needs_a_sample_for_every_process(self) -> None:
         with self.assertRaisesRegex(ValueError, "a batch of 2 samples cannot be shared by 3 processes"):

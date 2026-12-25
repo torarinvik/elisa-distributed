@@ -253,6 +253,69 @@ def refused_to_all(seat: BlockGroups::Seat, network: DenseNetwork, rules: Rules,
         _: false
         error reason: reason == (SharedError.Shape if seat.rank == 0 else SharedError.Parted)
 
+# A network for the whole batch in which everything learns and no two numbers are the same.
+def numbered() -> OwnedNetwork error[Mishap] can[Memory.Allocate, Abort.Panic]:
+    layers: LayerPlan[2] = [LayerPlan{outputs: Hidden.u64(), activation: Activation::Kind.HyperbolicTangent, extras: NetworkExtra::All}, LayerPlan{outputs: Outputs.u64(), extras: NetworkExtra::All}]
+    catch DenseNetworks::made(Batch.u64(), Inputs.u64(), layers[:], Descent.Adam(0.8, 0.99, 0.00000001), 3):
+        made:
+            made.cells[:] <- [(place + 1).f32() for place in 0..<made.cells.count]
+            made.counts[2:4] <- [7, 5]
+            move made
+        error _: raise Mishap.Refused
+
+# Every process gets its samples of all that a network keeps, and together they have the whole again.
+def cut_and_joined(seat: BlockGroups::Seat) -> bool error[Mishap] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+    whole: mutable OwnedNetwork = try numbered()
+    own: mutable OwnedNetwork =
+        catch SharedNetworks::part_of(DenseNetworks::views(&whole), seat, HeldOn.Processor):
+            own: move own
+            error _: raise Mishap.Refused
+    return false if not try has_its_samples(DenseNetworks::views(&own), DenseNetworks::views(&whole), seat)
+    again: mutable OwnedNetwork =
+        catch SharedNetworks::whole_of(DenseNetworks::views(&own), SharedNetworks::place_at(seat, Batch.u32())):
+            again: move again
+            error _: raise Mishap.Refused
+    same(again.cells[:], whole.cells[:]) and (all place, count in again.counts.enumerate() where count == whole.counts[place]) and try agreed_on(seat)
+
+def same(one: view[f32], other: view[f32]) -> bool can[Abort.Panic]:
+    one.len == other.len and all place, number in one.enumerate() where number == other[place]
+
+def has_its_samples(own: DenseNetwork, whole: DenseNetwork, seat: BlockGroups::Seat) -> bool error[Mishap] can[Memory.Allocate, Abort.Panic]:
+    for layer in 0..<2:
+        # Weights are the same for all. A trace of time constants is a run through the samples like any other state.
+        return false if not same(try part(own, layer, NetworkPart::Weights), try part(whole, layer, NetworkPart::Weights))
+        return false if not same(try part(own, layer, NetworkPart::SecondMoment), try part(whole, layer, NetworkPart::SecondMoment))
+        for number in [NetworkPart::Soma, NetworkPart::Feedback, NetworkPart::ErrorSlope, NetworkPart::TimeState]:
+            return false if not samples_from(try part(own, layer, number), try part(whole, layer, number), Shares::of(Batch.u64(), seat.sockets.len.u32(), seat.rank).first.usize(), 5 if number == NetworkPart::TimeState else 1)
+    true
+
+def part(network: DenseNetwork, layer: usize, number: usize) -> view[f32] error[Mishap] can[Memory.Allocate, Abort.Panic]:
+    catch DenseNetworks::values(network, 0, layer, number):
+        numbers: numbers
+        error _: raise Mishap.Refused
+
+# Whether OWN has the samples from the FIRST on of numbers that go so many times through the whole batch.
+def samples_from(own: view[f32], whole: view[f32], first: usize, runs: usize) -> bool can[Abort.Panic]:
+    run = whole.len / runs
+    own_run = own.len / runs
+    own.len > 0 and all place, number in own.enumerate() where number == whole[place / own_run * run + first * (run / Batch) + place % own_run]
+
+# Processes with different networks, or on different kinds of device, all hear of it, and the group goes on.
+def agreed_on(seat: BlockGroups::Seat) -> bool error[Mishap] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+    apart = seat.sockets.len == 1
+    second = seat.rank == 1
+    (try parted_with(seat, 1.0 if second else 0.0, HeldOn.Processor)) == apart and (try parted_with(seat, 0.0, HeldOn.Device if second else HeldOn.Processor)) == apart and (try parted_with(seat, 0.0, HeldOn.Device))
+
+# Whether the group shares out a network of which this process has changed the last number by CHANGE.
+def parted_with(seat: BlockGroups::Seat, change: f32, held_on: HeldOn) -> bool error[Mishap] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+    whole: mutable OwnedNetwork = try numbered()
+    whole.cells[whole.cells.count - 1] <- whole.cells[whole.cells.count - 1] + change
+    catch SharedNetworks::part_of(DenseNetworks::views(&whole), seat, held_on):
+        own: DenseNetworks::views(&own).counts[0] == samples_of(seat).u64()
+        error reason:
+            raise Mishap.Refused if reason != SharedError.Unlike
+            false
+
 # How many samples of the batch the process at SEAT has.
 def samples_of(seat: BlockGroups::Seat) -> usize:
     Shares::of(Batch.u64(), seat.sockets.len.u32(), seat.rank).count.usize()
@@ -324,6 +387,7 @@ def tested(arguments: view[cstr]) -> i32 error[Mishap] can[Unsafe{PointerCast,In
 def everywhere(seat: BlockGroups::Seat, arguments: view[cstr]) -> i32 error[Mishap] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic, Blocking.IO, SharedLibrary.Load]:
     for number in 0..<5:
         return number.i32() + 21 if not try goes_on(seat, rules(number))
+    return 26 if not try cut_and_joined(seat)
     here = try failing(seat, Holder.Processor)
     return try on_device(seat, arguments[1], arguments[2]) if here == 0 and arguments.len > 2
     here + 10 if here != 0 else 0

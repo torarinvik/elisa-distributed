@@ -59,6 +59,7 @@ module BlockCallers:
                 SharedError.Cancelled: Cancelled
                 SharedError.Storage: Storage
                 SharedError.Format: Format
+                SharedError.Unlike: Parted
                 SharedError.Parted: Parted
 
         def seated(seat: ElisaBlockSeat&) -> bool:

@@ -340,6 +340,8 @@ there. `elisa_blocks_join` meets the other processes and answers the context of 
 `ElisaLearnBlockPartner`, with which Elisa Learn's own functions train, and
 `elisa_blocks_leave` ends the call for all. `elisa_blocks_keep` and
 `elisa_blocks_go_on` write and read the same checkpoints for such a network.
+`elisa_blocks_divide` cuts a network for the whole batch into the processes'
+samples, and `elisa_blocks_whole` puts it together again.
 [`shared_calls.elisa`](src/native/blocks/shared_calls.elisa) is the contract, and
 [`partners_consumer.c`](tests/native/partners_consumer.c) a complete program.
 
@@ -365,6 +367,11 @@ share of the work and the joined group. They need nothing of Elisa Learn's.
 
 `SharedNetworks::loss_on_processor` and `loss_on_device` give every process the
 loss of the whole batch, with learning off.
+
+`SharedNetworks::part_of` gives a process its samples of a network for the whole
+batch, once all processes have shown that theirs is the same and learns on the
+same kind of device. `SharedNetworks::whole_of` puts the network together again on
+every process.
 
 `SharedNetworks::restore` fills the learners of any number of processes with a
 file that `save` wrote, whose bytes `BlockFormat::read` gives to all of them.

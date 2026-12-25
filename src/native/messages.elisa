@@ -16,6 +16,10 @@ module Messages:
             finish(message, append(message, 0, text))
             0
 
+        # Writes `text`, and that the process of rank `peer` is the one unlike the first.
+        def unlike(message: mutable view[u8], text: sview, peer: u32) -> void:
+            finish(message, append(message, with_peer(message, append(message, append(message, 0, text), ": "), peer), " differs from rank 0"))
+
         # Writes why a process does not know its place into `message` and returns zero, an entry point's failure. It names the
         # variable, and no value but the two numbers.
         def misplaced(message: mutable view[u8], reason: PlaceError) -> i32 can[Unsafe.PointerCast]:

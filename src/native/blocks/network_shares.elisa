@@ -1,0 +1,81 @@
+"""
+A network of Elisa Learn's for a whole batch cut into the samples of several processes,
+and put together from them again. Every part comes along, whatever its layers learn and
+have taken up so far.
+"""
+include "networks/layout.elisa"
+
+# Numbers of a network that follow each other.
+struct CellRun:
+    start: usize
+    count: usize
+
+module NetworkShares:
+    public:
+        # The counts of a network like the one with these COUNTS, for so many SAMPLES.
+        def counts_for(counts: view[u64], samples: u64) -> darray[u64]:
+            [samples if place == 0 else count for place, count in counts.enumerate()]
+
+        # Fill a network for some of the batch's samples, from the FIRST on, from the WHOLE network.
+        def cut(whole: DenseNetwork, first: u64, share: DenseNetwork) -> void can[Abort.Panic]:
+            requires first + share.counts[0] <= whole.counts[0]
+            share.counts[2:5] <- whole.counts[2:5]
+            alike = common(share.counts)
+            copied(whole.cells, common(whole.counts)[:], share.cells, alike[:])
+            own = rows(share.counts, 0, share.counts[0])
+            copied(whole.cells, rows(whole.counts, first, share.counts[0])[:], share.cells, own[:])
+
+        # Fill the WHOLE network with what all its samples have alike, from a network for some of them.
+        def widen(share: DenseNetwork, whole: DenseNetwork) -> void can[Abort.Panic]:
+            whole.counts[2:5] <- share.counts[2:5]
+            alike = common(whole.counts)
+            copied(share.cells, common(share.counts)[:], whole.cells, alike[:])
+
+        # What a network's samples have of their own, to send.
+        def gathered(share: DenseNetwork) -> darray[f32] can[Abort.Panic]:
+            for cells in rows(share.counts, 0, share.counts[0]) |sent: darray[f32] = []| -> sent:
+                sent <- sent.extend(share.cells[cells.start:cells.start + cells.count])
+
+        # Put what `gathered` made of so many SAMPLES into the WHOLE network, from its FIRST sample on.
+        def paste(sent: view[f32], first: u64, samples: u64, whole: DenseNetwork) -> void can[Abort.Panic]:
+            requires sent.len == size(whole.counts, samples)
+            for cells in rows(whole.counts, first, samples) |next: usize = 0|:
+                whole.cells[cells.start:cells.start + cells.count] <- sent[next:next + cells.count]
+                next <- next + cells.count
+
+        # How many numbers `gathered` makes of so many SAMPLES.
+        def size(counts: view[u64], samples: u64) -> usize can[Abort.Panic]:
+            (total + cells.count for cells in rows(counts, 0, samples) with total: usize = 0)
+
+    private:
+        # The traces of time constants are several runs through the samples, one for each trace. Every other part is one.
+        def runs(part: usize) -> usize:
+            DenseLayer::TIME_STATE_PARTS if part == NetworkPart::TimeState else 1
+
+        # How many numbers each sample has of every part of a layer in one run, which is none of what all samples share.
+        def widths(shape: LayerShape) -> usize[NetworkPart::Count]:
+            with_one = LayerShape{..shape, batch: 1.0}
+            least =
+                without = LayerShape{..shape, batch: 0.0}
+                NetworkLayout::lengths(without)
+            for part, length in NetworkLayout::lengths(with_one)[:].enumerate() |found: usize[NetworkPart::Count] = []| -> found:
+                found[part] <- (length - least[part]).usize() / runs(part)
+
+        # Where so many SAMPLES from the FIRST on have numbers of their own.
+        def rows(counts: view[u64], first: u64, samples: u64) -> darray[CellRun] can[Abort.Panic]:
+            [cells for index, place in NetworkLayout::places(counts).enumerate() for cells in rows_in(widths(NetworkLayout::shape(counts, index)), place, counts[0].usize(), first.usize(), samples.usize())]
+
+        def rows_in(widths: usize[NetworkPart::Count], place: LayerPlace, batch: usize, first: usize, samples: usize) -> darray[CellRun] can[Abort.Panic]:
+            [CellRun{start: place.starts[part] + (run * batch + first) * width, count: samples * width} for part, width in widths[:].enumerate() if width > 0 for run in 0..<runs(part)]
+
+        # Where the numbers are that all samples share.
+        def common(counts: view[u64]) -> darray[CellRun] can[Abort.Panic]:
+            [cells for index, place in NetworkLayout::places(counts).enumerate() for cells in common_in(widths(NetworkLayout::shape(counts, index)), place)]
+
+        def common_in(widths: usize[NetworkPart::Count], place: LayerPlace) -> darray[CellRun] can[Abort.Panic]:
+            [CellRun{start: place.starts[part], count: place.starts[part + 1] - place.starts[part]} for part, width in widths[:].enumerate() if width == 0 and place.starts[part + 1] > place.starts[part]]
+
+        def copied(source: view[f32], given: view[CellRun], goal: mutable view[f32], taking: view[CellRun]) -> void can[Abort.Panic]:
+            requires given.len == taking.len
+            for index, there in given.enumerate():
+                goal[taking[index].start:taking[index].start + there.count] <- source[there.start:there.start + there.count]

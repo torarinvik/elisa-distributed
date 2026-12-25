@@ -1,16 +1,14 @@
 """One network trained by every process of a group, each on its share of every batch."""
 from __future__ import annotations
 
-import hashlib
 import json
 from operator import index
-import os
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING
 
 from elisa_learn import MultilayerGLE, available_devices
 from elisa_learn._callers import refuse_own
-from elisa_learn._layers import _sequence_buffer
+from elisa_learn._layers import _borrowed, _sequence_buffer
 from elisa_learn._library_binding import Cancellation
 
 from . import _shared_blocks
@@ -18,21 +16,13 @@ from ._group import GroupError, ProcessGroup
 from ._shards import shard_bounds
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Mapping
     from typing import Literal, SupportsIndex
 
     from elisa_learn import BlockPause
     from typing_extensions import Self, TypeGuard, Unpack
 
-    from ._types import (BatchArray, BlockSettings, Checkpoint, EvaluationSettings, FilePath, Frame, Frames, LayerState,
-                         NetworkOptions, Packed)
-
-# The parts of a layer's checkpoint that hold one row per sample of the batch, and what each row is as wide as.
-_PER_SAMPLE: Final[dict[Literal["soma", "error_state", "rates", "errors", "error_slope", "feedback"],
-                        Literal["inputs", "outputs"]]] = {
-    "soma": "outputs", "error_state": "outputs", "rates": "outputs", "errors": "outputs", "error_slope": "outputs",
-    "feedback": "inputs"}
-
+    from ._types import (BatchArray, BlockSettings, Checkpoint, EvaluationSettings, FilePath, Frame, Frames, NetworkOptions, Packed)
 
 def samples_of(batch: SupportsIndex, size: SupportsIndex, rank: SupportsIndex) -> range:
     """The samples of every batch that process `rank` of `size` trains on, as a range of their positions: a run of
@@ -44,39 +34,9 @@ def samples_of(batch: SupportsIndex, size: SupportsIndex, rank: SupportsIndex) -
     return shard_bounds(batch, size, rank)
 
 
-def _rows_of(checkpoint: Checkpoint, samples: range) -> Checkpoint:
-    """`checkpoint`, of a network for a whole batch, cut down to the samples `samples` of that batch."""
-    layers: list[LayerState] = []
-    for layer in checkpoint["layers"]:
-        part: LayerState = {**layer, "batch": len(samples)}
-        for name, width in _PER_SAMPLE.items():
-            if rows := layer.get(name):
-                part[name] = list(rows[samples.start * layer[width]:samples.stop * layer[width]])
-        layers.append(part)
-    return {**checkpoint, "layers": layers}
-
-
-def _joined(checkpoints: Sequence[Checkpoint]) -> Checkpoint:
-    """One checkpoint of the whole batch from the checkpoints of its shares, given in the order of their samples."""
-    layers: list[LayerState] = []
-    for position, layer in enumerate(checkpoints[0]["layers"]):
-        parts = [checkpoint["layers"][position] for checkpoint in checkpoints]
-        whole: LayerState = {**layer, "batch": sum(part["batch"] for part in parts)}
-        for name in _PER_SAMPLE:
-            if layer.get(name):
-                whole[name] = [value for part in parts
-                               for value in part[name]]  # type: ignore[typeddict-item]  # each share has what the first has
-        layers.append(whole)
-    return {**checkpoints[0], "layers": layers}
-
-
 def _chosen(device: str) -> str:
     """The device a name picks: for "auto" the first GPU that can train here, or else the processor."""
     return next((name for name in available_devices() if name != "cpu"), "cpu") if device == "auto" else device
-
-
-def _fingerprint(checkpoint: Checkpoint) -> str:
-    return hashlib.sha256(json.dumps(checkpoint, sort_keys=True).encode()).hexdigest()
 
 
 def _is_batch_array(values: Frames) -> TypeGuard[BatchArray]:
@@ -125,24 +85,12 @@ class DataParallelNetwork:
         process passes the same network, for example one built from the same seed, and trains its share of it on
         `device`, the network's own by default."""
         _shared_blocks.check_threads(threads)
-        checkpoint = network.state_dict()
-        self._group, self._batch = _asked_for_sums(group), checkpoint["layers"][0]["batch"]
+        whole = MultilayerGLE.from_state_dict(network._checkpoint(_borrowed))
+        self._group, self._batch = _asked_for_sums(group), whole._layers[0].batch
         self._samples = samples_of(self._batch, group.size, group.rank)
-        fingerprints = group.all_gather_objects(_fingerprint(checkpoint))
-        differing = [rank for rank, fingerprint in enumerate(fingerprints) if fingerprint != fingerprints[0]]
-        if differing:
-            raise ValueError(f"every process must start from the same network, but ranks {differing} passed another "
-                             f"than rank 0's")
-        device = network.device if device is None else _chosen(device)
-        on_processor = [chosen == "cpu" for chosen in group.all_gather_objects(device)]
-        if any(on_processor) and not all(on_processor):
-            raise ValueError(f"every process must train on the processor or every one on a GPU, since the two round "
-                             f"differently, but only ranks {[rank for rank, chosen in enumerate(on_processor) if chosen]} "
-                             f"chose the processor")
-        self._local = MultilayerGLE.from_state_dict(_rows_of(checkpoint, self._samples),
-                                                    device=device)
-        self._shared = _shared_blocks.SharedBlocks(
-            group, self._local, self._batch, self._samples, threads)
+        self._shared = _shared_blocks.SharedBlocks(group, whole, self._samples,
+                                                   network.device if device is None else _chosen(device), threads)
+        self._local = self._shared.model
 
     @classmethod
     def from_widths(cls, batch: SupportsIndex, widths: Iterable[SupportsIndex], *, group: ProcessGroup, seed: int = 0,
@@ -285,22 +233,20 @@ class DataParallelNetwork:
     def state_dict(self) -> Checkpoint:
         """The whole network's checkpoint, as `MultilayerGLE.state_dict` gives it for the whole batch, with every
         sample's state in batch order, on every process."""
-        return _joined(self._group.all_gather_objects(self._local.state_dict()))
+        return self.network().state_dict()
 
     def network(self, *, device: str = "cpu") -> MultilayerGLE:
         """The whole network as one MultilayerGLE for the whole batch, on every process."""
-        return MultilayerGLE.from_state_dict(self.state_dict(), device=device)
+        whole = self._shared.whole()
+        return whole if device == "cpu" else whole.copy(device=device)
 
     def save(self, path: FilePath) -> None:
         """Write the whole network's checkpoint to `path` as `MultilayerGLE.save` writes it, so that either class
         loads the file, on any number of processes. Rank 0 writes it, replacing the file only once it is complete;
         every process returns once it is written."""
-        gathered = self._group.gather_objects(self._local.state_dict())
-        if gathered is not None:
-            target = Path(path)
-            partial = target.with_name(target.name + ".partial")
-            partial.write_text(json.dumps(_joined(gathered), allow_nan=False))
-            os.replace(partial, target)
+        whole = self.network()
+        if self._group.is_root:
+            whole.save(path)
         self._group.barrier()
 
     def checkpoint(self, path: FilePath) -> None:
