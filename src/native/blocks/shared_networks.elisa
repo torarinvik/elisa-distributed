@@ -9,6 +9,8 @@ until it starts anew: rank 0 alone carries what the gains are fitted from.
 """
 include "blocks/host_device.elisa"
 include "blocks/device_learning.elisa"
+include "blocks/device_trials.elisa"
+include "networks/trials.elisa"
 include "./shared_training.elisa"
 
 # Where a process stands in a group that trains one network.
@@ -29,7 +31,7 @@ module SharedNetworks:
         # it. After any other error the network is not usable on any process. Whoever watches the blocks sees them as `AddingUp` says.
         def on_processor(learner: BlockLearner, place: SharedPlace, network_rule: NetworkRule, rule: BlockRule, lessons: BlockLessons, losses: mutable view[f64], cancelled: u32&?) -> void error[SharedError] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic, BlockPauses]:
             shared = BlockRule{..rule, samples: place.samples}
-            try met(place, learner.network, network_rule, shared, lessons)
+            try met(place, HeldOn.Processor, learner.network, network_rule, shared, lessons)
             room: mutable SharedRoom = SharedTraining::room(place.seat, learner.network.counts, shared)
             run = SharedTraining::over(&room, place.seat, learner.network.counts, shared, learner.progress[BlockProgress::Blocks], losses[0:0])
             catch taught_here(run, learner, network_rule, shared, lessons, losses, cancelled):
@@ -43,14 +45,46 @@ module SharedNetworks:
                     owned: DenseNetworks::views(owned)
                     error _: raise SharedError.Shape
             shared = BlockRule{..rule, samples: place.samples}
-            try met(place, network, network_rule, shared, lessons)
+            try met(place, HeldOn.Device, network, network_rule, shared, lessons)
             room: mutable SharedRoom = SharedTraining::room(place.seat, network.counts, shared)
             run = SharedTraining::over(&room, place.seat, network.counts, shared, DeviceNetworks::progress(held)[BlockProgress::Blocks], losses[0:0])
             catch taught_there(run, held, network_rule, shared, lessons, losses, message, cancelled):
                 _: try SharedTraining::finished(run)
                 error reason: raise SharedTraining::failed(run, reason)
 
+        # The mean loss over the whole batch with learning off, from the frames of each process's own samples: INPUTS and what the
+        # network should answer. The network stays as it is. All processes call at the same time and hear the same loss, or that one
+        # of them could not take part.
+        def loss_on_processor(network: DenseNetwork, seat: BlockGroups::Seat, rule: NetworkRule, trial: NetworkTrial, inputs: view[f32], targets: view[f32]) -> f64 error[SharedError] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+            losses: mutable f64[1] = []
+            _ = |losses|
+                catch DenseNetworks::judge(network, rule, trial, inputs, targets, losses[:]):
+                    _: pass
+                    error reason: raise withdrawn(seat, SharedError.Shape if reason == NetworkError.Shape else SharedError.Setting)
+            try mean_of(seat, losses[0], network.counts[0])
+
+        # The same for a network's copy on a GPU.
+        def loss_on_device(held: mutable DeviceNetwork&, seat: BlockGroups::Seat, rule: NetworkRule, trial: NetworkTrial, inputs: view[f32], targets: view[f32], message: mutable view[u8]) -> f64 error[SharedError] can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+            losses: mutable f64[1] = []
+            _ = |losses|
+                catch DeviceNetworks::judge(held, rule, trial, inputs, targets, losses[:], message):
+                    _: pass
+                    error reason: raise withdrawn(seat, SharedTraining::error_of(Halt.None, reason))
+            try mean_of(seat, losses[0], DeviceNetworks::counts(held)[0])
+
     private:
+        # The mean of all processes' losses by their samples.
+        def mean_of(seat: BlockGroups::Seat, loss: f64, samples: u64) -> f64 error[SharedError] can[Unsafe.PointerCast]:
+            catch Group::mean(seat.rank, seat.sockets, Group::Weighed{value: loss, weight: samples.f64()}, seat.message):
+                mean: mean
+                error _: raise SharedError.Parted
+
+        # Tell the others that this process found no loss, for REASON.
+        def withdrawn(seat: BlockGroups::Seat, reason: SharedError) -> SharedError can[Unsafe.PointerCast]:
+            catch Group::mean(seat.rank, seat.sockets, null, seat.message):
+                _: reason
+                error _: reason
+
         def taught_here(run: SharedRun, learner: BlockLearner, network_rule: NetworkRule, rule: BlockRule, lessons: BlockLessons, losses: mutable view[f64], cancelled: u32&?) -> void error[BlockError] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic, BlockPauses]:
             can Cancellation with Agreeing(run, cancelled):
                 can BlockPauses with AddingUp(run):
@@ -62,12 +96,12 @@ module SharedNetworks:
                     try DeviceNetworks::trained(held, network_rule, rule, lessons, losses, message)
 
         # Meet the other processes, and learn that all train the same network in the same way on samples that make up the batch.
-        def met(place: SharedPlace, network: DenseNetwork, network_rule: NetworkRule, rule: BlockRule, lessons: BlockLessons) -> void error[SharedError] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+        def met(place: SharedPlace, held_on: HeldOn, network: DenseNetwork, network_rule: NetworkRule, rule: BlockRule, lessons: BlockLessons) -> void error[SharedError] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
             own = Verdict.Fine if one_network(network) else Verdict.Failed
             digest =
                 words: darray[u64] = words_of(network, network_rule, rule, lessons) if own == Verdict.Fine else []
                 BlockGroups::digest_of(words[:])
-            catch BlockGroups::introduced(place.seat, own, place.samples.first, network.counts[0].u32(), place.samples.whole, digest[:]):
+            catch BlockGroups::introduced(place.seat, own, held_on, place.samples.first, network.counts[0].u32(), place.samples.whole, digest[:]):
                 _: pass
                 error reason: raise (reason if own == Verdict.Fine else SharedError.Shape)
 

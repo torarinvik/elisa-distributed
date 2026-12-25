@@ -305,8 +305,12 @@ class DataParallelNetwork:
 
     def evaluate(self, inputs: Frames, targets: Frames, **settings: Unpack[EvaluationSettings]) -> float:
         """The whole batch's loss with learning off, as `MultilayerGLE.evaluate` gives it."""
-        loss = self._local.evaluate(self._share(inputs, "inputs"), self._share(targets, "targets"), **settings)
-        return self._group.all_reduce_sum([loss * len(self._samples)])[0] / self._batch
+        try:
+            loss = self._local.evaluate(self._share(inputs, "inputs"), self._share(targets, "targets"), **settings)
+        except Exception:
+            self._group._without_value()
+            raise
+        return self._group._mean(loss, len(self._samples))
 
     def reset_state(self) -> None:
         """Start a new trajectory on every sample, keeping the parameters."""

@@ -265,7 +265,7 @@ module BlockInterface:
         def met(seat: BlockGroups::Seat, own: i32, layers: view[Layout::LayerLayout], plan: ElisaBlockPlan&, words: view[u64]) -> darray[u64] error[SharedError] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
             return [plan.samples.u64()] if seat.sockets.len == 1 and plan.samples == plan.batch
             digest = digest_of(layers, words)
-            try BlockGroups::introduced(seat, Verdict.Fine if own == Success else Verdict.Failed, plan.first_sample, plan.samples, plan.batch, digest[:])
+            try BlockGroups::introduced(seat, Verdict.Fine if own == Success else Verdict.Failed, HeldOn.Unnamed, plan.first_sample, plan.samples, plan.batch, digest[:])
 
         def placed(backend: GpuDevice&, trainer: uintptr, layer_words: mutable view[u32], plan: ElisaBlockPlan&, message: mutable view[u8]) -> BlockShares::Share can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
             layers = layers_in(layer_words)

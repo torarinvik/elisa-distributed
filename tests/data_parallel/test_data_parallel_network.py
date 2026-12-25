@@ -200,6 +200,30 @@ class ProcessorDescentTest(unittest.TestCase):
                     for used, made in in_threads(processes, run):
                         self.assertEqual(used, made)
 
+    def test_every_process_hears_the_loss_of_the_whole_batch(self) -> None:
+        (inputs, targets), timing = scenario.frames(0, 10), {"dt": 0.1, "tau_m": 0.4, "tau_r": 0.3}
+        expected = MultilayerGLE.from_widths(scenario.BATCH, scenario.WIDTHS, seed=scenario.SEED, device=self.device,
+                                             **scenario.OPTIONS).evaluate(inputs, targets, **timing)
+        port = free_port()
+
+        def run(rank: int) -> tuple[float, str, float]:
+            with ProcessGroup(rank, 3, port=port, timeout=TIMEOUT) as group:
+                network = DataParallelNetwork.from_widths(scenario.BATCH, scenario.WIDTHS, group=group, seed=scenario.SEED,
+                                                          device=self.device, **scenario.OPTIONS)
+                first = network.evaluate(inputs, targets, **timing)
+                try:
+                    network.evaluate(inputs, targets if rank != 1 else targets[:9], **timing)
+                except (GroupError, ValueError) as error:
+                    refused = f"{type(error).__name__}: {error}"
+                return first, refused, network.evaluate(inputs, targets, **timing)
+
+        heard = in_threads(3, run)
+        for rank, (first, refused, again) in enumerate(heard):
+            self.assertAlmostEqual(first, expected, delta=TOLERANCE * expected)
+            self.assertEqual((first, again), (heard[0][0], heard[0][0]))
+            self.assertRegex(refused, "^ValueError" if rank == 1 else "^GroupError.*another process found no value")
+
+
 @unittest.skipUnless(DEVICE, "needs a GPU: build the core library's Metal, CUDA or ROCm backend")
 class DeviceDescentTest(ProcessorDescentTest):
     device = DEVICE or "cpu"

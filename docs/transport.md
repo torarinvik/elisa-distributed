@@ -368,6 +368,7 @@ the interface as a pointer and a length.
 | `elisa_group_all_gather` | Gather bytes on every process, with the same timeout. |
 | `elisa_group_sum_f32`, `_f64` | Sum by a route: 0 for whichever suits the number of bytes, 1 for the star, 2 for the ring. Every process asks for the same one. |
 | `elisa_group_sum_room`, `elisa_group_sum_route` | How many values a process lends such a sum to receive others' into, and which route a number of bytes takes. |
+| `elisa_group_mean` | The mean of every process's value by its weight. A process that found no value says so, and all are refused. |
 | `elisa_group_star_sum_f32`, `_f64` | Sum through the star; rank 0 also lends a buffer for what arrives. |
 | `elisa_group_ring_sum_f32`, `_f64` | Sum round the ring; every process lends a buffer for one chunk. |
 

@@ -1,10 +1,11 @@
 """The processes that train together, and the collectives they call on each other."""
 from __future__ import annotations
 
+import contextlib
 import json
 import struct
 from array import array
-from ctypes import c_double, c_float, c_int, c_uint8, c_uint64, create_string_buffer
+from ctypes import byref, c_double, c_float, c_int, c_uint8, c_uint64, create_string_buffer
 from math import ceil
 from operator import index
 from threading import Lock
@@ -265,6 +266,17 @@ class ProcessGroup:
         room = (number * transport().elisa_group_sum_room(route, self._rank, self._size, count, view.itemsize))()
         self._called(f"elisa_group_sum_{suffix}", self._ring, 2, self._timeout, route, *_view(values), *_view(room))
         return buffer
+
+    def _mean(self, value: float, weight: float) -> float:
+        """The mean of every process's `value` by its `weight`, the same bits on every process."""
+        found = c_double()
+        self._called("elisa_group_mean", value, weight, True, byref(found))
+        return found.value
+
+    def _without_value(self) -> None:
+        """Tell the processes that call `_mean` that this one found no value, so that they are refused too."""
+        with contextlib.suppress(GroupError):
+            self._called("elisa_group_mean", 0.0, 0.0, False, byref(c_double()))
 
     def _exchange_block(self, share: int, batch: int, gradient: array[float], calibration: array[float], loss: float
                         ) -> float:

@@ -123,10 +123,9 @@ def learned_here(network: DenseNetwork, place: SharedPlace, rules: Rules, lesson
 # Learn with the others. Answers the weights, or none where the group refused or stopped.
 def together(seat: BlockGroups::Seat, holder: Holder, rules: Rules, rates: view[f64], losses: mutable view[f64], cancelled: u32&?) -> darray[f32] error[Mishap] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic]:
     place = SharedNetworks::place_at(seat, Batch.u32())
-    samples = Shares::of(Batch.u64(), seat.sockets.len.u32(), seat.rank).count.usize()
-    given = frames(place.samples, samples)
+    given = frames(place.samples, samples_of(seat))
     lessons = BlockLessons{rates: rates, inputs: given.inputs[:], targets: given.targets[:]}
-    own: mutable OwnedNetwork = try network(samples, rules.descent)
+    own: mutable OwnedNetwork = try network(samples_of(seat), rules.descent)
     match holder:
         Holder.Processor:
             catch learned_here(DenseNetworks::views(&own), place, rules, lessons, losses, cancelled):
@@ -174,6 +173,37 @@ def weights_of(network: u64) -> darray[f32] error[Mishap] can[Unsafe{PointerCast
 def near(left: view[f32], right: view[f32]) -> bool can[Abort.Panic]:
     left.len == right.len and all index in 0..<left.len where fabs(left[index].f64() - right[index].f64()) < Near
 
+# The loss that one process finds for the whole batch, before anything is learned.
+def judged_alone(rules: Rules) -> f64 error[Mishap] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+    losses: mutable f64[1] = []
+    whole: mutable OwnedNetwork = try network(Batch, rules.descent)
+    given = frames(SampleRange{first: 0, whole: Batch.u32()}, Batch)
+    catch DenseNetworks::judge(DenseNetworks::views(&whole), rules.network, NetworkTrial{}, given.inputs[:], given.targets[:], losses[:]):
+        _: losses[0]
+        error _: raise Mishap.Refused
+
+# Every process hears that loss, and all hear of one whose frames do not fit.
+def judges_as_one(seat: BlockGroups::Seat, rules: Rules) -> bool error[Mishap] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+    expected = try judged_alone(rules)
+    own: mutable OwnedNetwork = try network(samples_of(seat), rules.descent)
+    given = frames(SharedNetworks::place_at(seat, Batch.u32()).samples, samples_of(seat))
+    judged(seat, DenseNetworks::views(&own), rules, given, expected) and refused_to_all(seat, DenseNetworks::views(&own), rules, given)
+
+def judged(seat: BlockGroups::Seat, network: DenseNetwork, rules: Rules, given: Frames, expected: f64) -> bool can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+    catch SharedNetworks::loss_on_processor(network, seat, rules.network, NetworkTrial{}, given.inputs[:], given.targets[:]):
+        loss: fabs(loss - expected) < Near * Near
+        error _: false
+
+# Rank 0 has no targets.
+def refused_to_all(seat: BlockGroups::Seat, network: DenseNetwork, rules: Rules, given: Frames) -> bool can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+    catch SharedNetworks::loss_on_processor(network, seat, rules.network, NetworkTrial{}, given.inputs[:], given.targets[0:0 if seat.rank == 0 else given.targets.count]):
+        _: false
+        error reason: reason == (SharedError.Shape if seat.rank == 0 else SharedError.Parted)
+
+# How many samples of the batch the process at SEAT has.
+def samples_of(seat: BlockGroups::Seat) -> usize:
+    Shares::of(Batch.u64(), seat.sockets.len.u32(), seat.rank).count.usize()
+
 # Whether every process has these very weights.
 def shared(seat: BlockGroups::Seat, weights: view[f32]) -> bool can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
     found: darray[u64] =
@@ -211,6 +241,7 @@ def failing(seat: BlockGroups::Seat, holder: Holder) -> i32 error[Mishap] can[Un
     for number in 0..<5 |rates: f64[2] = [0.02, 0.01]|:
         return number.i32() + 1 if not try learns_as_one(seat, holder, rules(number), rates[:])
     return 6 if not try ends_together(seat, holder)
+    return 7 if not try judges_as_one(seat, rules(0))
     0
 
 def on_device(seat: BlockGroups::Seat, name: cstr, folder: cstr) -> i32 error[Mishap] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic, Blocking.IO, SharedLibrary.Load]:
@@ -225,14 +256,19 @@ def on_device(seat: BlockGroups::Seat, name: cstr, folder: cstr) -> i32 error[Mi
             error _: raise Mishap.Refused
     defer block:
         GpuLibrary::close(device)
+    # Copies on the processor and on a GPU drift apart, so a group has all of them on one kind.
+    return 8 if seat.sockets.len > 1 and (try learns(seat, Holder.Device(device) if seat.rank == 0 else Holder.Processor, 0.02, 0))
     try failing(seat, Holder.Device(device))
 
 def tested(arguments: view[cstr]) -> i32 error[Mishap] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic, Blocking.IO, SharedLibrary.Load, Thread.Sleep]:
     message: mutable u8[512] = []
     group: mutable JoinedGroup[Held] = try joined(message[:])
-    seat = BlockGroups::seat_in(&group, message[:])
     defer block:
         JoinedGroups::leave(move group)
+    try everywhere(BlockGroups::seat_in(&group, message[:]), arguments)
+
+# The tests on the processor, and on the device that the arguments name.
+def everywhere(seat: BlockGroups::Seat, arguments: view[cstr]) -> i32 error[Mishap] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic, Blocking.IO, SharedLibrary.Load]:
     here = try failing(seat, Holder.Processor)
     return try on_device(seat, arguments[1], arguments[2]) if here == 0 and arguments.len > 2
     here + 10 if here != 0 else 0

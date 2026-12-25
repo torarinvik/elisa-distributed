@@ -30,6 +30,13 @@ const enum Verdict of u8:
     # The group cannot answer any more.
     Lost = 3
 
+# Where a process keeps its copy of the network.
+const enum HeldOn of u8:
+    # The caller has not said.
+    Unnamed = 0
+    Processor = 1
+    Device = 2
+
 module BlockGroups:
     public:
         # A process's place in a group that `Group::connect` made. MESSAGE receives what went wrong.
@@ -92,15 +99,18 @@ module BlockGroups:
         """
         Every process's number of samples, once all have the same DIGEST and their
         samples follow each other in rank order. A process whose own arguments are
-        wrong takes part too, so that the others hear of it.
+        wrong takes part too, so that the others hear of it. The processor and a GPU
+        round a step differently, so copies on both would drift apart: all processes
+        have theirs on the processor, or all on a GPU.
         """
-        def introduced(seat: Seat, own: Verdict, first: u32, samples: u32, batch: u32, digest: view[u8]) -> darray[u64] error[SharedError] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+        def introduced(seat: Seat, own: Verdict, held_on: HeldOn, first: u32, samples: u32, batch: u32, digest: view[u8]) -> darray[u64] error[SharedError] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
             words =
-                sent: u64[Introduction] = [own.u8().u64(), first.u64(), samples.u64(), CheckpointFiles::word(digest, 0), CheckpointFiles::word(digest, 8), CheckpointFiles::word(digest, 16), CheckpointFiles::word(digest, 24)]
+                sent: u64[Introduction] = [own.u8().u64(), first.u64(), samples.u64(), CheckpointFiles::word(digest, 0), CheckpointFiles::word(digest, 8), CheckpointFiles::word(digest, 16), CheckpointFiles::word(digest, 24), held_on.u8().u64()]
                 gathered(seat, sent[:])
             raise SharedError.Parted if words.count == 0
             raise SharedError.Parted if own != Verdict.Fine
             raise refused(seat, "another process could not take its part in the training") if any index in 0..<seat.sockets.len where words[index * Introduction] != 0
+            raise refused(seat, "every process must train on the processor or every one on a GPU, since the two round differently") if any index in 0..<seat.sockets.len where words[index * Introduction + 7] != words[7]
             raise refused(seat, "the processes were given different networks, settings or frames to train") if any index, word in words.enumerate() where index % Introduction >= 3 and word != words[index % Introduction]
             _ =
                 covered = for index in 0..<seat.sockets.len |next: u64 = 0| -> next:
@@ -124,7 +134,7 @@ module BlockGroups:
             raise SharedError.Parted if verdict_of(seat, own) != Verdict.Fine
 
     private:
-        const Introduction: usize = 7
+        const Introduction: usize = 8
 
         def refused(seat: Seat, text: sview) -> SharedError:
             _ = Messages::refusal(seat.message, text)

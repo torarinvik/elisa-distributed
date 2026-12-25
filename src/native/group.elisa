@@ -37,8 +37,17 @@ include "./sums.elisa"
 include "./training.elisa"
 include "./placement/placement_interface.elisa"
 
+error MeanError:
+    # The message says why.
+    Refused
+
 module Group:
     public:
+        # A process's part of a mean: its value, and how many samples the value stands for.
+        struct Weighed:
+            value: f64
+            weight: f64
+
         """
         Connects this process, of rank `rank`, to a group whose size is the
         length of `sockets`, where rank 0 listens on `port` at `address`, the
@@ -166,6 +175,34 @@ module Group:
         def sum[Element](rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, route: SumRoute, values: mutable view[Element], room: mutable view[Element], message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
             return ring_sum[Element](rank, sockets, ring, timeout, values, room, message) if SumRoutes::taken(route, Memory::bytes_of[Element](values).u64()) == SumRoute.Ring
             star_sum[Element](rank, sockets, values, room, message)
+
+        """
+        The mean of every process's value by its weight, added in rank order, the
+        same bits on every process. A process that found no value of its own passes
+        none, and then all of them are refused rather than left waiting.
+        """
+        def mean(rank: u32, sockets: view[i32], own: Weighed?, message: mutable view[u8]) -> f64 error[MeanError] can[Unsafe.PointerCast]:
+            sums: mutable f64[3] =
+                if own is given:
+                    [given.value * given.weight, given.weight, 0.0]
+                else:
+                    [0.0, 0.0, 1.0]
+            _ = |sums|
+                arrivals: mutable f64[3] = []
+                raise MeanError.Refused if star_sum[f64](rank, sockets, sums[:], arrivals[0:3 if rank == 0 else 0], message) == 0
+            if sums[2] != 0.0 or not sums[1] > 0.0:
+                _ = Messages::refusal(message, "another process found no value to add to the mean" if own != null else "this process found no value to add to the mean") if sums[2] != 0.0 else Messages::refusal(message, "the weights of a mean must add up to more than nought")
+                raise MeanError.Refused
+            sums[0] / sums[1]
+
+        # The same for C, where GIVEN is nought on a process that found no value.
+        def mean_of(rank: u32, sockets: view[i32], value: f64, weight: f64, given: u32, found: mutable f64&, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
+            own: Weighed? = Weighed{value: value, weight: weight} if given != 0 else null
+            catch mean(rank, sockets, own, message):
+                mean:
+                    found <- mean
+                    SUCCEEDED
+                error _: 0
 
         # Each left subtree receives one factor from its right subtree.
         # Root edges use the star. Other edges form disjoint leftward
@@ -375,6 +412,7 @@ export fn elisa_group_sum_route(route: u32, bytes: u64) -> u32 = Group::sum_rout
 export fn elisa_group_sum_room(route: u32, rank: u32, size: u32, count: usize, width: usize) -> usize = Group::sum_room
 export fn elisa_group_sum_f32(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, route: u32, values: mutable view[f32], room: mutable view[f32], message: mutable view[u8]) -> i32 = Group::sum_f32
 export fn elisa_group_sum_f64(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, route: u32, values: mutable view[f64], room: mutable view[f64], message: mutable view[u8]) -> i32 = Group::sum_f64
+export fn elisa_group_mean(rank: u32, sockets: view[i32], value: f64, weight: f64, given: u32, found: mutable f64&, message: mutable view[u8]) -> i32 = Group::mean_of
 export fn elisa_group_exchange_block(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, use_ring: u32, share: usize, batch: usize, gradient: mutable view[f32], calibration: mutable view[f32], loss: mutable view[f64], sums: mutable view[f64], scratch: mutable view[f64], message: mutable view[u8]) -> i32 = Group::exchange_block
 export fn elisa_group_tree(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, stride: u32, local: view[f64], incoming: mutable view[f64], message: mutable view[u8]) -> i32 = Group::tree
 export fn elisa_group_pair(rank: u32, sockets: view[i32], ring: view[i32], timeout: u32, local: view[f64], incoming: mutable view[f64], message: mutable view[u8]) -> i32 = Group::pair

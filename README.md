@@ -272,7 +272,7 @@ processes' have nothing in common, or until a loss is infinite, which raises
 | `DataParallelNetwork(network, group=..., device=..., threads=1)` | Shares `network`, a `MultilayerGLE` for the whole batch, out among the processes. Every process passes the same network. |
 | `from_widths`, `from_state_dict`, `load` | Build the network, as `MultilayerGLE` would. `load` reads the file on rank 0 only. |
 | `train_blocks(inputs, targets, ...)` | Trains with exact credit over blocks; returns the whole batch's loss. A `before_step` function sees each block with the whole batch's gradient and losses. |
-| `evaluate(inputs, targets, ...)` | The whole batch's loss with learning off. |
+| `evaluate(inputs, targets, ...)` | The whole batch's loss with learning off. Where one process cannot evaluate, the others raise a `GroupError`. |
 | `state_dict()`, `network()` | The whole network, every sample's state included, on every process. |
 | `save(path)` | Rank 0 writes the whole network in the format `MultilayerGLE.load` reads. |
 | `checkpoint(path)`, `resume(path)` | Writes and reads everything the training carries on, as [Stop and go on](#stop-and-go-on) describes. |
@@ -344,6 +344,9 @@ JoinedGroups::leave(move group)
 
 The files in [`placement/`](src/native/placement) hold a process's place, its
 share of the work and the joined group. They need nothing of Elisa Learn's.
+
+`SharedNetworks::loss_on_processor` and `loss_on_device` give every process the
+loss of the whole batch, with learning off.
 
 Whoever trains by other calls that pause after each block handles their effects
 with `AddingUp` and `Agreeing` of

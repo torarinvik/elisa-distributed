@@ -47,6 +47,12 @@ static void member(uint32_t rank, uint16_t port, const char *prefix) {
         }
     }
     REQUIRE(elisa_group_sum_room(1, 3, 3, 5, 8) == 0);
+    /* 1, 2 and 3 by the weights 3, 2 and 1. A process without a value has all refused, and the group goes on. */
+    double mean = 0;
+    REQUIRE(elisa_group_mean(rank, sockets, MEMBERS, rank + 1.0, 3.0 - rank, 1, &mean, message, sizeof message) && mean == 10.0 / 6.0);
+    REQUIRE(!elisa_group_mean(rank, sockets, MEMBERS, 1.0, 1.0, rank != 1, &mean, message, sizeof message));
+    REQUIRE(strstr((char *)message, rank == 1 ? "this process found no value" : "another process found no value") != NULL);
+    REQUIRE(!elisa_group_mean(rank, sockets, MEMBERS, 1.0, 0.0, 1, &mean, message, sizeof message));
     REQUIRE(!elisa_group_sum_f64(rank, sockets, MEMBERS, ring, 2, 20, 3, values, 2, arrivals, 2, message, sizeof message) &&
             strstr((char *)message, "route") != NULL);
     REQUIRE(elisa_group_tree(rank, sockets, MEMBERS, ring, 2, 20, 2, local, 2, incoming, 2, message, sizeof message));
