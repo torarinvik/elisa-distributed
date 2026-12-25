@@ -23,7 +23,7 @@ for place, value in source.enumerate() |totals: f32[COUNT] = [], total: f32 = 0.
     totals[place] <- total
 ```
 
-* Fill the elements of an array or view with one store into a slice, not with a loop that stores at an index, wherever the store is the better form: for copies, conversions, clearing, arithmetic on each element and updates in place. The store needs no memory of its own, and both lengths must agree, which is checked once. Keep the loop where it does more or reads better: it carries a value from one element to the next, fills several arrays in one pass, leaves elements out or stops early. A new array of its own is a comprehension, and a plain copy of one is `clone()`. Several values are added to a list with one `extend([first, second, third])`, not with a `push` for each.
+* Fill the elements of an array or view with one store into a slice, not with a loop that stores at an index, wherever the store is the better form: for copies, conversions, clearing, arithmetic on each element and updates in place. The store needs no memory of its own, and both lengths must agree, which is checked once. Keep the loop where it does more or reads better: it carries a value from one element to the next, fills several arrays in one pass, leaves elements out or stops early. A new array of its own is a comprehension, and a plain copy of one is `clone()`.
 
 ```elisa
 output[0:places.len] <- places                            # copies
@@ -31,6 +31,8 @@ output[0:places.len] <- [place * 2 for place in places]   # computes each elemen
 output[:] <- [0 for _ in output]                          # clears
 sums[:] += [value * weight for value in values]           # adds to each element
 ```
+
+* Every `push` is a possible flaw. Use it only where the better tools are not adequate: a comprehension makes a new list, `extend` adds a view, a comprehension or a written list, `clone()` copies, and a slice store fills. A `push` is right for one value that is added when something happens, and in a loop whose steps also change something else or read the list made so far.
 
 * Use modules including submodules with good public/private hygiene, do not allow code to live outside modules unless you have a good reason
 
