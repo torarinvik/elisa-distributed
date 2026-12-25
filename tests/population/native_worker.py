@@ -101,9 +101,21 @@ def aged(group: ProcessGroup) -> dict[str, Any]:
     return {"report": report, "calls": calls}
 
 
+def one_with_moments() -> list[Any]:
+    """Checkpoints of networks of which only the first has trained, and keeps the averages of Adam."""
+    return trained_apart()[-1:] + GLEPopulation.from_widths(COUNT - 1, BATCH, WIDTHS, seed=9).state_dicts()
+
+
+def keeping(group: ProcessGroup) -> dict[str, Any]:
+    """Only rank 0 has a network that keeps moments, and the fit needs none."""
+    population = DistributedPopulation.from_state_dicts(one_with_moments(), group=group)
+    report, calls = fitted(population, {})
+    return {"losses": report[0], "calls": calls, "weights": [state["layers"][0]["weights"][0] for state in report[-1]]}
+
+
 def mixed(group: ProcessGroup) -> dict[str, Any]:
     """Only rank 0's share holds networks of two kinds, which no population takes, and afterwards the group goes on."""
-    networks = [MultilayerGLE([DenseGLE.initialized(BATCH, 3, 2, seed=place, activation="tanh" if place == 0 else "logistic")])
+    networks = [MultilayerGLE([DenseGLE.initialized(BATCH, 3, 2, seed=place, activation="logistic" if place == 1 else "tanh")])
                 for place in range(COUNT)]
     try:
         DistributedPopulation.from_state_dicts([network.state_dict() for network in networks], group=group)
@@ -199,6 +211,6 @@ def refused(group: ProcessGroup) -> dict[str, Any]:
 
 if __name__ == "__main__":
     with ProcessGroup.from_environment(timeout=30) as members:
-        case, folder = {"alike": alike, "aged": aged, "mixed": mixed, "withdrawn": withdrawn, "different": different,
+        case, folder = {"alike": alike, "aged": aged, "keeping": keeping, "mixed": mixed, "withdrawn": withdrawn, "different": different,
                         "diverging": diverging, "refused": refused}[sys.argv[1]], Path(sys.argv[2])
         (folder / f"{members.rank}.json").write_text(json.dumps(case(members)))

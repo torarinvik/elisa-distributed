@@ -51,6 +51,15 @@ while they train. They exchange only what reports on every network:
 Predictions stay with the process that made them, since rates are large
 and a score needs only its own networks'.
 
+All networks of a population are of one kind: each layer has the same
+activation, and time constants or backward weights of its own in every network
+or in none. That holds across processes too. Shares of one kind each, but not
+of the same, are refused with a `ValueError` on every process, so that whether
+networks go together does not depend on how many processes share them.
+Networks may have taken different numbers of steps and keep different moments.
+In Elisa, `made` and `shared_out` give every process networks of one kind, and
+a fit of others is refused on all of them.
+
 A population needs the library that `make population CORE=../elisa-learn` builds,
 and raises an `ImportError` without it. The library brings every network's
 losses together and takes all passes of a `fit` in one native call on each

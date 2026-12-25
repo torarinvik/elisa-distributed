@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, TypeVar, overload
 
 from elisa_learn import DeviceChunk, GLEPopulation, MultilayerGLE, PopulationFitting
 from elisa_learn._workflow import _fit_history
+from elisa_learn.networks._native_fit import _extras
 
 from ._group import _MESSAGE_BYTES, GroupError
 from ._population_library import population_library
@@ -95,11 +96,12 @@ class DistributedPopulation(PopulationFitting):
                 raise ValueError(f"rank {group.rank} of {group.size} trains networks {owned.start} to {owned.stop - 1} "
                                  f"of {count}, so it needs {len(owned)} networks, not {len(members)}")
             own = {"count": index(count),
-                   "shape": [(layer.batch, layer.inputs, layer.outputs) for layer in members[0].layers]}
+                   "layers": [(layer.batch, layer.inputs, layer.outputs, layer.activation, *_extras(layer))
+                              for layer in members[0].layers]}
         described = _heard(group, own)
         if any(other != described[0] for other in described):
             raise ValueError("every process must build its share of one population, with the same number of networks, "
-                             f"batch size and layer widths; the processes described {described}")
+                             f"batch size, layer widths and kinds of layers; the processes described {described}")
         with _telling_all(group):
             self._adopt(GLEPopulation(members, device=device), group, owned, index(count))
         _heard(group, {})

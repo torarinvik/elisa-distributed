@@ -54,6 +54,17 @@ class NativeFitTest(unittest.TestCase):
                     self.assertEqual(report["report"][:3], expected[:3])
                 self.assertEqual([state for report in reports for state in report["report"][3]], expected[3])
 
+    def test_networks_that_keep_different_moments_learn_as_in_one_process(self) -> None:
+        population = GLEPopulation.from_state_dicts(native_worker.one_with_moments())
+        history = population.fit(native_worker.frames(1, 3), native_worker.frames(2, 2), **native_worker.TIMING, epochs=12, eta=0.05)
+        weights = [state["layers"][0]["weights"][0] for state in population.state_dicts()]
+        for processes in (2, 3):
+            with self.subTest(processes=processes):
+                reports = self.reports("keeping", processes)
+                for report in reports:
+                    self.assertEqual((report["calls"], report["losses"]), (1, json.loads(json.dumps(history))))
+                self.assertEqual([weight for report in reports for weight in report["weights"]], weights)
+
     def test_networks_of_two_kinds_are_refused_on_every_process(self) -> None:
         first, second = self.reports("mixed", 2)
         self.assertEqual([first["error"], second["error"]], ["ValueError", "GroupError"])

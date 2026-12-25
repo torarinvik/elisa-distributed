@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 import unittest
 from unittest.mock import patch
 
-from elisa_learn import GLEPopulation, MultilayerGLE
+from elisa_learn import DenseGLE, GLEPopulation, MultilayerGLE
 from elisa_le_distributed import DistributedPopulation, GroupError, ProcessGroup, _population, _population_library
 from elisa_le_distributed._population_library import population_library
 from harness import TESTS, TIMEOUT, free_port, in_threads, launched
@@ -144,6 +144,17 @@ class FailingProcessTest(unittest.TestCase):
         self.assertRegex(f"{type(other).__name__}: {other}", "^GroupError: .*rank 0 could not .* needs 1 networks, not 0")
         for outcome in of_sizes((3, 4)):
             self.assertRegex(f"{type(outcome).__name__}: {outcome}", "^ValueError: every process must build its share")
+
+    def test_shares_of_different_kinds_are_refused_by_all(self) -> None:
+        """Each process has networks of one kind, which one process with all of them would refuse too."""
+        for name, other in {"logistic": {"activation": "logistic"}, "tau_m": {"tau_m": [2.0, 2.0]}}.items():
+            def work(rank: int, group: ProcessGroup, options: dict[str, Any] = other) -> object:
+                layer = DenseGLE(2, 1, 2, [[0.1], [0.2]], **{"activation": "tanh", **(options if rank else {})})
+                return DistributedPopulation([MultilayerGLE([layer])], group=group, count=2)
+
+            with self.subTest(other=name):
+                for outcome in self.outcomes(work):
+                    self.assertRegex(f"{type(outcome).__name__}: {outcome}", f"^ValueError: .* kinds of layers; .*'tanh'.*'{name}'")
 
     def test_a_missing_library_is_named_and_refused_by_all(self) -> None:
         self.addCleanup(population_library.cache_clear)
