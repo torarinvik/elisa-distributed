@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 from array import array
+from contextlib import contextmanager, suppress
+from ctypes import create_string_buffer
+from itertools import chain
 import json
 from operator import index
 import os
@@ -11,11 +14,13 @@ from typing import TYPE_CHECKING, Any, TypeVar, overload
 from elisa_learn import DeviceChunk, GLEPopulation, MultilayerGLE, PopulationFitting
 from elisa_learn._workflow import _fit_history
 
+from ._group import _MESSAGE_BYTES, GroupError
+from ._population_library import population_library
 from ._shards import owner_of, shard_bounds
 from ._shared_fit import check_together, taken_together
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Sequence
     from typing import SupportsIndex
 
     from elisa_learn import FitHistory
@@ -31,12 +36,6 @@ if TYPE_CHECKING:
     Lessons = tuple[PopulationFrames, PopulationFrames]
 
 _Entry = TypeVar("_Entry")
-
-
-def _doubles(data: bytes) -> array[float]:
-    values = array("d")
-    values.frombytes(data)
-    return values
 
 
 class DistributedPopulation(PopulationFitting):
@@ -73,7 +72,14 @@ class DistributedPopulation(PopulationFitting):
             raise ValueError(f"rank {group.rank} of {group.size} trains networks {owned.start} to {owned.stop - 1} of "
                              f"{count}, so it needs {len(owned)} networks, not {len(members)}")
         self._adopt(GLEPopulation(members, device=device), group, owned, index(count))
+        try:
+            population_library()
+        except (ImportError, OSError, RuntimeError):
+            group.all_gather_objects(None)
+            raise
         described = group.all_gather_objects({"count": self._count, "shape": [list(layer) for layer in self._shape]})
+        if None in described:
+            raise GroupError(f"rank {group.rank} of {group.size}: another process lacks the library for populations")
         if any(other != described[0] for other in described):
             raise ValueError("every process must build its share of one population, with the same number of networks, "
                              f"batch size and layer widths; the processes described {described}")
@@ -156,25 +162,26 @@ class DistributedPopulation(PopulationFitting):
     def train(self, inputs: PopulationFrames | DeviceChunk, targets: PopulationFrames | DeviceChunk,
               **settings: Unpack[TrainingSettings]) -> tuple[float, ...]:
         """Train every network on its own chunk and return every network's loss, as `GLEPopulation.train` does."""
-        return self._gathered(self._local.train(self._own(inputs, "inputs"), self._own(targets, "targets"), **settings))
+        with self._telling():
+            own = self._local.train(self._own(inputs, "inputs"), self._own(targets, "targets"), **settings)
+        return tuple(self._gathered(own))
 
     def train_blocks(self, inputs: PopulationFrames, targets: PopulationFrames,
                      **settings: Unpack[PopulationBlockSettings]) -> tuple[float, ...]:
         """Train every network with exact credit over blocks and return every network's loss, as
         `GLEPopulation.train_blocks` does, on a GPU."""
-        return self._gathered(self._local.train_blocks(self._own(inputs, "inputs"), self._own(targets, "targets"),
-                                                       **settings))
+        with self._telling():
+            own = self._local.train_blocks(self._own(inputs, "inputs"), self._own(targets, "targets"), **settings)
+        return tuple(self._gathered(own))
 
     def train_sequences(self, inputs: PopulationSequences, targets: PopulationSequences,
                         **settings: Unpack[SequenceSettings]) -> tuple[tuple[float, ...], ...]:
         """Train every network on its own sequences and return, for each sequence, every network's loss, as
         `GLEPopulation.train_sequences` does, on a GPU."""
-        local = self._local.train_sequences(self._own(inputs, "inputs"), self._own(targets, "targets"), **settings)
-        parts = [_doubles(part) for part in self._group.all_gather_bytes(
-            array("d", [loss for sequence in local for loss in sequence]).tobytes())]
-        widths = [len(shard_bounds(self._count, self._group.size, rank)) for rank in range(self._group.size)]
-        return tuple(tuple(loss for part, width in zip(parts, widths) for loss in part[turn * width:(turn + 1) * width])
-                     for turn in range(len(local)))
+        with self._telling():
+            own = self._local.train_sequences(self._own(inputs, "inputs"), self._own(targets, "targets"), **settings)
+        losses = self._gathered(chain.from_iterable(own), len(own))
+        return tuple(tuple(losses[first:first + self._count]) for first in range(0, len(losses), self._count))
 
     def to_device(self, inputs: PopulationFrames, targets: PopulationFrames) -> tuple[DeviceChunk, DeviceChunk]:
         """This process's networks' inputs and targets kept on its device, as `GLEPopulation.to_device` keeps them,
@@ -184,8 +191,9 @@ class DistributedPopulation(PopulationFitting):
     def evaluate(self, inputs: PopulationFrames, targets: PopulationFrames,
                  **settings: Unpack[EvaluationSettings]) -> tuple[float, ...]:
         """Every network's loss with learning off, as `GLEPopulation.evaluate` gives it."""
-        return self._gathered(self._local.evaluate(self._own(inputs, "inputs"), self._own(targets, "targets"),
-                                                   **settings))
+        with self._telling():
+            own = self._local.evaluate(self._own(inputs, "inputs"), self._own(targets, "targets"), **settings)
+        return tuple(self._gathered(own))
 
     def predict(self, inputs: PopulationFrames, **settings: Unpack[EvaluationSettings]) -> list[memoryview[float]]:
         """The output rates of this process's networks, one view per network, as `GLEPopulation.predict` gives
@@ -284,17 +292,37 @@ class DistributedPopulation(PopulationFitting):
 
     def _scores(self, score: Callable[[DistributedPopulation], Iterable[float]]) -> tuple[float, ...]:
         """Every network's score, from what `score` gives this process's networks."""
-        local = tuple(map(float, score(self)))
-        if len(local) != len(self._networks):
-            raise ValueError(f"score must return one number for each of this process's {len(self._networks)} "
-                             f"networks, not {len(local)}")
-        return self._gathered(local)
+        with self._telling():
+            local = tuple(map(float, score(self)))
+            if len(local) != len(self._networks):
+                raise ValueError(f"score must return one number for each of this process's {len(self._networks)} "
+                                 f"networks, not {len(local)}")
+        return tuple(self._gathered(local))
 
-    def _gathered(self, values: Iterable[float]) -> tuple[float, ...]:
-        """Every process's `values`, one per network of its own, as one tuple in the order of the whole
+    def _gathered(self, values: Iterable[float], rows: int = 1) -> array[float]:
+        """Every process's `values`, which hold `rows` times one per network of its own, in the order of the whole
         population."""
-        parts = self._group.all_gather_bytes(array("d", values).tobytes())
-        return tuple(value for part in parts for value in _doubles(part))
+        everyone = array("d", bytes(8 * rows * self._count))
+        self._told(rows, array("d", values), True, everyone)
+        return everyone
+
+    @contextmanager
+    def _telling(self) -> Iterator[None]:
+        """Tell the other processes where this one fails before it has any values, so that they do not wait for them."""
+        try:
+            yield
+        except BaseException:
+            with suppress(GroupError):
+                self._told(0, array("d"), False, array("d"))
+            raise
+
+    def _told(self, rows: int, own: array[float], given: bool, everyone: array[float]) -> None:
+        """One call of the library's `elisa_population_values`."""
+        message = create_string_buffer(_MESSAGE_BYTES)
+        status = self._group._lent(lambda rank, sockets, size, timeout: population_library().elisa_population_values(
+            self._count, rows, *own.buffer_info(), given, *everyone.buffer_info(), rank, sockets, size, timeout, message, _MESSAGE_BYTES))
+        if status:
+            raise GroupError(self._group._described(message))
 
     @overload
     def _own(self, values: list[_Entry], name: str) -> Sequence[_Entry]: ...

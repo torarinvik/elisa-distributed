@@ -80,10 +80,10 @@ class NativeFitTest(unittest.TestCase):
                 kind, text = report["said"][own]
                 self.assertEqual(kind, "TypeError")
                 self.assertIn(f"own {name}", text)
-        for name in ("train", "evaluate", "reset_state", "save", "state_dicts", "load_state_dicts", "no library"):
+        for name in ("train", "evaluate", "reset_state", "save", "state_dicts", "load_state_dicts"):
             with self.subTest(name=name):
-                self.assertEqual(second["said"][name][0], "ImportError" if name == "no library" else "TypeError")
-                self.assertIn("make population" if name == "no library" else f"own {name}", second["said"][name][1])
+                self.assertEqual(second["said"][name][0], "TypeError")
+                self.assertIn(f"own {name}", second["said"][name][1])
                 self.assertEqual(first["said"][name][0], "GroupError")
                 self.assertIn("another process could not take its part", first["said"][name][1])
 

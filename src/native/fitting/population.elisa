@@ -1,7 +1,8 @@
 """
-The C interface of a fit whose networks are shared out among processes. The
-library holds the transport of `group.elisa` too, whose connections the fit
-borrows. The networks, settings and statuses are those of Elisa Learn's
+The C interface of a population whose networks are shared out among processes:
+its fit here, and every network's numbers and its file in
+`population_calls.elisa`. The library holds the transport of `group.elisa` too,
+whose connections these calls borrow. The networks, settings and statuses are those of Elisa Learn's
 `elisa_learn_networks.elisa`.
 
 A process passes the networks it trains, the frames for them, and the rank and
@@ -11,6 +12,10 @@ room for every network of all the processes in each pass, those of rank 0
 first. The statuses are Elisa Learn's: 13 says that another process ended the
 fit or the group was lost, and `message` says how. When any process's
 `cancelled` is set, the fit ends as cancelled on all of them.
+
+A process has the networks that `elisa_group_share` gives it. Where there are
+fewer networks than processes, it may have none: it then passes the counts of a
+network without cells, and no frames.
 """
 include "../group.elisa"
 include "std:sha256.elisa"
@@ -18,6 +23,7 @@ include "std:elisacore_fmt_float.elisa"
 include "interface/flag.elisa"
 include "interface/network_settings.elisa"
 include "./population_fit.elisa"
+include "../populations/population_calls.elisa"
 
 module PopulationInterface:
     private:

@@ -12,6 +12,7 @@ import threading
 import time
 from pathlib import Path
 from random import Random
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
@@ -26,6 +27,7 @@ from elisa_le_distributed import (
     _population,
     _shared_fit,
 )
+from elisa_le_distributed._population_library import population_library
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -127,10 +129,10 @@ def interrupted_once_it_learns(function: Callable[..., int]) -> Callable[..., in
 def withdrawn(group: ProcessGroup) -> dict[str, Any]:
     """One process is interrupted in a long fit, and the others learn of it."""
     population = DistributedPopulation.from_widths(COUNT, BATCH, WIDTHS, group=group, seed=5)
-    function = _shared_fit._function()
+    function = population_library().elisa_population_fit
     learning = interrupted_once_it_learns(function) if group.rank == 1 else function
     try:
-        with patch.object(_shared_fit, "_function", lambda: learning):
+        with patch.object(_shared_fit, "population_library", lambda: SimpleNamespace(elisa_population_fit=learning)):
             fitted(population, {}, epochs=1_000_000)
     except (GroupError, KeyboardInterrupt) as error:
         return {"error": type(error).__name__, "message": str(error)}
@@ -183,11 +185,6 @@ def refused(group: ProcessGroup) -> dict[str, Any]:
         fit(name, population)
     fit("a class of the caller's", made(Watching))
     fit("a class without methods", made(Named))
-    path = _shared_fit.library_path("_nowhere") if group.rank == 1 else _shared_fit.library_path("_population_fit")
-    _shared_fit._function.cache_clear()
-    with patch.object(_shared_fit, "library_path", lambda _: path):
-        fit("no library", made())
-    _shared_fit._function.cache_clear()
 
     class Counting(ProcessGroup):
         def all_gather_bytes(self, payload: bytes) -> list[bytes]:

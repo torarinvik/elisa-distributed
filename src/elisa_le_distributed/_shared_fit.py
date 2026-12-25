@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-from ctypes import c_int32, c_uint32, create_string_buffer
-from functools import lru_cache
+from ctypes import create_string_buffer
 from typing import TYPE_CHECKING, Final
 
 from elisa_learn._callers import refuse_own
 
 from ._group import _MESSAGE_BYTES, COLLECTIVES, GroupError, ProcessGroup
-from ._transport_library import VIEW, checked, library_path
+from ._population_library import population_library
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -25,33 +24,17 @@ _CANNOT: Final = b"\0"
 _READY: Final = b"\1"
 
 
-@lru_cache(maxsize=1)
-def _function() -> Callable[..., int]:
-    """The library's one function."""
-    from elisa_learn.networks._dense_network import SIGNATURES
-
-    path = library_path("_population_fit")
-    if not path.is_file():
-        raise ImportError(f"{path.name}, which takes the passes of a population's fit, is missing: build it with "
-                          "`make population`")
-    function = checked(path, "make population").elisa_population_fit
-    function.argtypes = [*SIGNATURES["fit"], c_uint32, *VIEW, c_uint32, *VIEW]
-    function.restype = c_int32
-    return function
-
-
 # What a fit takes from its population, which the library does itself. A version of a caller's own would be passed over.
 _TAKEN: Final = ("train", "evaluate", "reset_state", "save", "state_dicts", "load_state_dicts")
 
 
 def check_together(population: DistributedPopulation, kind: type[DistributedPopulation]) -> None:
-    """Raise on every process where one of them has no library, or a method of its own that the library would not call."""
+    """Raise on every process where one of them has a method of its own that the library would not call."""
     group = population.group
     refuse_own(group, ProcessGroup, COLLECTIVES, "form a ProcessGroup, whose connections the library uses")
     try:
-        _function()
         refuse_own(population, kind, _TAKEN, "pass `callback`, `score` or `checkpoint` to `fit`, or call `train` in a loop of your own")
-    except (ImportError, RuntimeError, TypeError):
+    except TypeError:
         group.all_gather_bytes(_CANNOT)
         raise
     if _CANNOT in group.all_gather_bytes(_READY):
@@ -65,7 +48,7 @@ def taken_together(group: ProcessGroup, everyone: int,
 
     `prepared` gives the function that trains this process's networks beside the companions it is handed.
     """
-    function = _function()
+    function = population_library().elisa_population_fit
     try:
         take = prepared()
     except (TypeError, ValueError):

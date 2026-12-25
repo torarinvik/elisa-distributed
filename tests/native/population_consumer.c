@@ -67,6 +67,30 @@ static void member(uint32_t rank, uint16_t port, const char *prefix) {
     REQUIRE(memcmp(whole, shared, sizeof whole) == 0);
     REQUIRE(memcmp(one + first * cells_of_one, part, (last - first) * cells_of_one * sizeof *part) == 0);
     REQUIRE(whole[PASSES * NETWORKS - 1] < whole[NETWORKS - 1]);
+    /* Two values for each network, row after row, are heard by both. One process that has none tells the other. */
+    double own[2 * NETWORKS], all_values[2 * NETWORKS];
+    size_t here = last - first;
+    for (size_t row = 0; row < 2; row++)
+        for (size_t index = 0; index < here; index++) own[row * here + index] = 10.0 * row + first + index;
+    REQUIRE(elisa_population_values(NETWORKS, 2, own, 2 * here, 1, all_values, 2 * NETWORKS, rank, sockets, MEMBERS, 20, message, sizeof message) == 0);
+    for (size_t index = 0; index < 2 * NETWORKS; index++) REQUIRE(all_values[index] == 10.0 * (index / NETWORKS) + index % NETWORKS);
+    REQUIRE(elisa_population_values(NETWORKS, 2, own, 2 * here, rank, all_values, 2 * NETWORKS, rank, sockets, MEMBERS, 20, message, sizeof message) == 13);
+    REQUIRE(elisa_population_values(NETWORKS, 2, own, 2 * here - rank, 1, all_values, 2 * NETWORKS, rank, sockets, MEMBERS, 20, message, sizeof message) == (rank == 0 ? 13 : 1));
+    REQUIRE(rank != 0 || strstr((char *)message, "another process") != NULL);
+    /* The file is that of the whole population. */
+    char path[1200];
+    uint64_t counts[COUNTS], widths[] = {INPUTS, HIDDEN, 1}, activations[] = {1, 0}, extras[] = {0, 0}, sizes[2];
+    shared_prefix(path, sizeof path, "s", port);
+    REQUIRE(elisa_learn_network_describe(counts, COUNTS, BATCH, widths, 3, activations, 2, extras, 2, 0) == 0);
+    REQUIRE(elisa_population_save(counts, COUNTS, part, here * cells_of_one, NETWORKS, 0, path, rank, sockets, MEMBERS, 20, message, sizeof message) == 0);
+    if (rank == 0) {
+        float *read = calloc(NETWORKS * cells_of_one, sizeof *read);
+        REQUIRE(read != NULL && elisa_learn_network_saved_sizes(path, &sizes[0], 1, &sizes[1], 1) == 0 && sizes[1] == NETWORKS * cells_of_one);
+        REQUIRE(elisa_learn_network_load(counts, COUNTS, read, NETWORKS * cells_of_one, path) == 0);
+        REQUIRE(memcmp(read, one, NETWORKS * cells_of_one * sizeof *one) == 0 && remove(path) == 0);
+        free(read);
+    }
+    REQUIRE(elisa_population_save(counts, COUNTS, part, here * cells_of_one, NETWORKS, 2, path, rank, sockets, MEMBERS, 20, message, sizeof message) == 1);
     /* One process's own mistake ends the fit of both, and the group stays usable. */
     free(fitted(rank, sockets, MEMBERS, first, last, shared, rank == 0 ? NAN : 0.05, PASSES, rank == 0 ? 11 : 13));
     REQUIRE(rank == 0 || strstr((char *)message, "another process") != NULL);

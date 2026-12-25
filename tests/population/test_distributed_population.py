@@ -1,16 +1,21 @@
 """A population shared out among processes trains to the same bits as one trained in a single process."""
 from __future__ import annotations
 
+from functools import partial
 import json
 from pathlib import Path
 import tempfile
-from typing import Any
+from typing import TYPE_CHECKING, Any
 import unittest
+from unittest.mock import patch
 
 from elisa_learn import GLEPopulation, MultilayerGLE
-from elisa_le_distributed import DistributedPopulation, ProcessGroup
-from harness import TESTS, free_port, launched
+from elisa_le_distributed import DistributedPopulation, GroupError, ProcessGroup, _population
+from harness import TESTS, TIMEOUT, free_port, in_threads, launched
 from population import scenario
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 WORKER = TESTS / "population" / "worker.py"
 
@@ -91,6 +96,43 @@ class OneProcessTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "score must return one number for each"):
             self.population.fit(frames, targets, epochs=1, eta=0.1, validation=(frames, targets),
                                 score=lambda population: [1.0], dt=1.0, tau_m=1.0, tau_r=1.0)
+
+
+class FailingProcessTest(unittest.TestCase):
+    """One process that cannot do its part tells the others, which would wait for it until their timeout."""
+
+    def outcomes(self, work: Callable[[int, ProcessGroup], object]) -> list[Any]:
+        port = free_port()
+
+        def run(rank: int) -> object:
+            with ProcessGroup(rank, 2, port=port, timeout=TIMEOUT) as group:
+                return work(rank, group)
+
+        return in_threads(2, run)
+
+    def test_the_others_hear_of_it_and_the_group_goes_on(self) -> None:
+        inputs, targets, timing = [[[[0.0, 1.0]] * 2]] * 3, [[[[0.5]] * 2]] * 3, {"dt": 1.0, "tau_m": 1.0, "tau_r": 1.0}
+
+        def work(rank: int, group: ProcessGroup) -> tuple[list[str], tuple[float, ...]]:
+            population = DistributedPopulation.from_widths(3, 2, (2, 3, 1), group=group, seed=1)
+            refused = []
+            for call in (partial(population.train, eta=0.1), population.evaluate):
+                try:
+                    call(inputs, targets if rank == 0 else targets[:1] * 2, **timing)
+                except (GroupError, ValueError) as error:
+                    refused.append(f"{type(error).__name__}: {error}")
+            return refused, population.evaluate(inputs, targets, **timing)
+
+        heard, told = self.outcomes(work)
+        for text in heard[0]:
+            self.assertRegex(text, "^GroupError: .*another process could not take its part")
+        self.assertRegex(" ".join(told[0]), "^ValueError.* ValueError")
+        self.assertEqual(heard[1], told[1])
+
+    def test_a_missing_library_is_named_and_refused_by_all(self) -> None:
+        with patch.object(_population, "population_library", side_effect=[None, ImportError("make population")]):
+            outcomes = self.outcomes(lambda _, group: DistributedPopulation.from_widths(3, 2, (2, 3, 1), group=group))
+        self.assertEqual({type(outcome) for outcome in outcomes}, {GroupError, ImportError})
 
 
 if __name__ == "__main__":

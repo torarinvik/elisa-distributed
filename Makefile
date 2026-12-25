@@ -185,6 +185,7 @@ build/elisa_ridge.h: src/native/fitting/ridge_interface.elisa $(FITTING_SOURCES)
 # a product and a sum, which a ridge fit must not.
 POPULATION := src/elisa_le_distributed/_population_fit$(EXTENSION)
 POPULATION_SOURCES := src/native/fitting/population.elisa src/native/fitting/population_fit.elisa $(NATIVE_SOURCES) \
+	$(wildcard src/native/populations/*.elisa) src/native/blocks/block_group.elisa $(wildcard $(CORE)/src/checkpoints/*.elisa) \
 	$(wildcard $(CORE)/src/*.elisa $(CORE)/src/networks/*.elisa $(CORE)/src/matrices/*.elisa) $(CORE)/src/objectives/grouping.elisa \
 	$(CORE)/src/control/cancellation.elisa $(CORE)/src/interface/flag.elisa $(CORE)/src/interface/network_settings.elisa
 .PHONY: population

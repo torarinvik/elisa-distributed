@@ -64,6 +64,10 @@ module SharedPopulations:
         def views(own: mutable SharedPopulation&) -> PopulationShare can[Abort.Panic]:
             PopulationShare{networks: DenseNetworks::views(&own.networks), first: own.first, whole: own.whole}
 
+        # Whether the arrays hold so many whole networks.
+        def holds(networks: DenseNetwork, count: u64) -> bool can[Abort.Panic]:
+            networks.counts.len >= NetworkLayout::Fixed and networks.counts.len >= shared_length(networks.counts) and size_of_one(networks.counts) > 0 and counted(networks) == count
+
         # How many networks this process has.
         def count(own: PopulationShare) -> usize can[Abort.Panic]:
             counted(own.networks).usize()

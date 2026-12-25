@@ -1,0 +1,67 @@
+"""What C callers ask of a population that is shared out: every network's numbers, and its file."""
+include "./population_files.elisa"
+
+module PopulationCalls:
+    private:
+        const Success: i32 = 0
+        const Shape: i32 = 1
+        const Storage: i32 = 6
+        const Format: i32 = 7
+        const Parted: i32 = 13
+
+        # What a call that never trains can meet.
+        def status(reason: SharedError) -> i32:
+            match reason:
+                SharedError.Shape: Shape
+                SharedError.Storage: Storage
+                SharedError.Format: Format
+                _: Parted
+
+        def seat_of(rank: u32, sockets: view[i32], timeout: u32, message: mutable view[u8]) -> BlockGroups::Seat can[Abort.Panic]:
+            BlockGroups::Seat{rank: rank, timeout: timeout, sockets: sockets, ring: sockets[0:0], message: message}
+
+        def present(rank: u32, sockets: view[i32], timeout: u32, whole: u64) -> bool:
+            rank.usize() < sockets.len and timeout > 0 and whole > 0
+
+    public:
+        """
+        Every network's values, ROWS times one for each of WHOLE networks. OWN has those of
+        this process's networks, row after row. A process that has none because it failed
+        says so with GIVEN nought, whatever else it passes; the others are refused then.
+        """
+        def values(whole: u64, rows: u64, own: view[f64], given: u32, all_values: mutable view[f64], rank: u32, sockets: view[i32], timeout: u32, message: mutable view[u8]) -> i32 can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            return Shape if not present(rank, sockets, timeout, whole)
+            seat = seat_of(rank, sockets, timeout, message)
+            return status(PopulationExchange::absent(seat, SharedError.Parted)) if given == 0
+            return status(PopulationExchange::absent(seat, SharedError.Shape)) if own.len.u64() != rows * Shares::of(whole, sockets.len.u32(), rank).count or all_values.len.u64() != rows * whole
+            catch gathered(seat, whole, rows, own, all_values):
+                _: Success
+                error reason: status(reason)
+
+        # Write the whole population to PATH, in the form that `PopulationFile` numbers. COUNTS and CELLS are this process's networks.
+        def save(counts: mutable view[u64], cells: mutable view[f32], whole: u64, form: u32, path: cstr, rank: u32, sockets: view[i32], timeout: u32, message: mutable view[u8]) -> i32 can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe.PointerCast]:
+            return Shape if not present(rank, sockets, timeout, whole)
+            seat = seat_of(rank, sockets, timeout, message)
+            share = Shares::of(whole, sockets.len.u32(), rank)
+            own = PopulationShare{networks: DenseNetwork{counts: counts, cells: cells}, first: share.first, whole: whole}
+            catch written_together(own, share.count, seat, form, path):
+                _: Success
+                error reason: status(reason)
+
+    private:
+        def gathered(seat: BlockGroups::Seat, whole: u64, rows: u64, own: view[f64], all_values: mutable view[f64]) -> void error[SharedError] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            _ =
+                words: u64[2] = [whole, rows]
+                try PopulationExchange::agreed(seat, words[:], "every process must give its networks as many sequences")
+            try PopulationExchange::reported(seat, whole, rows.usize(), own, all_values)
+
+        def written_together(own: PopulationShare, count: u64, seat: BlockGroups::Seat, form: u32, path: cstr) -> void error[SharedError] can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe.PointerCast]:
+            raise PopulationExchange::absent(seat, SharedError.Shape) if form > PopulationFile.Text.u32() or not SharedPopulations::holds(own.networks, count)
+            _ =
+                words: u64[2] = [own.whole, form.u64()]
+                try PopulationExchange::agreed(seat, words[:], "the processes were asked to save different populations")
+            try SharedPopulations::save(own, seat, form.PopulationFile(), path)
+
+export fn elisa_population_values(whole: u64, rows: u64, own: view[f64], given: u32, all_values: mutable view[f64], rank: u32, sockets: view[i32], timeout: u32, message: mutable view[u8]) -> i32 = PopulationCalls::values
+
+export fn elisa_population_save(counts: mutable view[u64], cells: mutable view[f32], whole: u64, form: u32, path: cstr, rank: u32, sockets: view[i32], timeout: u32, message: mutable view[u8]) -> i32 = PopulationCalls::save
