@@ -16,9 +16,12 @@ ROOT = Path(__file__).resolve().parents[1]
 # Stands in for the compiler: it notes what it was asked for, and writes that file.
 PRODUCT = """#!/bin/sh
 # {version}
-while [ $# -gt 1 ]; do [ "$1" = -o ] && output=$2; shift; done
-echo "$output" >> "{log}"
-echo "written by {version}" > "$output"
+while [ $# -gt 1 ]; do
+    case $1 in
+        -o | -header) echo "$2" >> "{log}"; echo "written by {version}" > "$2" ;;
+    esac
+    shift
+done
 if [ -x "{log}.meanwhile" ]; then "{log}.meanwhile"; fi
 """
 TARGETS = ("build/transport.o", "build/elisa_group.h", "src/elisa_le_distributed/_launch")
@@ -112,6 +115,14 @@ class CompilerStampTests(unittest.TestCase):
         self.script(meanwhile, "#!/bin/sh\n")
         self.assertEqual(self.built(self.launcher), set(TARGETS))
         self.assertEqual(self.built(self.launcher), set())
+
+    def test_an_object_or_a_header_that_is_missing_is_written_with_the_other(self) -> None:
+        self.built(self.launcher)
+        for missing in TARGETS[:2]:
+            with self.subTest(missing=missing):
+                (self.root / missing).unlink()
+                self.assertEqual(self.built(self.launcher), set(TARGETS[:2]))
+                self.assertEqual(self.built(self.launcher), set())
 
     def test_what_was_built_before_there_were_stamps_goes_by_the_time_of_the_sources(self) -> None:
         self.built(self.launcher)
