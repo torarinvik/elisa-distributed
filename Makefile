@@ -16,7 +16,7 @@ included = $(subst $(space),\ ,$(1)) build/sources/$(subst /,~,$(subst $(space),
 STARTED := $(shell date +%s)
 
 # The transport's entry file, and the launcher's.
-NATIVE_SOURCES := $(call included,src/native/group.elisa)
+NATIVE_SOURCES := $(call included,src/native/transport.elisa)
 LAUNCHER_SOURCES := $(call included,src/native/launch.elisa)
 # Python loads the transport with ctypes: a .dylib on macOS, a .dll on Windows and a .so elsewhere.
 ifeq ($(OS),Windows_NT)
@@ -60,7 +60,7 @@ $(TRANSPORT): build/transport.o
 
 build/transport.o: $(NATIVE_SOURCES) $(COMPILER_STAMP)
 	mkdir -p build
-	ELISA_STAGE1_PIC=1 "$(ELISAC)" -Wnever-leak=strict -O2 -emit obj -o "$@" src/native/group.elisa
+	ELISA_STAGE1_PIC=1 "$(ELISAC)" -Wnever-leak=strict -O2 -emit obj -o "$@" src/native/transport.elisa
 
 .PHONY: test
 test: all ridge population blocks
@@ -101,7 +101,7 @@ build/ridge_train: $(TRAINER_SOURCES) $(COMPILER_STAMP)
 
 build/elisa_group.h: $(NATIVE_SOURCES) $(COMPILER_STAMP)
 	mkdir -p build
-	"$(ELISAC)" -emit header -o "$@" src/native/group.elisa
+	"$(ELISAC)" -emit header -o "$@" src/native/transport.elisa
 
 build/group_consumer: tests/native/group_consumer.c tests/native/members.h build/transport.o build/elisa_group.h
 	$(CC) -Wall -Wextra -Werror -O2 -Ibuild -o "$@" "$<" build/transport.o -lpthread
@@ -139,8 +139,9 @@ build/process_checks: tests/native/process_checks.c tests/native/arguments.h tes
 	$(CC) -Wall -Wextra -Werror -O2 -Ibuild -o "$@" "$<" -lpthread
 
 # `make test-native PYTHON=` runs what needs no Python: a C group, and a trainer whose results agree with themselves.
-test-native: native ridge-library population blocks build/ridge_consumer build/group_consumer build/population_consumer build/blocks_consumer build/partners_consumer build/shared_networks build/shared_populations build/watched_population build/process_checks
+test-native: native ridge-library population blocks build/ridge_consumer build/group_consumer build/population_consumer build/blocks_consumer build/partners_consumer build/joined_group build/shared_networks build/shared_populations build/watched_population build/process_checks
 	./build/group_consumer
+	for processes in 1 2 3 7; do "$(LAUNCHER)" --processes $$processes build/joined_group || exit 1; done
 	./build/ridge_consumer
 	./build/population_consumer
 	./build/blocks_consumer "$(CORE)/src/elisa_learn"
@@ -152,7 +153,7 @@ test-native: native ridge-library population blocks build/ridge_consumer build/g
 	rm -f build/population.checkpoint && kept=new && for processes in 4 8 2 1 3; do \
 		"$(LAUNCHER)" --processes $$processes build/shared_populations build/population.checkpoint build/population.json $$kept $(SHARED_ON) || exit 1; kept=kept; done
 	./build/process_checks "$(LAUNCHER)" build/ridge_train "$(RIDGE_LIBRARY)"
-	for file in build/ridge_train build/ridge_consumer $(RIDGE_LIBRARY) build/group_consumer build/population_consumer build/blocks_consumer build/partners_consumer build/shared_networks build/shared_populations build/watched_population $(POPULATION) $(BLOCKS) $(LAUNCHER); do \
+	for file in build/ridge_train build/ridge_consumer $(RIDGE_LIBRARY) build/group_consumer build/population_consumer build/blocks_consumer build/partners_consumer build/joined_group build/shared_networks build/shared_populations build/watched_population $(POPULATION) $(BLOCKS) $(LAUNCHER); do \
 		$(LINKED) "$$file" > build/linked || exit 1; \
 		if grep -i 'libpython\|Python\.framework' build/linked; then echo "$$file needs Python" >&2; exit 1; fi; \
 	done
@@ -244,11 +245,13 @@ build/elisa_blocks.h: $(BLOCK_SOURCES) $(COMPILER_STAMP)
 	mkdir -p build
 	$(LEARN_HEADER)
 
-# Processes that train one of Elisa Learn's networks, or share a population of them, from programs in Elisa alone.
+# Processes that call each other's collectives, train one of Elisa Learn's networks, or share a population of them, from
+# programs in Elisa alone.
 build/shared_networks: $(call included,tests/native/shared_networks.elisa)
 build/shared_populations: $(call included,tests/native/shared_populations.elisa)
 build/watched_population: $(call included,tests/native/watched_population.elisa)
-build/shared_networks build/shared_populations build/watched_population: build/%: tests/native/%.elisa $(COMPILER_STAMP)
+build/joined_group: $(call included,tests/native/joined_group.elisa)
+build/joined_group build/shared_networks build/shared_populations build/watched_population: build/%: tests/native/%.elisa $(COMPILER_STAMP)
 	mkdir -p build
 	"$(ELISAC)" -I "$(CORE)/src" -Wnever-leak=strict -fstrict-fp -O2 -emit exe \
 		$(if $(filter Darwin,$(shell uname -s 2>/dev/null)),-link "-framework Accelerate") -o "$@" "$<"
@@ -271,7 +274,7 @@ test-machines: $(foreach program,group ridge population blocks ridge_train netwo
 
 $(MACHINES)/transport.o: $(NATIVE_SOURCES) $(COMPILER_STAMP)
 	mkdir -p "$(@D)"
-	$(MACHINE_ELISA) -o "$@" src/native/group.elisa
+	$(MACHINE_ELISA) -o "$@" src/native/transport.elisa
 
 $(MACHINES)/ridge_fit.o: $(FITTING_SOURCES) $(COMPILER_STAMP)
 	mkdir -p "$(@D)"

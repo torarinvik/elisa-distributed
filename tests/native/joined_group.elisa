@@ -1,0 +1,105 @@
+"""
+Every process of a group that the launcher has started calls each collective of
+`JoinedGroups`, and checks what it gets. It answers the number of the first that is wrong.
+"""
+include "../../src/native/placement/joined_collectives.elisa"
+
+error Mishap:
+    Refused
+
+# Numbers that differ from rank to rank, of which each rank has another number.
+def own_numbers(rank: u32, count: usize) -> darray[f64] can[Memory.Allocate, Abort.Panic]:
+    [(rank * 1000).f64() + place.f64() for place in 0..<count]
+
+# What the sum of COUNT numbers over SIZE ranks is at PLACE, where rank r has (r + 1) times the place.
+def expected_sum(size: u32, place: usize) -> f64:
+    place.f64() * (size * (size + 1) / 2).f64()
+
+def sums(group: mutable JoinedGroup[Held]&, count: usize, route: SumRoute) -> bool error[Faults::Fault] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+    doubles: mutable darray[f64] = [place.f64() * (group.rank + 1).f64() for place in 0..<count]
+    singles: mutable darray[f32] = [value.f32() for value in doubles]
+    try JoinedGroups::summed[f64](group, doubles[:], route)
+    try JoinedGroups::summed[f32](group, singles[:], route)
+    all place, value in doubles.enumerate() where value == expected_sum(JoinedGroups::size(group), place) and singles[place] == value.f32()
+
+# On the star, round the ring and by the quicker of them, with room that has to grow and room that is there already.
+def every_sum(group: mutable JoinedGroup[Held]&) -> bool error[Faults::Fault] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+    for count in [5.usize(), 20000, 7]:
+        for route in [SumRoute.Star, SumRoute.Ring, SumRoute.Quickest]:
+            return false if not try sums(group, count, route)
+    true
+
+# Rank r gives r numbers, so rank 0 gives none.
+def gathers(group: JoinedGroup[Held]&) -> bool error[Faults::Fault] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+    own = own_numbers(group.rank, group.rank.usize())
+    everyone = try JoinedGroups::gathered[f64](group, own[:])
+    first = try JoinedGroups::collected[f64](group, own[:])
+    for rank in 0..<JoinedGroups::size(group):
+        wanted = own_numbers(rank, rank.usize())
+        return false if not same(JoinedGroups::given_by[f64](&everyone, rank), wanted[:])
+        return false if group.rank == 0 and not same(JoinedGroups::given_by[f64](&first, rank), wanted[:])
+    group.rank == 0 or first.values.count == 0
+
+def same(one: view[f64], other: view[f64]) -> bool can[Abort.Panic]:
+    one.len == other.len and all place, value in one.enumerate() where value == other[place]
+
+def spreads(group: JoinedGroup[Held]&) -> bool error[Faults::Fault] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+    for root in 0..<JoinedGroups::size(group):
+        wanted = own_numbers(root, 10 * root.usize())
+        own = own_numbers(group.rank, 10 * group.rank.usize())
+        found = try JoinedGroups::spread[f64](group, root, own[:])
+        fixed: mutable f64[2] = [group.rank.f64(), 1.0]
+        try JoinedGroups::broadcast[f64](group, root, fixed[:])
+        return false if not same(found[:], wanted[:]) or fixed[0] != root.f64()
+    true
+
+# The mean by weights 1, 2 and so on. Then the last rank has no value, and all of them hear of it.
+def means(group: JoinedGroup[Held]&) -> bool error[Faults::Fault, MeanFault] can[Abort.Panic, Unsafe.PointerCast]:
+    mean = try JoinedGroups::mean(group, Group::Weighed{value: 3.0, weight: (group.rank + 1).f64()})
+    refused =
+        own: Group::Weighed? = null if group.rank + 1 == JoinedGroups::size(group) else Group::Weighed{value: 3.0, weight: 1.0}
+        catch JoinedGroups::mean(group, own):
+            _: false
+            error reason:
+                match reason:
+                    MeanFault.Valueless: true
+                    _: false
+    mean == 3.0 and refused
+
+# Processes that sum another number of values are told so, on the ring by all of them.
+def misfits(group: mutable JoinedGroup[Held]&) -> bool can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+    return true if JoinedGroups::size(group) == 1
+    values: mutable darray[f64] = [1.0 for _ in 0..<100 + group.rank.usize()]
+    catch JoinedGroups::summed[f64](group, values[:], SumRoute.Ring):
+        _: false
+        error fault:
+            match fault:
+                Faults::Fault.WrongLength(_, _, _): true
+                _: false
+
+def failing(group: mutable JoinedGroup[Held]&) -> i32 error[Faults::Fault, MeanFault] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+    try JoinedGroups::barrier(group)
+    return 1 if not try every_sum(group)
+    return 2 if not try gathers(group)
+    return 3 if not try spreads(group)
+    return 4 if not try means(group)
+    return 5 if not misfits(group)
+    0
+
+def tested() -> i32 error[Mishap] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast, Thread.Sleep]:
+    message: mutable u8[256] = []
+    group: mutable JoinedGroup[Held] =
+        catch JoinedGroups::from_environment(20, message[:]):
+            group: move group
+            error _: raise Mishap.Refused
+    status =
+        catch failing(&group):
+            status: status
+            error _: 20
+    JoinedGroups::leave(move group)
+    status
+
+def main() -> i32 can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast, Thread.Sleep]:
+    catch tested():
+        status: status
+        error _: 30

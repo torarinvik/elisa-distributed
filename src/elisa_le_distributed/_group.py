@@ -3,25 +3,24 @@ from __future__ import annotations
 
 import contextlib
 import json
-import struct
 from array import array
-from ctypes import byref, c_double, c_float, c_int, c_uint8, c_uint64, create_string_buffer
+from ctypes import byref, c_char, c_double, c_int, c_uint8, c_uint64, create_string_buffer
+from itertools import accumulate
 from math import ceil
 from operator import index
 from threading import Lock
-from typing import TYPE_CHECKING, Any, Final, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, Final, Literal, TypeVar, overload
 
 from ._environment import DEFAULT_PORT, place_and_openness, secret_from_environment
 from ._transport_library import transport
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping, Sequence
-    from ctypes import Array, c_char
+    from collections.abc import Callable, Iterable, Mapping
+    from ctypes import Array
     from typing import SupportsIndex
 
     from typing_extensions import Buffer, Self
 
-    from ._types import Numbers
 
 _Answer = TypeVar("_Answer")
 _Memory = TypeVar("_Memory", bound="Buffer")
@@ -30,8 +29,6 @@ _Memory = TypeVar("_Memory", bound="Buffer")
 _MESSAGE_BYTES: Final = 1024
 # Thirty minutes, as PyTorch's process groups wait by default: long enough for a slow epoch between collectives.
 DEFAULT_TIMEOUT: Final = 1800.0
-# How a length crosses between processes: eight bytes, little-endian.
-_LENGTH: Final = struct.Struct("<Q")
 # The library's numbers for the routes of a sum.
 _SUM_ROUTES: Final = {"auto": 0, "star": 1, "ring": 2}
 # What a group does for its processes, which a caller may have a version of its own of.
@@ -39,8 +36,8 @@ COLLECTIVES: Final = ("barrier", "broadcast_bytes", "gather_bytes", "all_gather_
                       "broadcast_object", "gather_objects", "all_gather_objects")
 # The longest start of a Unix-domain socket's path the transport takes: room for the names it adds to it.
 _LONGEST_SOCKET_PREFIX: Final = 87
-# The numbers a sum adds, by their buffer format: the C type and the suffix of the transport's entry points.
-_NUMBERS: Final[dict[str, tuple[type[c_float] | type[c_double], str]]] = {"f": (c_float, "f32"), "d": (c_double, "f64")}
+# The numbers a sum adds, by their buffer format: how the library's functions for them end.
+_NUMBERS: Final = {"f": "f32", "d": "f64"}
 
 
 class GroupError(RuntimeError):
@@ -48,20 +45,14 @@ class GroupError(RuntimeError):
     answer in time."""
 
 
-def _view(values: Numbers | None) -> tuple[Numbers | None, int]:
-    """A view of `values` for the transport: where they start and how many there are. A ctypes array, or None for
-    an empty view."""
-    return (None, 0) if values is None or not len(values) else (values, len(values))
-
-
-def _bytes_in(data: bytes) -> Array[c_uint8] | None:
-    """A writable ctypes copy of `data`, or None where it is empty."""
-    return (c_uint8 * len(data)).from_buffer_copy(data) if len(data) else None
-
-
 def _bytes_of(data: Buffer) -> bytes:
     """A copy of the bytes that `data` holds. A number is refused, of which `bytes` would make that many zeros."""
     return bytes(memoryview(data))
+
+
+def _lying_at(place: int, length: int) -> bytes:
+    """A copy of the bytes that the library keeps at `place`."""
+    return (c_char * length).from_address(place).raw if length else b""
 
 
 def _socket_prefix(address: str, port: int) -> bytes:
@@ -117,23 +108,22 @@ class ProcessGroup:
             raise ValueError("timeout must be a positive number of seconds")
         self._rank, self._size, self._lock = rank, size, Lock()
         self._timeout = max(1, ceil(timeout))
-        # The star's connections, one per rank, and the ring's, from the left-hand neighbour and to the right-hand one.
-        self._sockets = (c_int * size)(*([-1] * size))
-        self._ring = (c_int * 2)(-1, -1)
-        self._open = False
+        # The library's number for the group, or 0 for none.
+        self._number = c_uint64()
         host = address.encode()
         prefix = _socket_prefix(address, port) if unix_sockets else b""
         secret = b"" if secret is None else secret.encode() if isinstance(secret, str) else _bytes_of(secret)
         self._unix_sockets = bool(prefix) and size > 1
-        message = create_string_buffer(_MESSAGE_BYTES)
-        places = (c_uint64 * size)()
-        if not transport().elisa_group_join(rank, host, len(host), port, prefix, len(prefix), secret, len(secret),
-                                            bool(listen_everywhere), self._timeout, None, self._sockets, size, self._ring,
-                                            2, places, size, message, len(message)):
-            self._closed_connections()
-            raise GroupError(self._described(message))
-        self._message = message
-        self._open = True
+        self._message = create_string_buffer(_MESSAGE_BYTES)
+        if not transport().elisa_joined_group_open(
+                rank, size, host, len(host), port, prefix, len(prefix), secret, len(secret), bool(listen_everywhere),
+                self._timeout, None, byref(self._number), 1, self._message, _MESSAGE_BYTES):
+            raise GroupError(self._described(self._message))
+        # The star's connections, one per rank, and the ring's, from the left-hand neighbour and to the right-hand one. They
+        # lie in the library's memory until the group is closed.
+        places = (c_uint64 * 4)()
+        transport().elisa_joined_group_lend(self._number, places, len(places))
+        self._sockets, self._ring = (c_int * size).from_address(places[0]), (c_int * 2).from_address(places[2])
 
     @classmethod
     def from_environment(cls, *, timeout: float = DEFAULT_TIMEOUT, environment: Mapping[str, str] | None = None,
@@ -165,7 +155,7 @@ class ProcessGroup:
         return self._rank == 0
 
     def __repr__(self) -> str:
-        state = "open" if self._open else "closed"
+        state = "open" if self._number else "closed"
         return f"ProcessGroup(rank={self._rank}, size={self._size}, {state})"
 
     def __enter__(self) -> Self:
@@ -175,50 +165,39 @@ class ProcessGroup:
         self.close()
 
     def __del__(self) -> None:
-        if getattr(self, "_open", False):
+        if getattr(self, "_number", None):
             self.close()
 
     def close(self) -> None:
         """Close this process's connections. The other processes see them close."""
         with self._lock:
-            if self._open:
-                self._closed_connections()
-                self._open = False
+            if self._number:
+                self._sockets, self._ring = (c_int * 0)(), (c_int * 0)()
+                transport().elisa_joined_group_close(self._number)
+                self._number = c_uint64()
 
     def barrier(self) -> None:
         """Return once every process of the group has called `barrier`."""
-        self._called("elisa_group_barrier", self._timeout)
+        self._called("barrier")
 
     def broadcast_bytes(self, data: Buffer | None = None, *, root: SupportsIndex = 0) -> bytes:
         """Every process's copy of the bytes `data` holds on rank `root`; the other processes pass nothing."""
-        root, sent = self._root(root), None
+        root, own = self._root(root), b""
         if self._rank == root:
             if data is None:
                 raise TypeError(f"rank {root} is the root of the broadcast, so it must pass the bytes to send")
-            sent = _bytes_of(data)
-        length = bytearray(_LENGTH.size if sent is None else _LENGTH.pack(len(sent)))
-        self._broadcast(length, root)
-        payload = bytearray(_LENGTH.unpack(length)[0] if sent is None else sent)
-        self._broadcast(payload, root)
-        return bytes(payload)
+            own = _bytes_of(data)
+        found = (c_uint64 * 2)()
+        return self._called("spread", root, own, len(own), found, len(found), answer=lambda: _lying_at(*found))
 
     def gather_bytes(self, data: Buffer) -> list[bytes] | None:
         """Every process's `data`, in rank order, on rank 0; None on the other processes."""
-        data = _bytes_of(data)
-        if self._size == 1:
-            return [data]
-        lengths = self._gathered(_LENGTH.pack(len(data)), [_LENGTH.size] * self._size, "elisa_group_gather")
-        counts = ([_LENGTH.unpack_from(lengths, position * _LENGTH.size)[0] for position in range(self._size)]
-                  if self.is_root else [len(data) if position == self._rank else 0 for position in range(self._size)])
-        gathered = self._gathered(data, counts, "elisa_group_gather")
-        return self._split(gathered, counts) if self.is_root else None
+        gathered = self._gathered(data, everyone=False)
+        return gathered if self.is_root else None
 
     def all_gather_bytes(self, data: Buffer) -> list[bytes]:
         """Every process's `data`, in rank order, on every process."""
-        data = _bytes_of(data)
-        lengths = self._gathered(_LENGTH.pack(len(data)), [_LENGTH.size] * self._size, "elisa_group_all_gather")
-        counts = [_LENGTH.unpack_from(lengths, position * _LENGTH.size)[0] for position in range(self._size)]
-        return self._split(self._gathered(data, counts, "elisa_group_all_gather"), counts)
+        return self._gathered(data, everyone=True)
 
     def all_reduce_sum(self, values: Iterable[float]) -> tuple[float, ...]:
         """Each of `values` summed over every process in FP64, as a tuple, the same bits on every process. Every
@@ -255,24 +234,20 @@ class ProcessGroup:
                             "array('f') or array('d')")
         if self._size == 1:
             return buffer
-        number, suffix = _NUMBERS[kind]
-        count = view.nbytes // view.itemsize
-        values = (number * count).from_buffer(view) if count else None
-        route = _SUM_ROUTES[method]
-        room = (number * transport().elisa_group_sum_room(route, self._rank, self._size, count, view.itemsize))()
-        self._called(f"elisa_group_sum_{suffix}", self._ring, 2, self._timeout, route, *_view(values), *_view(room))
+        values = (c_uint8 * view.nbytes).from_buffer(view) if view.nbytes else None
+        self._called(f"sum_{_NUMBERS[kind]}", _SUM_ROUTES[method], values, view.nbytes // view.itemsize)
         return buffer
 
     def _mean(self, value: float, weight: float) -> float:
         """The mean of every process's `value` by its `weight`, the same bits on every process."""
         found = c_double()
-        self._called("elisa_group_mean", value, weight, True, byref(found))
+        self._called("mean", value, weight, True, byref(found))
         return found.value
 
     def _without_value(self) -> None:
         """Tell the processes that call `_mean` that this one found no value, so that they are refused too."""
         with contextlib.suppress(GroupError):
-            self._called("elisa_group_mean", 0.0, 0.0, False, byref(c_double()))
+            self._called("mean", 0.0, 0.0, False, byref(c_double()))
 
     def broadcast_object(self, value: object = None, *, root: SupportsIndex = 0) -> Any:  # noqa: ANN401 - as JSON gives it
         """Every process's copy of `value`, which JSON can hold, as rank `root` passed it."""
@@ -294,30 +269,27 @@ class ProcessGroup:
             raise ValueError(f"root must be a rank of the group, from 0 below {self._size}, not {root}")
         return root
 
-    def _broadcast(self, values: bytearray, root: int) -> None:
-        """Fill `values`, a bytearray of the same length on every process, with rank `root`'s."""
-        buffer = (c_uint8 * len(values)).from_buffer(values) if len(values) else None
-        self._called("elisa_group_broadcast", root, *_view(buffer))
+    def _gathered(self, data: Buffer, *, everyone: bool) -> list[bytes]:
+        """What every process gave, on all of them or on rank 0 alone, where the others get nothing that counts."""
+        own, lengths, found = _bytes_of(data), (c_uint64 * self._size)(), (c_uint64 * 2)()
 
-    def _gathered(self, data: bytes, counts: Sequence[int],
-                  entry: Literal["elisa_group_gather", "elisa_group_all_gather"]) -> bytes:
-        """The bytes a gather through `entry` leaves, where rank `r` sends `counts[r]` bytes."""
-        lengths = (c_uint64 * self._size)(*counts)
-        room = sum(counts) if self.is_root or entry == "elisa_group_all_gather" else 0
-        gathered = (c_uint8 * room)() if room else None
-        self._called(entry, self._timeout, *_view(_bytes_in(data)), *_view(gathered), lengths, self._size)
-        return bytes(gathered) if gathered is not None else b""
+        def parts() -> list[bytes]:
+            places = accumulate(lengths, initial=found[0])
+            return [_lying_at(place, length) for place, length in zip(places, lengths)]
 
-    @staticmethod
-    def _split(gathered: bytes, counts: Sequence[int]) -> list[bytes]:
-        starts = [sum(counts[:position]) for position in range(len(counts))]
-        return [gathered[start:start + count] for start, count in zip(starts, counts)]
+        return self._called("gather", everyone, own, len(own), lengths, self._size, found, len(found), answer=parts)
 
-    def _called(self, entry: str, *arguments: object) -> None:
-        """Call the collective `entry` with this process's rank and sockets ahead of `arguments`."""
+    @overload
+    def _called(self, name: str, *arguments: object) -> None: ...
+    @overload
+    def _called(self, name: str, *arguments: object, answer: Callable[[], _Answer]) -> _Answer: ...
+    def _called(self, name: str, *arguments: object, answer: Callable[[], object] = lambda: None) -> object:
+        """Call the collective `elisa_joined_group_{name}`, and return what `answer` reads before the next call."""
         with self._lock:
             self._require_open()
-            self._call_locked(getattr(transport(), entry), arguments)
+            if not getattr(transport(), f"elisa_joined_group_{name}")(self._number, *arguments, self._message, _MESSAGE_BYTES):
+                raise GroupError(self._described(self._message))
+            return answer()
 
     def _lent(self, work: Callable[[int, Array[c_int], int, int], _Answer]) -> _Answer:
         """What `work` returns for this process's rank, the sockets, how many there are and the timeout, which it
@@ -327,16 +299,8 @@ class ProcessGroup:
             return work(self._rank, self._sockets, self._size, self._timeout)
 
     def _require_open(self) -> None:
-        if not self._open:
+        if not self._number:
             raise GroupError(f"rank {self._rank} of {self._size}: the group has been closed")
-
-    def _call_locked(self, function: Callable[..., int], arguments: tuple[object, ...]) -> None:
-        if not function(self._rank, self._sockets, self._size, *arguments, self._message, _MESSAGE_BYTES):
-            raise GroupError(self._described(self._message))
-
-    def _closed_connections(self) -> None:
-        transport().elisa_group_close(self._sockets, self._size)
-        transport().elisa_group_close(self._ring, 2)
 
     def _described(self, message: Array[c_char]) -> str:
         return f"rank {self._rank} of {self._size}: {message.value.decode(errors='replace')}"

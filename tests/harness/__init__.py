@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+from ctypes import c_uint8, c_uint64, create_string_buffer
 from pathlib import Path
 import random
 import socket
@@ -10,8 +11,13 @@ import sys
 from threading import Thread
 from typing import TYPE_CHECKING, Any
 
+from elisa_le_distributed import GroupError
+from elisa_le_distributed._transport_library import transport
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
+
+    from elisa_le_distributed import ProcessGroup
 
 TESTS = Path(__file__).resolve().parents[1]
 REPOSITORY = TESTS.parent
@@ -29,6 +35,22 @@ def free_port() -> int:
             except OSError:
                 continue
         return port
+
+
+def call_with_connections(group: ProcessGroup, name: str, *arguments: object) -> None:
+    """Call a function of the transport that takes the group's own connections."""
+    message = create_string_buffer(1024)
+    if not group._lent(lambda rank, sockets, size, _: getattr(transport(), name)(rank, sockets, size, *arguments, message,
+                                                                                  len(message))):
+        raise GroupError(group._described(message))
+
+
+def gathered_by_lengths(group: ProcessGroup, data: bytes, counts: Sequence[int]) -> bytes:
+    """What a gather leaves where this process believes that rank `r` sends `counts[r]` bytes."""
+    room = (c_uint8 * (sum(counts) if group.is_root else 0))()
+    call_with_connections(group, "elisa_group_gather", group._timeout, data, len(data), room, len(room),
+                          (c_uint64 * group.size)(*counts), group.size)
+    return bytes(room)
 
 
 def in_threads(size: int, work: Callable[[int], object]) -> list[Any]:

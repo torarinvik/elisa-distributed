@@ -121,7 +121,7 @@ extend SharedPopulations:
                 sent: mutable darray[u64] = steps_of(own.networks, 0, count(own))
                 all_steps: mutable darray[u64] = [0 for _ in 0..<(2 * own.whole).usize()]
                 lengths = lengths_of(own, seat, 16)
-                raise SharedError.Parted if Group::all_gather(seat.rank, seat.sockets, seat.timeout, PopulationExchange::bytes_of[u64](sent[:]), PopulationExchange::bytes_of[u64](all_steps[:]), lengths[:], seat.message) == 0
+                raise SharedError.Parted if Group::all_gather(seat.rank, seat.sockets, seat.timeout, Memory::as_bytes[u64](sent[:]), Memory::as_bytes[u64](all_steps[:]), lengths[:], seat.message) == 0
                 all_steps
             steps_joined(own.networks.counts[0:shared_length(own.networks.counts)], steps[:])
 
@@ -136,7 +136,7 @@ extend SharedPopulations:
                 DenseNetworks::holding(counts[:], own.whole.usize() * size_of_one(own.networks.counts) if seat.rank == 0 else 0)
             _ = |whole|
                 lengths = lengths_of(own, seat, 4 * size_of_one(own.networks.counts).u64())
-                raise SharedError.Parted if Group::gather(seat.rank, seat.sockets, seat.timeout, PopulationExchange::bytes_of[f32](own.networks.cells), PopulationExchange::bytes_of[f32](whole.cells[:]), lengths[:], seat.message) == 0
+                raise SharedError.Parted if Group::gather(seat.rank, seat.sockets, seat.timeout, Memory::as_bytes[f32](own.networks.cells), Memory::as_bytes[f32](whole.cells[:]), lengths[:], seat.message) == 0
             move whole
 
         def written(whole: DenseNetwork, form: PopulationFile, path: cstr) -> void error[CheckpointError] can[Abort.Panic, Memory{Allocate,Release}, Blocking.IO, Unsafe.PointerCast]:

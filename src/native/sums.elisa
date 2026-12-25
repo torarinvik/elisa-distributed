@@ -29,3 +29,13 @@ module SumRoutes:
             requires rank < size
             return Ring::chunk_room(count, size) if taken(route, count.u64() * width.u64()) == SumRoute.Ring
             count if rank == 0 else 0
+
+        # Replace each of `values` by its sum over every process, by `route`. `room` is as large as `room` says for this process.
+        def summed[Element](group: Collectives::Group, links: Ring::Links, route: SumRoute, values: mutable view[Element], room: mutable view[Element]) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
+            return try round_ring[Element](group, links, values, room) if taken(route, Memory::bytes_of[Element](values).u64()) == SumRoute.Ring
+            try Collectives::all_reduce_sum[Element](group, values, room)
+
+        # Checks on the star that every process sums as many values, then sums them round the ring.
+        def round_ring[Element](group: Collectives::Group, links: Ring::Links, values: mutable view[Element], scratch: mutable view[Element]) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
+            try Collectives::agreed(group, Memory::bytes_of[Element](values).u64(), links.milliseconds)
+            try Ring::all_reduce_sum[Element](links, values, scratch)

@@ -1,0 +1,145 @@
+"""
+What the processes of a group do together. Every process makes the same calls in the
+same order, with the group that it has joined, and waits in each at most as long as the
+group's timeout for any one message. A call that fails says in `Faults::Fault` what went
+wrong and with which process, and `Messages::failure` puts that into words.
+"""
+include "./joined_group.elisa"
+
+# Numbers that every process reads alike from the bytes of another.
+protocol Travels:
+    # What fills the room for a number until one arrives.
+    def nothing() -> Self
+
+impl Travels for u8:
+    def nothing() -> u8:
+        0
+
+impl Travels for i32:
+    def nothing() -> i32:
+        0
+
+impl Travels for u32:
+    def nothing() -> u32:
+        0
+
+impl Travels for i64:
+    def nothing() -> i64:
+        0
+
+impl Travels for u64:
+    def nothing() -> u64:
+        0
+
+impl Travels for f32:
+    def nothing() -> f32:
+        0.0
+
+impl Travels for f64:
+    def nothing() -> f64:
+        0.0
+
+# What every process gave, one after another in rank order.
+struct Gathered[Element]:
+    values: darray[Element]
+    # Where those of each rank begin, and last where all of them end.
+    starts: darray[usize]
+
+extend JoinedGroups:
+    private:
+        def star(group: JoinedGroup[Held]&) -> Collectives::Group can[Abort.Panic]:
+            Collectives::Group{rank: group.rank, sockets: group.sockets[:]}
+
+        def patience(group: JoinedGroup[Held]&) -> i32:
+            Platform::milliseconds_in(group.timeout)
+
+        def links(group: JoinedGroup[Held]&) -> Ring::Links can[Abort.Panic]:
+            Ring::Links{seat: Ring::Seat{rank: group.rank, size: size(group)}, left: group.ring[Rendezvous::LEFT], right: group.ring[Rendezvous::RIGHT], milliseconds: patience(group)}
+
+        # So many numbers of the group's own room, which may hold anything.
+        def lent_room[Element: Travels](group: mutable JoinedGroup[Held]&, count: usize) -> mutable view[Element] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            _ = |group|
+                words = (count * size_of(Element) + size_of(u64) - 1) / size_of(u64)
+                if words > group.room.count:
+                    group.room.extend([0.u64() for _ in group.room.count..<words])
+            view_from_parts[Element](Memory::start_of[u64](group.room[:]).cast[mutable void&], count)
+
+        # How many bytes each rank gives. Only rank 0 hears of all where not EVERYONE does, and the others know their own.
+        def lengths(group: JoinedGroup[Held]&, own: u64, everyone: bool) -> darray[u64] error[Faults::Fault] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            each: darray[u64] = [size_of(u64).u64() for _ in group.sockets]
+            found: mutable darray[u64] = [0 for _ in group.sockets]
+            _ = |found|
+                sent: u64[1] = [own]
+                if everyone:
+                    try Collectives::all_gather(star(group), Memory::bytes_in[u64](sent[:]), Memory::as_bytes[u64](found[:]), each[:], patience(group))
+                else:
+                    try Collectives::gather(star(group), Memory::bytes_in[u64](sent[:]), Memory::as_bytes[u64](found[:]), each[:], patience(group))
+                    found[group.rank.usize()] <- own
+            found
+
+        # How many numbers the LENGTH bytes of rank PEER are, if they are whole ones.
+        def numbers_in[Element: Travels](peer: u32, length: u64) -> usize error[Faults::Fault]:
+            raise Faults::Fault.WrongLength(peer, length - length % size_of(Element).u64(), length) if length % size_of(Element).u64() != 0
+            (length / size_of(Element).u64()).usize()
+
+        def brought[Element: Travels](group: JoinedGroup[Held]&, own: view[Element], everyone: bool) -> Gathered[Element] error[Faults::Fault] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            bytes = try lengths(group, Memory::bytes_of[Element](own).u64(), everyone)
+            starts: darray[usize] =
+                for rank, length in bytes.enumerate() |starts: mutable darray[usize] = [0], end: usize = 0| -> starts:
+                    end <- end + try numbers_in[Element](rank.u32(), length)
+                    starts <- starts.push(end)
+            values: mutable darray[Element] = [Element.nothing() for _ in 0..<(starts[starts.count - 1] if everyone or group.rank == 0 else 0)]
+            if everyone:
+                try Collectives::all_gather(star(group), Memory::bytes_in[Element](own), Memory::as_bytes[Element](values[:]), bytes[:], patience(group))
+            else:
+                try Collectives::gather(star(group), Memory::bytes_in[Element](own), Memory::as_bytes[Element](values[:]), bytes[:], patience(group))
+            Gathered[Element]{values: values, starts: starts}
+
+    public:
+        # Return once every process has called this.
+        def barrier(group: JoinedGroup[Held]&) -> void error[Faults::Fault] can[Abort.Panic, Unsafe.PointerCast]:
+            try Collectives::barrier(star(group), patience(group))
+
+        # Give every process what VALUES holds on rank ROOT. All of them pass as many.
+        def broadcast[Element: Travels](group: JoinedGroup[Held]&, root: u32, values: mutable view[Element]) -> void error[Faults::Fault] can[Abort.Panic, Unsafe.PointerCast]:
+            requires root < size(group)
+            try Collectives::broadcast(star(group), root, Memory::as_bytes[Element](values))
+
+        # What rank ROOT has in OWN, on every process, however many numbers that are. What the others pass does not count.
+        def spread[Element: Travels](group: JoinedGroup[Held]&, root: u32, own: view[Element]) -> darray[Element] error[Faults::Fault] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            requires root < size(group)
+            values: mutable darray[Element] =
+                told: mutable u64[1] = [Memory::bytes_of[Element](own).u64()]
+                try broadcast[u64](group, root, told[:])
+                count = try numbers_in[Element](root, told[0])
+                own.clone() if group.rank == root else [Element.nothing() for _ in 0..<count]
+            try broadcast[Element](group, root, values[:])
+            values
+
+        # What every process gives, on every process. Each may give another number of them.
+        def gathered[Element: Travels](group: JoinedGroup[Held]&, own: view[Element]) -> Gathered[Element] error[Faults::Fault] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            try brought[Element](group, own, true)
+
+        # The same on rank 0 alone. The others get no values, and starts that mean nothing.
+        def collected[Element: Travels](group: JoinedGroup[Held]&, own: view[Element]) -> Gathered[Element] error[Faults::Fault] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            try brought[Element](group, own, false)
+
+        # What rank RANK gave.
+        def given_by[Element: Travels](gathered: Gathered[Element]&, rank: u32) -> view[Element] can[Abort.Panic]:
+            requires rank.usize() + 1 < gathered.starts.count
+            gathered.values[gathered.starts[rank.usize()]:gathered.starts[rank.usize() + 1]]
+
+        # Replace each of VALUES by its sum over every process, the same bits on all of them. Every process passes as many, and asks
+        # for the same route, since each adds in an order of its own.
+        def summed[Element: Travels](group: mutable JoinedGroup[Held]&, values: mutable view[Element], route: SumRoute = SumRoute.Quickest) -> void error[Faults::Fault] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            return if size(group) == 1
+            room = lent_room[Element](group, SumRoutes::room(route, group.rank, size(group), values.len, size_of(Element)))
+            try SumRoutes::summed[Element](star(group), links(group), route, values, room)
+
+        # The mean of every process's value by its weight, the same bits on all of them. One that found no value passes none, and then
+        # all are refused.
+        def mean(group: JoinedGroup[Held]&, own: Group::Weighed?) -> f64 error[Faults::Fault, MeanFault] can[Abort.Panic, Unsafe.PointerCast]:
+            sums =
+                part = get own else Group::Weighed{value: 0.0, weight: 0.0}
+                try Collectives::weighed(star(group), part.value, part.weight, own != null)
+            try Collectives::mean_of(sums)

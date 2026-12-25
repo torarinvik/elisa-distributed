@@ -30,7 +30,7 @@ STRICT := -fstrict-fp
 
 build/cross/%/transport.o: $(NATIVE_SOURCES) $(COMPILER_STAMP)
 	mkdir -p "$(@D)"
-	$(CROSS_COMPILE) -o "$@" src/native/group.elisa
+	$(CROSS_COMPILE) -o "$@" src/native/transport.elisa
 
 build/cross/%/ridge_fit.o: $(FITTING_SOURCES) $(COMPILER_STAMP)
 	mkdir -p "$(@D)"
@@ -100,7 +100,7 @@ $(foreach triple,$(CROSS_TRIPLES),$(eval $(call cross_links,$(triple))))
 # The transport refuses a processor that keeps the most significant byte first.
 build/cross/big-endian.log: $(NATIVE_SOURCES) $(COMPILER_STAMP)
 	mkdir -p "$(@D)"
-	! "$(ELISAC)" -target-triple aarch64_be-unknown-linux-gnu -emit obj -o build/cross/big-endian.o src/native/group.elisa > "$@.part" 2>&1
+	! "$(ELISAC)" -target-triple aarch64_be-unknown-linux-gnu -emit obj -o build/cross/big-endian.o src/native/transport.elisa > "$@.part" 2>&1
 	grep -q "least significant byte first" "$@.part"
 	mv "$@.part" "$@"
 

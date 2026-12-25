@@ -11,7 +11,6 @@ if TYPE_CHECKING:
     import os
     from array import array
     from collections.abc import Callable, Iterable, Iterator, Sequence
-    from ctypes import Array, c_double, c_float, c_uint8
     from typing import SupportsIndex, Union
 
     from elisa_learn import BlockPause, HeldOutScore
@@ -24,8 +23,6 @@ if TYPE_CHECKING:
     from ._population import DistributedPopulation
 
     FilePath = Union[str, os.PathLike[str]]
-    # The memory that the transport moves.
-    Numbers = Union[Array[c_uint8], Array[c_float], Array[c_double]]
     # Frames in one run of FP32 numbers.
     Packed = Union[array[float], memoryview[float]]
     # One step of a batch, sample by sample, and the steps of a call.

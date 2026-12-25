@@ -47,11 +47,7 @@ module PopulationExchange:
         # Give every process the numbers that the process of ROOT has.
         def spread[Element](seat: BlockGroups::Seat, root: u32, values: mutable view[Element]) -> void error[SharedError] can[Unsafe.PointerCast]:
             return if values.len == 0
-            raise SharedError.Parted if Group::broadcast(seat.rank, seat.sockets, root, bytes_of[Element](values), seat.message) == 0
-
-        # The memory of VALUES as bytes, for the transport to send and to fill.
-        def bytes_of[Element](values: mutable view[Element]) -> mutable view[u8] can[Unsafe.PointerCast]:
-            view_from_parts[u8](Memory::start_of[Element](values).cast[mutable void&], Memory::bytes_of[Element](values))
+            raise SharedError.Parted if Group::broadcast(seat.rank, seat.sockets, root, Memory::as_bytes[Element](values), seat.message) == 0
 
         # REASON, once the message says TEXT.
         def told_why(seat: BlockGroups::Seat, reason: SharedError, text: sview) -> SharedError:
@@ -75,5 +71,5 @@ module PopulationExchange:
             else:
                 sent[0] <- 1
             words: mutable darray[u64] = [0 for _ in 0..<((total + length for length in lengths with total: u64 = 0) / 8).usize()]
-            raise SharedError.Parted if Group::all_gather(seat.rank, seat.sockets, seat.timeout, bytes_of[u64](sent[:]), bytes_of[u64](words[:]), lengths[:], seat.message) == 0
+            raise SharedError.Parted if Group::all_gather(seat.rank, seat.sockets, seat.timeout, Memory::as_bytes[u64](sent[:]), Memory::as_bytes[u64](words[:]), lengths[:], seat.message) == 0
             words

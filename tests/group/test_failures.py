@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 import unittest
 
 from elisa_le_distributed import GroupError, ProcessGroup
-from harness import TIMEOUT, free_port, in_threads
+from harness import TIMEOUT, free_port, gathered_by_lengths, in_threads
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -114,7 +114,7 @@ class DisagreementTest(unittest.TestCase):
                 return None
             in_time = group.rank != 1 or noticed.wait(TIMEOUT / 2)
             try:
-                group._gathered(b"x" * group.rank, [0, 1, 2], "elisa_group_gather")
+                gathered_by_lengths(group, b"x" * group.rank, [0, 1, 2])
             except GroupError as error:
                 if group.rank == 0:
                     noticed.set()
@@ -152,8 +152,8 @@ class DisagreementTest(unittest.TestCase):
 
     def test_a_gathered_part_of_another_size_is_named(self) -> None:
         # Rank 2 believes its part has 3 bytes; rank 0 expects 2.
-        outcomes = self.joined(3, lambda group: group._gathered(b"x" * (group.rank + (group.rank == 2)),
-                                                                [0, 1, 3 if group.rank == 2 else 2], "elisa_group_gather"))
+        outcomes = self.joined(3, lambda group: gathered_by_lengths(group, b"x" * (group.rank + (group.rank == 2)),
+                                                                [0, 1, 3 if group.rank == 2 else 2]))
         self.assertRegex(str(outcomes[0]), r"rank 2 sent 3 bytes where this process expected 2")
 
     def test_a_closed_group_refuses_collectives(self) -> None:

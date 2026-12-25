@@ -21,6 +21,16 @@ struct JoinedGroup[State]:
     # One connection for each rank on the star, and those to the two neighbours on the ring.
     sockets: mutable darray[i32]
     ring: mutable darray[i32]
+    # Where a sum receives others' numbers. It grows to the most that one has needed.
+    room: mutable darray[u64]
+
+# How a group forms: the secret that all its processes know, or nothing, how many seconds each stage may take, how the paths
+# of its Unix-domain sockets start, or nothing where it meets over TCP, and where a nonzero value gives the joining up.
+struct Joining:
+    secret: view[u8]
+    timeout: u32
+    local: view[u8]
+    cancelled: u32&? = null
 
 module JoinedGroups:
     public:
@@ -38,11 +48,16 @@ module JoinedGroups:
         # Meet the other processes at PLACE, each stage within TIMEOUT seconds. MESSAGE receives what went wrong.
         def join(place: Placements::Place&, secret: view[u8], timeout: u32, message: mutable view[u8]) -> JoinedGroup[Held] error[JoinError] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast, Thread.Sleep]:
             requires place.rank < place.size
-            group: mutable JoinedGroup[Held] = JoinedGroup[Held]{rank: place.rank, timeout: timeout, sockets: [-1 for _ in 0..<place.size], ring: [-1, -1]}
+            meeting: darray[u8] = Ports::meeting_prefix(place.address[:], place.port)
+            try join_by(place, Joining{secret: secret, timeout: timeout, local: meeting[:]}, message)
+
+        # The same for a caller who chooses how the group forms.
+        def join_by(place: Placements::Place&, joining: Joining, message: mutable view[u8]) -> JoinedGroup[Held] error[JoinError] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast, Thread.Sleep]:
+            requires place.rank < place.size
+            group: mutable JoinedGroup[Held] = JoinedGroup[Held]{rank: place.rank, timeout: joining.timeout, sockets: [-1 for _ in 0..<place.size], ring: [-1, -1], room: []}
             _ = |group|
-                meeting: darray[u8] = Ports::meeting_prefix(place.address[:], place.port)
                 ports: mutable darray[u64] = [0 for _ in 0..<place.size]
-                if Group::join(place.rank, place.address[:], place.port, meeting[:], secret, 1 if place.everywhere else 0, timeout, null, group.sockets[:], group.ring[:], ports[:], message) == 0:
+                if Group::join(place.rank, place.address[:], place.port, joining.local, joining.secret, 1 if place.everywhere else 0, joining.timeout, joining.cancelled, group.sockets[:], group.ring[:], ports[:], message) == 0:
                     Group::close(group.sockets[:])
                     Group::close(group.ring[:])
                     raise JoinError.Refused

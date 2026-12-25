@@ -168,8 +168,10 @@ no greetings and no ring.
 | star all-reduce | Every process sends its numbers to rank 0, which adds them in rank order and broadcasts the sums. |
 | ring all-reduce | The numbers travel round the ring, as the next section explains. |
 
-The sizes of a gather's parts can differ from process to process. The
-Python side first exchanges each part's length, then the parts.
+The sizes of a gather's parts can differ from process to process.
+`JoinedGroups::gathered` and `collected`, and the C function
+`elisa_joined_group_gather`, first exchange each part's length, then the parts.
+`JoinedGroups::spread` sends the length of what the root has ahead of it.
 
 Rank 0 receives a gather's parts through one `poll` over every
 connection still owed bytes, so a late process holds up only its own
@@ -347,7 +349,20 @@ send.
 
 ## The C interface
 
-Each function takes the calling process's rank and its array of star
+A program can leave the connections to the library, which gives a number for the
+group:
+
+| Function | Purpose |
+| --- | --- |
+| `elisa_joined_group_open`, `_close` | Join, as `elisa_group_join` does, and leave. |
+| `elisa_joined_group_barrier`, `_broadcast` | Barrier, and a broadcast of bytes whose number all processes know. |
+| `elisa_joined_group_spread` | The root's bytes on every process, however many they are. |
+| `elisa_joined_group_gather` | Every process's bytes, and how many each gave, on all processes or on rank 0. |
+| `elisa_joined_group_sum_f32`, `_f64` | Sum by a route. The group keeps the room that this needs. |
+| `elisa_joined_group_mean` | The mean of every process's value by its weight. |
+| `elisa_joined_group_lend` | Where the connections lie, for the functions below and those of the other libraries. |
+
+Or it keeps the connections itself. Each function then takes the calling process's rank and its array of star
 sockets, one per rank, and writes a message into a caller's buffer when it
 fails. It returns 1 when it succeeds and 0 when it fails. Each view crosses
 the interface as a pointer and a length.
@@ -381,13 +396,16 @@ further ones as shared libraries.
 
 | File | What it holds |
 | --- | --- |
-| `group.elisa` | The entry file: checks arguments and exports the C interface. |
+| `transport.elisa` | The entry file: all that the library has. |
+| `group.elisa` | Checks arguments, and the C interface for programs that keep their connections. |
 | `rendezvous.elisa` | How a group forms: greetings, checks, and the ring's links. |
 | `collectives.elisa` | Barrier, broadcast, gather, all-gather and the star's sum, and the check before a ring sum. |
 | `ring.elisa` | The ring's sum. |
 | `placement/placement.elisa` | A process's place, from its environment. |
 | `placement/shares.elisa` | Which run of networks, samples or rows each process takes. |
 | `placement/joined_group.elisa` | A group that a program in Elisa has joined, with the connections it owns. |
+| `placement/joined_collectives.elisa` | What the processes of such a group do together: barrier, broadcast, gather, sum and mean. |
+| `placement/joined_interface.elisa` | The C interface of groups that the library keeps. |
 | `placement/placement_interface.elisa` | The C interface of places and shares. |
 | `sums.elisa` | Which of the two routes a sum takes, and what a process lends it. |
 | `hub.elisa` | Rank 0 receiving from every other process at once. |

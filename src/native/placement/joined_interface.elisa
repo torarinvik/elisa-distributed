@@ -1,0 +1,174 @@
+"""
+Groups that the library keeps, for programs that hold a number for each, as one in C or
+Python does. `elisa_joined_group_open` joins as `elisa_group_join` does and writes the number.
+`elisa_joined_group_close` closes the connections and takes the number back; 0 stands for
+no group. One thread at a time uses a number.
+
+Each call returns one, or zero once `message` says why it failed. All processes make the
+same calls in the same order. What they send each other is what the functions of
+`group.elisa` send, so a process that uses those may be in the same group.
+
+`_lend` writes where the connections of the star lie and how many there are, and then the
+same of the ring, for the functions of this package's libraries that take them. They stay
+there until the group is closed.
+
+`_spread` gives every process the bytes of rank `root`, however many they are, and
+`_gather` those of every process, on all of them, or on rank 0 alone where `everyone` is 0.
+Both write to `found_at` where the bytes lie and how many there are; they stay there until
+the next call of the two, or until the group is closed. `lengths` receives how many bytes
+each rank has given, and nothing where only rank 0 hears of it.
+
+`_sum_f32` and `_sum_f64` find what room they need themselves. `route` is 0 for the
+quickest, 1 for the star and 2 for the ring. `_mean` is `elisa_group_mean`.
+"""
+include "./joined_collectives.elisa"
+
+@link_name("calloc")
+extern take_group_room(count: usize, size: usize) -> uintptr
+
+# Bytes that a call brought, freed with this.
+struct BroughtBytes:
+    memory: owned region
+    bytes: mutable darray[u8] @memory
+
+# A group, and the bytes of the last call that brought some.
+struct KeptGroup:
+    memory: owned region
+    group: mutable JoinedGroup[Held] @memory
+    brought: mutable BroughtBytes
+
+module JoinedInterface:
+    private:
+        const Done: i32 = 1
+        const NoGroup: sview = "the group is not connected, or has been closed"
+
+        def at(number: u64) -> mutable KeptGroup& can[Unsafe.PointerCast]:
+            requires number != 0
+            number.uintptr().cast[mutable KeptGroup&]
+
+        def fill(room: mutable KeptGroup&, kept: KeptGroup) -> void:
+            room[0] <- move kept
+
+        def emptied(room: mutable KeptGroup&) -> void can[Abort.Panic]:
+            Group::close(room.group.sockets[:])
+            Group::close(room.group.ring[:])
+            gone: KeptGroup = move room[0]
+            destroy gone
+
+        def kept_bytes(source: view[u8]) -> BroughtBytes can[Memory.Allocate, Abort.Panic]:
+            region memory(4096)
+            bytes: mutable darray[u8] @memory = source.clone()
+            BroughtBytes{memory: move memory, bytes: move bytes}
+
+        def joined(place: Placements::Place&, joining: Joining, message: mutable view[u8]) -> KeptGroup error[JoinError] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast, Thread.Sleep]:
+            region memory(4096)
+            group: mutable JoinedGroup[Held] = try JoinedGroups::join_by(place, joining, message)
+            nothing: u8[1] = [0]
+            KeptGroup{memory: move memory, group: move group, brought: kept_bytes(nothing[0:0])}
+
+        def place_of(rank: u32, size: u32, address: view[u8], port: u16, everywhere: u32) -> Placements::Place can[Memory.Allocate, Abort.Panic]:
+            Placements::Place{rank: rank, size: size, local_rank: rank, address: address.clone(), port: port, everywhere: everywhere != 0}
+
+        def replace(place: mutable BroughtBytes&, bytes: view[u8]) -> void can[Memory.Allocate, Abort.Panic]:
+            _ = |place|
+                last: BroughtBytes = move place[0]
+                destroy last
+            place[0] <- kept_bytes(bytes)
+
+        # Keep the bytes in place of the last ones, and write where they lie.
+        def keep_bytes(kept: mutable KeptGroup&, bytes: view[u8], found_at: mutable view[u64]) -> i32 can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            requires found_at.len == 2
+            replace(&kept.brought, bytes)
+            found_at[:] <- [Memory::start_of[u8](kept.brought.bytes[:]).u64(), kept.brought.bytes.count.u64()]
+            Done
+
+        def given(group: JoinedGroup[Held]&, own: view[u8], everyone: bool) -> Gathered[u8] error[Faults::Fault] can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            return try JoinedGroups::gathered[u8](group, own) if everyone
+            try JoinedGroups::collected[u8](group, own)
+
+        def sum[Element: Travels](number: u64, route: u32, values: mutable view[Element], message: mutable view[u8]) -> i32 can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            return Messages::refusal(message, NoGroup) if number == 0
+            return Messages::refusal(message, "the route of a sum must be 0 for the quickest, 1 for the star or 2 for the ring") if route > SumRoute.Ring.u32()
+            catch JoinedGroups::summed[Element](&at(number).group, values, route.SumRoute()):
+                _: Done
+                error fault: Messages::failure(message, fault)
+
+    public:
+        def open(rank: u32, size: u32, address: view[u8], port: u16, local: view[u8], secret: view[u8], everywhere: u32, timeout: u32, cancelled: u32&?, handle: mutable view[u64], message: mutable view[u8]) -> i32 can[Memory{Allocate,Release}, Abort.Panic, Unsafe.PointerCast, Thread.Sleep]:
+            return Messages::refusal(message, "a group has at least one process, and this process's rank must be below its size") if rank >= size
+            return Messages::refusal(message, "the number of a group needs room for one") if handle.len != 1
+            room = take_group_room(1, size_of(KeptGroup))
+            return Messages::refusal(message, "there is no memory for another group") if room == 0
+            place = place_of(rank, size, address, port, everywhere)
+            catch joined(&place, Joining{secret: secret, timeout: timeout, local: local, cancelled: cancelled}, message):
+                kept:
+                    fill(at(room.u64()), move kept)
+                    handle[0] <- room.u64()
+                    Done
+                error _:
+                    free(room.cast[heap void&])
+                    0
+
+        def close(number: u64) -> void can[Memory.Release, Abort.Panic, Unsafe.PointerCast]:
+            return if number == 0
+            emptied(at(number))
+            free(number.uintptr().cast[heap void&])
+
+        def lend(number: u64, found_at: mutable view[u64]) -> i32 can[Abort.Panic, Unsafe.PointerCast]:
+            return 0 if number == 0 or found_at.len != 4
+            _ = |found_at|
+                kept = at(number)
+                found_at[:] <- [Memory::start_of[i32](kept.group.sockets[:]).u64(), kept.group.sockets.count.u64(), Memory::start_of[i32](kept.group.ring[:]).u64(), kept.group.ring.count.u64()]
+            Done
+
+        def barrier(number: u64, message: mutable view[u8]) -> i32 can[Abort.Panic, Unsafe.PointerCast]:
+            return Messages::refusal(message, NoGroup) if number == 0
+            catch JoinedGroups::barrier(&at(number).group):
+                _: Done
+                error fault: Messages::failure(message, fault)
+
+        def broadcast(number: u64, root: u32, values: mutable view[u8], message: mutable view[u8]) -> i32 can[Abort.Panic, Unsafe.PointerCast]:
+            return Messages::refusal(message, NoGroup) if number == 0
+            return Messages::refusal(message, "the root of a broadcast must be a rank of the group") if root >= JoinedGroups::size(&at(number).group)
+            catch JoinedGroups::broadcast[u8](&at(number).group, root, values):
+                _: Done
+                error fault: Messages::failure(message, fault)
+
+        def spread(number: u64, root: u32, own: view[u8], found_at: mutable view[u64], message: mutable view[u8]) -> i32 can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            return Messages::refusal(message, NoGroup) if number == 0 or found_at.len != 2
+            return Messages::refusal(message, "the root of a broadcast must be a rank of the group") if root >= JoinedGroups::size(&at(number).group)
+            catch JoinedGroups::spread[u8](&at(number).group, root, own):
+                bytes: keep_bytes(at(number), bytes[:], found_at)
+                error fault: Messages::failure(message, fault)
+
+        def gather(number: u64, everyone: u32, own: view[u8], lengths: mutable view[u64], found_at: mutable view[u64], message: mutable view[u8]) -> i32 can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            return Messages::refusal(message, NoGroup) if number == 0 or found_at.len != 2
+            return Messages::refusal(message, "lengths must have room for one length per process") if lengths.len != JoinedGroups::size(&at(number).group).usize()
+            catch given(&at(number).group, own, everyone != 0):
+                all_bytes:
+                    if everyone != 0 or at(number).group.rank == 0:
+                        lengths[:] <- [JoinedGroups::given_by[u8](&all_bytes, rank.u32()).len.u64() for rank in 0..<lengths.len]
+                    return keep_bytes(at(number), all_bytes.values[:], found_at)
+                error fault: Messages::failure(message, fault)
+
+        def sum_f32(number: u64, route: u32, values: mutable view[f32], message: mutable view[u8]) -> i32 can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            sum[f32](number, route, values, message)
+
+        def sum_f64(number: u64, route: u32, values: mutable view[f64], message: mutable view[u8]) -> i32 can[Memory.Allocate, Abort.Panic, Unsafe.PointerCast]:
+            sum[f64](number, route, values, message)
+
+        def mean(number: u64, value: f64, weight: f64, given: u32, found: mutable f64&, message: mutable view[u8]) -> i32 can[Abort.Panic, Unsafe.PointerCast]:
+            return Messages::refusal(message, NoGroup) if number == 0
+            kept = at(number)
+            Group::mean_of(kept.group.rank, kept.group.sockets[:], value, weight, given, found, message)
+
+export fn elisa_joined_group_open(rank: u32, size: u32, address: view[u8], port: u16, local: view[u8], secret: view[u8], everywhere: u32, timeout: u32, cancelled: u32&?, handle: mutable view[u64], message: mutable view[u8]) -> i32 = JoinedInterface::open
+export fn elisa_joined_group_close(group: u64) -> void = JoinedInterface::close
+export fn elisa_joined_group_lend(group: u64, found_at: mutable view[u64]) -> i32 = JoinedInterface::lend
+export fn elisa_joined_group_barrier(group: u64, message: mutable view[u8]) -> i32 = JoinedInterface::barrier
+export fn elisa_joined_group_broadcast(group: u64, root: u32, values: mutable view[u8], message: mutable view[u8]) -> i32 = JoinedInterface::broadcast
+export fn elisa_joined_group_spread(group: u64, root: u32, own: view[u8], found_at: mutable view[u64], message: mutable view[u8]) -> i32 = JoinedInterface::spread
+export fn elisa_joined_group_gather(group: u64, everyone: u32, own: view[u8], lengths: mutable view[u64], found_at: mutable view[u64], message: mutable view[u8]) -> i32 = JoinedInterface::gather
+export fn elisa_joined_group_sum_f32(group: u64, route: u32, values: mutable view[f32], message: mutable view[u8]) -> i32 = JoinedInterface::sum_f32
+export fn elisa_joined_group_sum_f64(group: u64, route: u32, values: mutable view[f64], message: mutable view[u8]) -> i32 = JoinedInterface::sum_f64
+export fn elisa_joined_group_mean(group: u64, value: f64, weight: f64, given: u32, found: mutable f64&, message: mutable view[u8]) -> i32 = JoinedInterface::mean

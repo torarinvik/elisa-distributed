@@ -1,0 +1,7 @@
+"""
+All that the library of the transport has: the functions of `group.elisa`, for programs
+that keep the connections of their group themselves, and those of
+`placement/joined_interface.elisa`, for programs that leave them to the library.
+"""
+include "./group.elisa"
+include "./placement/joined_interface.elisa"

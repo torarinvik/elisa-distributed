@@ -16,6 +16,14 @@ module Memory:
         def bytes_of[Element](values: view[Element]) -> usize:
             values.len * size_of(Element)
 
+        # The memory of `values` as bytes to send.
+        def bytes_in[Element](values: view[Element]) -> view[u8] can[Unsafe.PointerCast]:
+            view_from_parts[u8](start_of[Element](values).cast[mutable void&], bytes_of[Element](values))
+
+        # The same as bytes to fill.
+        def as_bytes[Element](values: mutable view[Element]) -> mutable view[u8] can[Unsafe.PointerCast]:
+            view_from_parts[u8](start_of[Element](values).cast[mutable void&], bytes_of[Element](values))
+
         # The address of `record`.
         def address_of[Record](record: Record&) -> uintptr can[Unsafe.PointerCast]:
             record.cast[uintptr] can Unsafe.PointerCast

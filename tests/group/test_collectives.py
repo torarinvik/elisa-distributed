@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, TypeVar
 import unittest
 
 from elisa_le_distributed import ProcessGroup
-from harness import TIMEOUT, free_port, in_threads
+from harness import TIMEOUT, free_port, gathered_by_lengths, in_threads
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -65,7 +65,7 @@ class CollectivesTest(unittest.TestCase):
 
         def gather(group: ProcessGroup) -> tuple[bool, bytes]:
             read = group.rank != 1 or sent.wait(TIMEOUT / 2)
-            gathered = group._gathered(bytes([65 + group.rank]) * counts[group.rank], counts, "elisa_group_gather")
+            gathered = gathered_by_lengths(group, bytes([65 + group.rank]) * counts[group.rank], counts)
             if group.rank == 2:
                 sent.set()
             return read, gathered

@@ -14,6 +14,12 @@ takes as long as the group has processes. `Ring` sums large ones, after
 `agreed` has checked on the star that every process passes the same size.
 """
 
+error MeanFault:
+    # Some process found no value to add.
+    Valueless
+    # The weights do not add up to more than nought.
+    Weightless
+
 module Collectives:
     public:
         # This process's rank, and its star's connections, each under the rank of the process at its other end.
@@ -57,6 +63,20 @@ module Collectives:
             requires group.rank != 0 or arrivals.len == values.len
             try summed_on_hub[Element](group, values, arrivals)
             try broadcast_as(group, Wire::Operation.AllReduce, 0, Memory::start_of[Element](values), Memory::bytes_of[Element](values))
+
+        # The sum of every process's value times its weight, that of the weights, and how many processes had no value to give.
+        def weighed(group: Group, value: f64, weight: f64, given: bool) -> f64[3] error[Faults::Fault] can[Unsafe.PointerCast]:
+            sums: mutable f64[3] = [value * weight, weight, 0.0] if given else [0.0, 0.0, 1.0]
+            _ = |sums|
+                arrivals: mutable f64[3] = []
+                try all_reduce_sum[f64](group, sums[:], arrivals[:])
+            sums
+
+        # The mean that such sums make.
+        def mean_of(sums: f64[3]) -> f64 error[MeanFault]:
+            raise MeanFault.Valueless if sums[2] != 0.0
+            raise MeanFault.Weightless if not sums[1] > 0.0
+            sums[0] / sums[1]
 
         """
         Checks that every process passes `count` bytes to the sum that

@@ -49,6 +49,45 @@ static void block(uint32_t rank, const int32_t *sockets, const int32_t *ring) {
                                         message, sizeof message));
 }
 
+/* A group that the library keeps does all of it with a number. Rank r gives r bytes. */
+static void numbered(uint32_t rank, uint16_t port, const char *prefix) {
+    static double many[8192];
+    const char *address = "127.0.0.1", *own = "xyz";
+    uint8_t message[256] = {0}, word[4] = {0};
+    uint64_t group = 0, places[4], lengths[MEMBERS], found[2];
+    double mean = 0;
+    REQUIRE(!elisa_joined_group_barrier(0, message, sizeof message) && strstr((char *)message, "not connected") != NULL);
+    REQUIRE(!elisa_joined_group_open(3, 3, (const uint8_t *)address, strlen(address), port, NULL, 0, NULL, 0, 0, 20, NULL, &group, 1,
+                                     message, sizeof message) && group == 0);
+    REQUIRE(elisa_joined_group_open(rank, MEMBERS, (const uint8_t *)address, strlen(address), port, (const uint8_t *)prefix, strlen(prefix),
+                                    NULL, 0, 0, 20, NULL, &group, 1, message, sizeof message));
+    REQUIRE(elisa_joined_group_lend(group, places, 4) && places[1] == MEMBERS && places[3] == 2);
+    /* Functions that take the connections are part of the same conversation. */
+    REQUIRE(elisa_group_barrier(rank, (const int32_t *)(uintptr_t)places[0], MEMBERS, 20, message, sizeof message));
+    REQUIRE(elisa_joined_group_barrier(group, message, sizeof message));
+    if (rank == 1) memcpy(word, "word", 4);
+    REQUIRE(elisa_joined_group_broadcast(group, 1, word, 4, message, sizeof message) && memcmp(word, "word", 4) == 0);
+    REQUIRE(!elisa_joined_group_broadcast(group, MEMBERS, word, 4, message, sizeof message));
+    REQUIRE(elisa_joined_group_spread(group, 2, (const uint8_t *)own, rank, found, 2, message, sizeof message));
+    REQUIRE(found[1] == 2 && memcmp((const void *)(uintptr_t)found[0], "xy", 2) == 0);
+    REQUIRE(elisa_joined_group_gather(group, 1, (const uint8_t *)own, rank, lengths, MEMBERS, found, 2, message, sizeof message));
+    REQUIRE(lengths[0] == 0 && lengths[1] == 1 && lengths[2] == 2 && found[1] == 3 && memcmp((const void *)(uintptr_t)found[0], "xxy", 3) == 0);
+    REQUIRE(elisa_joined_group_gather(group, 0, (const uint8_t *)own, rank, lengths, MEMBERS, found, 2, message, sizeof message));
+    REQUIRE(found[1] == (rank == 0 ? 3 : 0));
+    for (uint32_t route = 0; route < 3; route++) {
+        for (size_t index = 0; index < 8192; index++) many[index] = (double)index * (rank + 1);
+        REQUIRE(elisa_joined_group_sum_f64(group, route, many, 8192, message, sizeof message));
+        for (size_t index = 0; index < 8192; index++) REQUIRE(many[index] == 6.0 * (double)index);
+    }
+    float few[2] = {1.0f, (float)rank};
+    REQUIRE(elisa_joined_group_sum_f32(group, 0, few, 2, message, sizeof message) && few[0] == 3 && few[1] == 3);
+    REQUIRE(!elisa_joined_group_sum_f32(group, 3, few, 2, message, sizeof message));
+    REQUIRE(elisa_joined_group_mean(group, rank, 1, 1, &mean, message, sizeof message) && mean == 1);
+    REQUIRE(!elisa_joined_group_mean(group, rank, 1, rank != 2, &mean, message, sizeof message));
+    elisa_joined_group_close(group);
+    elisa_joined_group_close(0);
+}
+
 static void member(uint32_t rank, uint16_t port, const char *prefix) {
     uint8_t message[256] = {0}, word[4] = {0}, own[1] = {(uint8_t)(10 + rank)}, all[MEMBERS] = {0};
     int32_t sockets[MEMBERS], ring[2];
@@ -96,6 +135,7 @@ static void member(uint32_t rank, uint16_t port, const char *prefix) {
     elisa_group_close(sockets, MEMBERS);
     elisa_group_close(ring, 2);
     REQUIRE(!elisa_group_barrier(rank, sockets, MEMBERS, 20, message, sizeof message));
+    numbered(rank, port, prefix);
 }
 
 static int text(const char *left, const uint8_t *right) { return strcmp(left, (const char *)right) == 0; }

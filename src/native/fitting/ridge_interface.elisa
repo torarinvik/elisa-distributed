@@ -50,6 +50,7 @@ all, leaves the group usable unless the status is 13, and leaves its arrays to
 be thrown away. When any thread of any process stores a nonzero value where
 its `cancelled` points, `elisa_ridge_fit` ends on all of them.
 """
+include "../transport.elisa"
 include "./ridge_training.elisa"
 include "./ridge_machines.elisa"
 include "./factor_fit.elisa"

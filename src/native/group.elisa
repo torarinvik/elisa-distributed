@@ -163,7 +163,7 @@ module Group:
             return Messages::refusal(message, "the timeout must be at least one second") if timeout == 0
             group: Collectives::Group = Collectives::Group{rank: rank, sockets: sockets}
             links: Ring::Links = Ring::Links{seat: Ring::Seat{rank: rank, size: sockets.len.u32()}, left: ring[Rendezvous::LEFT], right: ring[Rendezvous::RIGHT], milliseconds: Platform::milliseconds_in(timeout)}
-            catch summed_round_ring[Element](group, links, values, scratch):
+            catch SumRoutes::round_ring[Element](group, links, values, scratch):
                 value: SUCCEEDED
                 error fault: Messages::failure(message, fault)
 
@@ -182,18 +182,18 @@ module Group:
         none, and then all of them are refused rather than left waiting.
         """
         def mean(rank: u32, sockets: view[i32], own: Weighed?, message: mutable view[u8]) -> f64 error[MeanError] can[Unsafe.PointerCast]:
-            sums: mutable f64[3] =
-                if own is given:
-                    [given.value * given.weight, given.weight, 0.0]
-                else:
-                    [0.0, 0.0, 1.0]
-            _ = |sums|
-                arrivals: mutable f64[3] = []
-                raise MeanError.Refused if star_sum[f64](rank, sockets, sums[:], arrivals[0:3 if rank == 0 else 0], message) == 0
-            if sums[2] != 0.0 or not sums[1] > 0.0:
-                _ = Messages::refusal(message, "another process found no value to add to the mean" if own != null else "this process found no value to add to the mean") if sums[2] != 0.0 else Messages::refusal(message, "the weights of a mean must add up to more than nought")
-                raise MeanError.Refused
-            sums[0] / sums[1]
+            sums = |message|
+                part = get own else Weighed{value: 0.0, weight: 0.0}
+                catch weighed_sums(rank, sockets, part, own != null, message):
+                    sums: sums
+                    error _: raise MeanError.Refused
+            catch Collectives::mean_of(sums):
+                mean: mean
+                error reason:
+                    _ = match reason:
+                        MeanFault.Valueless: Messages::refusal(message, "another process found no value to add to the mean" if own != null else "this process found no value to add to the mean")
+                        MeanFault.Weightless: Messages::refusal(message, "the weights of a mean must add up to more than nought")
+                    raise MeanError.Refused
 
         # The same for C, where GIVEN is nought on a process that found no value.
         def mean_of(rank: u32, sockets: view[i32], value: f64, weight: f64, given: u32, found: mutable f64&, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
@@ -367,14 +367,19 @@ module Group:
             def sum(values: mutable view[f64]) -> i32:
                 Group::sum[f64](rank, sockets, ring, timeout, route, values, scratch, message) can Unsafe.PointerCast
 
+        def weighed_sums(rank: u32, sockets: view[i32], part: Weighed, given: bool, message: mutable view[u8]) -> f64[3] error[MeanError] can[Unsafe.PointerCast]:
+            if not connected(rank, sockets):
+                _ = Messages::refusal(message, NOT_CONNECTED)
+                raise MeanError.Refused
+            catch Collectives::weighed(Collectives::Group{rank: rank, sockets: sockets}, part.value, part.weight, given):
+                sums: sums
+                error fault:
+                    _ = Messages::failure(message, fault)
+                    raise MeanError.Refused
+
         # Whether a caller's number names a route.
         def known(route: u32) -> bool:
             route <= SumRoute.Ring.u32()
-
-        # Checks on the star that every process sums as many values, then sums them round the ring.
-        def summed_round_ring[Element](group: Collectives::Group, links: Ring::Links, values: mutable view[Element], scratch: mutable view[Element]) -> void error[Faults::Fault] can[Unsafe.PointerCast]:
-            try Collectives::agreed(group, Memory::bytes_of[Element](values).u64(), links.milliseconds)
-            try Ring::all_reduce_sum[Element](links, values, scratch)
 
         # Whether `rank` belongs to the group and holds open every connection of the star it uses: all of them for rank 0, and rank 0's for the others.
         def connected(rank: u32, sockets: view[i32]) -> bool:

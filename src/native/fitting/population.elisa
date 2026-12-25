@@ -31,7 +31,7 @@ fit or gives it up, it ends for all. Rank 0 writes the networks of all processes
 its `network_path`, which the others must give too, though they write nothing there.
 A `fit_path` is each process's own, and all must go on from the same pass.
 """
-include "../group.elisa"
+include "../transport.elisa"
 include "std:sha256.elisa"
 include "std:elisacore_fmt_float.elisa"
 include "interface/flag.elisa"

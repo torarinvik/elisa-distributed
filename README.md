@@ -822,6 +822,24 @@ share of the work. Either way the numbers are added in a fixed order, so
 every process gets the same bits, run after run.
 [docs/transport.md](docs/transport.md) explains both routes.
 
+In Elisa a joined group has the same operations, for numbers of any kind:
+
+```elisa
+include "src/native/placement/joined_collectives.elisa"
+
+try JoinedGroups::barrier(&group)
+try JoinedGroups::summed[f32](&group, gradient[:])               # in place, by the quicker route
+loss = try JoinedGroups::mean(&group, Group::Weighed{value: own_loss, weight: samples})
+parts = try JoinedGroups::gathered[f64](&group, scores[:])       # each process may give another number of them
+first = JoinedGroups::given_by[f64](&parts, 0)
+settings = try JoinedGroups::spread[u8](&group, 0, text[:])      # what rank 0 has, on every process
+```
+
+`collected` gathers on rank 0 alone, and `broadcast` fills a view that is equally long on
+every process. A call that fails raises a `Faults::Fault`, which names the process and what went
+wrong. [`joined_group.elisa`](tests/native/joined_group.elisa) is a complete program. C programs
+call `elisa_joined_group_*`, which [docs/transport.md](docs/transport.md#the-c-interface) lists.
+
 A collective waits at most `timeout` seconds for any one message: 1800 by
 default, set through `ProcessGroup(..., timeout=...)` or
 `ProcessGroup.from_environment(timeout=...)`.
@@ -915,7 +933,7 @@ the core library has a backend for one.
 | Path | What it holds |
 | --- | --- |
 | `src/elisa_le_distributed/` | The Python library: process group, distributed population, launcher. Its `py.typed` tells type checkers to read its annotations; `make ridge` also writes the types of the ridge module. |
-| `src/native/` | The transport, the launcher and the ridge trainer, in Elisa. `group.elisa`, `launch.elisa` and `ridge_train.elisa` are their entry files. `placement/` holds how a process finds its place and its share of the work, `fitting/` the fits of populations and ridge models, and `blocks/` the training of one network. |
+| `src/native/` | The transport, the launcher and the ridge trainer, in Elisa. `transport.elisa`, `launch.elisa` and `ridge_train.elisa` are their entry files. `placement/` holds how a process finds its place and its share of the work, `fitting/` the fits of populations and ridge models, and `blocks/` the training of one network. |
 | `examples/` | Scripts to run through the launcher. |
 | `benchmarks/` | Timings of the transport, and of fits shared by more and more processes, and how far several processes' weights lie from one's. |
 | `tests/` | The tests: `group/` for the transport, `population/` for populations, `data_parallel/` for one network on many processes, `native/` for the C interfaces and the programs, `machines/` for groups of several machines, `windows/` for a run on Windows. |

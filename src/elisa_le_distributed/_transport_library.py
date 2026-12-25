@@ -51,8 +51,8 @@ def checked(path: Path, command: str) -> CDLL:
 
 
 def _declared(native: CDLL) -> CDLL:
-    """`native` with every entry point's C signature: the rank, the group's sockets as a view, what the call
-    moves, and the room for a failure's message, a view too."""
+    """`native` with the C signatures of what this package calls: the group's number or its connections, what the call moves,
+    and the room for a failure's message."""
     native.elisa_group_protocol_version.argtypes = []
     native.elisa_group_protocol_version.restype = c_uint32
     native.elisa_group_place.argtypes = [*VIEW, c_void_p, *VIEW, *VIEW]
@@ -61,26 +61,25 @@ def _declared(native: CDLL) -> CDLL:
     native.elisa_group_owner.restype = c_uint32
     native.elisa_group_meeting_prefix.argtypes = [*VIEW, c_uint16, *VIEW]
     native.elisa_group_meeting_prefix.restype = c_size_t
-    native.elisa_group_join.argtypes = [c_uint32, *VIEW, c_uint16, *VIEW, *VIEW, c_uint32, c_uint32, c_void_p, *VIEW,
-                                        *VIEW, *VIEW, *VIEW]
-    native.elisa_group_close.argtypes = [*VIEW]
-    native.elisa_group_close.restype = None
-    native.elisa_group_barrier.argtypes = [c_uint32, *VIEW, c_uint32, *VIEW]
-    native.elisa_group_broadcast.argtypes = [c_uint32, *VIEW, c_uint32, *VIEW, *VIEW]
-    for name in ("elisa_group_gather", "elisa_group_all_gather"):
-        getattr(native, name).argtypes = [c_uint32, *VIEW, c_uint32, *VIEW, *VIEW, *VIEW, *VIEW]
-    native.elisa_group_sum_route.argtypes = [c_uint32, c_uint64]
-    native.elisa_group_sum_route.restype = c_uint32
-    native.elisa_group_sum_room.argtypes = [c_uint32, c_uint32, c_uint32, c_size_t, c_size_t]
-    native.elisa_group_sum_room.restype = c_size_t
-    native.elisa_group_mean.argtypes = [c_uint32, *VIEW, c_double, c_double, c_uint32, c_void_p, *VIEW]
+    number = c_uint64
+    native.elisa_joined_group_open.argtypes = [c_uint32, c_uint32, *VIEW, c_uint16, *VIEW, *VIEW, c_uint32, c_uint32, c_void_p,
+                                               *VIEW, *VIEW]
+    native.elisa_joined_group_close.argtypes = [number]
+    native.elisa_joined_group_close.restype = None
+    native.elisa_joined_group_lend.argtypes = [number, *VIEW]
+    native.elisa_joined_group_barrier.argtypes = [number, *VIEW]
+    native.elisa_joined_group_spread.argtypes = [number, c_uint32, *VIEW, *VIEW, *VIEW]
+    native.elisa_joined_group_gather.argtypes = [number, c_uint32, *VIEW, *VIEW, *VIEW, *VIEW]
+    native.elisa_joined_group_mean.argtypes = [number, c_double, c_double, c_uint32, c_void_p, *VIEW]
+    for name in ("elisa_joined_group_sum_f32", "elisa_joined_group_sum_f64"):
+        getattr(native, name).argtypes = [number, c_uint32, *VIEW, *VIEW]
+    native.elisa_group_gather.argtypes = [c_uint32, *VIEW, c_uint32, *VIEW, *VIEW, *VIEW, *VIEW]
     native.elisa_group_tree.argtypes = [c_uint32, *VIEW, *VIEW, c_uint32, c_uint32, *VIEW, *VIEW, *VIEW]
     native.elisa_group_pair.argtypes = [c_uint32, *VIEW, *VIEW, c_uint32, *VIEW, *VIEW, *VIEW]
-    for name in ("elisa_group_sum_f32", "elisa_group_sum_f64"):
-        getattr(native, name).argtypes = [c_uint32, *VIEW, *VIEW, c_uint32, c_uint32, *VIEW, *VIEW, *VIEW]
-    for name in ("elisa_group_join", "elisa_group_barrier", "elisa_group_broadcast", "elisa_group_gather", "elisa_group_all_gather",
-                 "elisa_group_sum_f32", "elisa_group_sum_f64", "elisa_group_pair", "elisa_group_tree", "elisa_group_place",
-                 "elisa_group_share", "elisa_group_mean"):
+    for name in ("elisa_joined_group_open", "elisa_joined_group_lend", "elisa_joined_group_barrier", "elisa_joined_group_spread",
+                 "elisa_joined_group_gather", "elisa_joined_group_sum_f32", "elisa_joined_group_sum_f64",
+                 "elisa_joined_group_mean", "elisa_group_gather", "elisa_group_pair", "elisa_group_tree", "elisa_group_place",
+                 "elisa_group_share"):
         getattr(native, name).restype = c_int
     return native
 
