@@ -123,8 +123,9 @@ class LaunchTest(unittest.TestCase):
 
     @unittest.skipIf(sys.platform == "win32", "Windows has no signals to pass on")
     def test_a_program_that_calls_the_launcher_passes_a_request_to_stop_on(self) -> None:
-        program = ("from elisa_le_distributed import launch; "
-                   "print(launch.main(['--processes', '2', '-c', 'import time; print(1, flush=True); time.sleep(600)']))")
+        # One write for the whole line, so that those of two processes cannot mix.
+        waiting = "import os, time; os.write(1, b'1\\n'); time.sleep(600)"
+        program = f"from elisa_le_distributed import launch; print(launch.main(['--processes', '2', '-c', {waiting!r}]))"
         with subprocess.Popen([sys.executable, "-c", program], env=environment(), stdout=subprocess.PIPE, text=True) as caller:
             assert caller.stdout is not None
             self.assertEqual([caller.stdout.readline().strip() for _ in range(2)], ["1", "1"])
