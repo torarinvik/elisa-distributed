@@ -117,6 +117,7 @@ module SharedNetworks:
             own: mutable darray[u64] = [count for count in network.counts[1:network.counts.len]]
             rates: darray[u64] = [f64_to_bits(rate) for rate in lessons.rates]
             own.extend(rates[:]).push(steps).extend(network_words(network_rule)[:]).extend(rule_words(rule)[:]).extend(curvature_words(rule.curvature)[:])
+            own
 
         def flag(value: bool) -> u64:
             1 if value else 0

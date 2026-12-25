@@ -21,7 +21,10 @@ module Drafts:
 
         def folder_of(path: view[u8]) -> darray[u8] can[Abort.Panic, Memory.Allocate]:
             folder: mutable darray[u8] = path[0:name_start(path)].clone()
-            [46, 0] if folder.count == 0 else folder.push(0)
+            if folder.count == 0:
+                folder.push(46)
+            folder.push(0)
+            folder
 
         def drafted(found: view[u8], name: view[u8]) -> bool can[Abort.Panic]:
             return false if found.len != name.len + SuffixBytes or found[name.len] != 46

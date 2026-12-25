@@ -175,6 +175,7 @@ module BlockInterface:
         def settings_words(plan: ElisaBlockPlan&, rule: ElisaBlockRule&, curvature: ElisaBlockCurvature&, progress: ElisaBlockProgress&) -> darray[u64] can[Memory.Allocate, Abort.Panic]:
             words: mutable darray[u64] = [plan.steps.u64(), plan.length.u64(), plan.batch.u64()]
             words.extend(rule_words(rule)[:]).extend(curvature_words(curvature)[:]).extend(progress_words(progress)[:])
+            words
 
         # Whether COUNT numbers are frames of WIDTH for the whole batch, or for this process's samples.
         def frames_fit(count: usize, plan: ElisaBlockPlan&, width: u32) -> bool:

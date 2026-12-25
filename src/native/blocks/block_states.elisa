@@ -51,6 +51,7 @@ module BlockStates:
             activations: darray[u64] = [layer.activation.u32().u64() for layer in layers]
             extras: darray[u64] = [(NetworkExtra::MembraneTimes if layer.time.tau_m != Layout::ABSENT else 0) + (NetworkExtra::ProspectiveTimes if layer.time.tau_r != Layout::ABSENT else 0) for layer in layers]
             fixed.extend(widths[:]).extend(activations[:]).extend(extras[:])
+            fixed
 
         # Whether the activity can be divided among processes. The traces of time constants that learn cannot.
         def divisible(layers: view[Layout::LayerLayout]) -> bool:
