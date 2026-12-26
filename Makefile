@@ -7,6 +7,9 @@ CORE ?= ../elisa-learn
 # Links the transports `make cross` builds for other systems: zig carries every system's C library.
 ZIG ?= zig
 
+# Where the compiler keeps its objects. After an edit it takes the object of a source whose own code is the same from there.
+export ELISA_STAGE1_OBJECT_CACHE_DIR ?= $(CURDIR)/build/objects
+
 # A source file and its stamp, so that a change to a file that it includes builds again what is made of it. Files of Elisa
 # Learn are read from CORE. The stamp has the name of the source, with ~ for / and ^ for a space.
 space := $(subst ,, )
