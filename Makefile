@@ -10,6 +10,15 @@ ZIG ?= zig
 # Where the compiler keeps its objects. After an edit it takes the object of a source whose own code is the same from there.
 export ELISA_STAGE1_OBJECT_CACHE_DIR ?= $(CURDIR)/build/objects
 
+# An object is made in parts, of a few functions each, and a part that an edit leaves as it was is taken from here. The parts
+# are the same however many of them are made at once. Each compiler has a folder of its own.
+PARTS := $(CURDIR)/build/parts
+export ELISA_STAGE1_PARTITION_OPTIMIZE ?= 1
+export ELISA_STAGE1_JOBS ?= 4
+ifndef ELISA_STAGE1_PART_CACHE_DIR
+  export ELISA_STAGE1_PART_CACHE_DIR := $(PARTS)/$(shell scripts/compiler_identity.sh "$(ELISAC)" 2>/dev/null | cksum | cut -d' ' -f1)
+endif
+
 # A source file and its stamp, so that a change to a file that it includes builds again what is made of it. Files of Elisa
 # Learn are read from CORE. The stamp has the name of the source, with ~ for / and ^ for a space.
 space := $(subst ,, )
@@ -40,14 +49,22 @@ RIDGE_WORKER := src/elisa_le_distributed/ridge_train$(EXECUTABLE)
 .PHONY: all
 all: $(TRANSPORT) $(LAUNCHER)
 
+# After an edit in Elisa Learn: all that it builds for this machine, and all of this library. What is built here takes the
+# sources of Elisa Learn and not its library, so with `make -j4 with-learn` the two are built beside each other. What takes
+# longest comes first.
+.PHONY: with-learn
+with-learn: LEARN_GOALS := src/elisa_learn/_cpu$(if $(filter Windows_NT,$(OS)),.pyd,.so) library ridge-qr $(if $(filter .dylib,$(EXTENSION)),metal)
+with-learn: learn-library blocks population ridge all
+
 # Which compiler built what is there. The stamp changes only when the compiler does, and everything that the compiler
 # writes depends on it. Where there is no compiler, what was built stays as it is, so a stamp that is missing there gets
-# an old date.
+# an old date. Parts that no build took for a day go.
 COMPILER_STAMP := build/compiler
 .PHONY: look-at-compiler
 $(COMPILER_STAMP): look-at-compiler
 	@scripts/write_if_changed.sh "$@" "$(STARTED)" scripts/compiler_identity.sh "$(ELISAC)" || \
 		[ -f "$@" ] || touch -t 197001020000 "$@"
+	@mkdir -p "$(PARTS)" && find "$(PARTS)" -type f -mtime +0 -delete
 
 # The stamp of a source: what it and every file that it includes say. It is written only when that changes.
 .PHONY: look-at-sources
@@ -107,10 +124,12 @@ build/ridge_train: $(TRAINER_SOURCES) $(COMPILER_STAMP)
 build/group_consumer: tests/native/group_consumer.c tests/native/members.h build/transport.o build/elisa_group.h
 	$(CC) -Wall -Wextra -Werror -O2 -Ibuild -o "$@" "$<" build/transport.o -lpthread
 
-# Elisa Learn's library, built by one make however many programs take it, and copied here when it changed.
+# Elisa Learn's library, built by one make however many programs take it, and copied here when it changed. Elisa Learn
+# keeps its objects in its own folder.
+LEARN_GOALS := library
 .PHONY: learn-library
 learn-library:
-	$(MAKE) -C "$(CORE)" library
+	unset ELISA_STAGE1_OBJECT_CACHE_DIR ELISA_STAGE1_PART_CACHE_DIR; $(MAKE) -C "$(CORE)" $(LEARN_GOALS)
 build/libelisa_learn.a: learn-library
 	@cmp -s "$(CORE)/$@" "$@" || cp "$(CORE)/$@" "$@"
 

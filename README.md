@@ -909,6 +909,12 @@ joins a group as the others do.
 
 ## Test
 
+After an edit in Elisa Learn, `make -j4 with-learn` builds its libraries for this
+machine and this package's beside each other. Both keep the parts of their objects in
+`build/parts`, so an edit compiles again only the functions that it changes and those
+that take them in. Set `ELISA_STAGE1_PARTITION_OPTIMIZE=0` to compile every object as a
+whole.
+
 `make check` needs no compiler: it runs `ruff`, which also refuses a Python
 function without complete type annotations, and fails when Python gains
 loops beyond those listed in `tests/python_loops.txt`, since recurring work
