@@ -58,9 +58,11 @@ $(LAUNCHER): $(LAUNCHER_SOURCES) $(COMPILER_STAMP)
 $(TRANSPORT): build/transport.o
 	$(CC) -shared -o "$@" "$<" $(SYSTEM_LIBRARIES)
 
-build/transport.o: $(NATIVE_SOURCES) $(COMPILER_STAMP)
+# The compiler writes the object and the header of a library at once. Every make takes such a rule for two files only as
+# a pattern, so the % of these rules stands for the dot.
+build/transport%o build/elisa_group%h: $(NATIVE_SOURCES) $(COMPILER_STAMP)
 	mkdir -p build
-	ELISA_STAGE1_PIC=1 "$(ELISAC)" -Wnever-leak=strict -O2 -emit obj -o "$@" src/native/transport.elisa
+	ELISA_STAGE1_PIC=1 "$(ELISAC)" -Wnever-leak=strict -O2 -emit obj -o build/transport.o -header build/elisa_group.h "$<"
 
 .PHONY: test
 test: all ridge population blocks
@@ -81,7 +83,7 @@ check:
 clean:
 	rm -rf build src/elisa_le_distributed/_transport.dylib src/elisa_le_distributed/_transport.so src/elisa_le_distributed/_transport.dll $(LAUNCHER) $(RIDGE_WORKER) $(RIDGE_MODULE) $(RIDGE_STUB) $(POPULATION) $(BLOCKS) $(RIDGE_LIBRARY)
 
-# The C header of the transport, and a trainer that needs neither Python nor any other program.
+# A trainer that needs neither Python nor any other program.
 TRAINER_SOURCES := $(call included,src/native/ridge_train.elisa)
 # Lists the libraries a program needs.
 LINKED := $(if $(filter Darwin,$(shell uname -s 2>/dev/null)),otool -L,ldd)
@@ -98,10 +100,6 @@ $(RIDGE_WORKER): build/ridge_train
 build/ridge_train: $(TRAINER_SOURCES) $(COMPILER_STAMP)
 	mkdir -p build
 	"$(ELISAC)" -Wnever-leak=strict -fstrict-fp -O2 -I "$(CORE)/src" -emit exe -o "$@" "$<"
-
-build/elisa_group.h: $(NATIVE_SOURCES) $(COMPILER_STAMP)
-	mkdir -p build
-	"$(ELISAC)" -emit header -o "$@" src/native/transport.elisa
 
 build/group_consumer: tests/native/group_consumer.c tests/native/members.h build/transport.o build/elisa_group.h
 	$(CC) -Wall -Wextra -Werror -O2 -Ibuild -o "$@" "$<" build/transport.o -lpthread
@@ -193,13 +191,10 @@ FITTING_SOURCES := $(call included,src/native/fitting/ridge_interface.elisa)
 $(RIDGE_LIBRARY): build/ridge_fit.o
 	$(CC) -shared -o "$@" "$<" $(SYSTEM_LIBRARIES) -lm
 
-build/ridge_fit.o: $(FITTING_SOURCES) $(COMPILER_STAMP)
+build/ridge_fit%o build/elisa_ridge%h: $(FITTING_SOURCES) $(COMPILER_STAMP)
 	mkdir -p build
-	ELISA_STAGE1_PIC=1 "$(ELISAC)" -I "$(CORE)/src" -Wnever-leak=strict -fstrict-fp -O2 -emit obj -o "$@" "$<"
-
-build/elisa_ridge.h: $(FITTING_SOURCES) $(COMPILER_STAMP)
-	mkdir -p build
-	"$(ELISAC)" -I "$(CORE)/src" -emit header -o "$@" "$<"
+	ELISA_STAGE1_PIC=1 "$(ELISAC)" -I "$(CORE)/src" -Wnever-leak=strict -fstrict-fp -O2 -emit obj \
+		-o build/ridge_fit.o -header build/elisa_ridge.h "$<"
 
 # The fit of a population shared out among processes, which trains with Elisa Learn's networks. Like them it may fuse
 # a product and a sum, which a ridge fit must not.
@@ -211,21 +206,19 @@ population: $(POPULATION) build/elisa_population.h
 $(POPULATION): build/population.o
 	$(CC) -shared -o "$@" "$<" $(SYSTEM_LIBRARIES) -lm -lpthread $(if $(filter Darwin,$(shell uname -s 2>/dev/null)),-framework Accelerate)
 
-build/population.o: $(POPULATION_SOURCES) $(COMPILER_STAMP)
-	mkdir -p build
-	ELISA_STAGE1_PIC=1 "$(ELISAC)" -I "$(CORE)/src" -Wnever-leak=strict -O2 -emit obj -o "$@" "$<"
-
-# A header whose settings are Elisa Learn's takes them from the header of Elisa Learn's own library.
+# A header whose settings are Elisa Learn's takes them from the header of Elisa Learn's own library. $(1) is the header, of
+# which the compiler wrote $(1).part.
 define LEARN_HEADER
-"$(ELISAC)" -I "$(CORE)/src" -emit header -o "$@.part" "$<"
 awk '/^typedef struct ElisaLearn/ { next } /^struct ElisaLearn/ { skipped = 1 } !skipped { print } /^};/ { skipped = 0 } \
-	/^#include <stdint.h>/ { print "\n#include \"elisa_learn_networks.h\"" }' "$@.part" > "$@"
-rm "$@.part"
+	/^#include <stdint.h>/ { print "\n#include \"elisa_learn_networks.h\"" }' "$(1).part" > "$(1)"
+rm "$(1).part"
 endef
 
-build/elisa_population.h: $(POPULATION_SOURCES) $(COMPILER_STAMP)
+build/population%o build/elisa_population%h: $(POPULATION_SOURCES) $(COMPILER_STAMP)
 	mkdir -p build
-	$(LEARN_HEADER)
+	ELISA_STAGE1_PIC=1 "$(ELISAC)" -I "$(CORE)/src" -Wnever-leak=strict -O2 -emit obj \
+		-o build/population.o -header build/elisa_population.h.part "$<"
+	$(call LEARN_HEADER,build/elisa_population.h)
 
 # One network that several processes train over blocks. Its gradients are added up as the transport adds them, without
 # fusing a product and a sum.
@@ -237,13 +230,11 @@ blocks: $(BLOCKS) build/elisa_blocks.h
 $(BLOCKS): build/blocks.o
 	$(CC) -shared -o "$@" "$<" $(SYSTEM_LIBRARIES) -lm -lpthread $(if $(filter Darwin,$(shell uname -s 2>/dev/null)),-framework Accelerate)
 
-build/blocks.o: $(BLOCK_SOURCES) $(COMPILER_STAMP)
+build/blocks%o build/elisa_blocks%h: $(BLOCK_SOURCES) $(COMPILER_STAMP)
 	mkdir -p build
-	ELISA_STAGE1_PIC=1 "$(ELISAC)" -I "$(CORE)/src" -Wnever-leak=strict -fstrict-fp -O2 -emit obj -o "$@" "$<"
-
-build/elisa_blocks.h: $(BLOCK_SOURCES) $(COMPILER_STAMP)
-	mkdir -p build
-	$(LEARN_HEADER)
+	ELISA_STAGE1_PIC=1 "$(ELISAC)" -I "$(CORE)/src" -Wnever-leak=strict -fstrict-fp -O2 -emit obj \
+		-o build/blocks.o -header build/elisa_blocks.h.part "$<"
+	$(call LEARN_HEADER,build/elisa_blocks.h)
 
 # Processes that call each other's collectives, train one of Elisa Learn's networks, or share a population of them, from
 # programs in Elisa alone.
