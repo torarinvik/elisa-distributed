@@ -137,7 +137,7 @@ class LaunchTest(unittest.TestCase):
     def test_a_killed_process_counts_as_failed(self) -> None:
         finished = launched(2, "-c", "import os, time; time.sleep(600) if os.environ['RANK'] == '0' else os.kill(os.getpid(), 9)")
         self.assertEqual(finished.returncode, 128 + signal.SIGKILL)
-        self.assertIn("rank 1 exited with status 137", finished.stderr)
+        self.assertIn("rank 1 was ended by signal 9", finished.stderr)
 
     @unittest.skipIf(sys.platform == "win32", "Windows ends a process at once, with no signal it could ignore")
     def test_a_process_that_will_not_stop_is_ended(self) -> None:

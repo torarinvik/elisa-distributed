@@ -1,0 +1,328 @@
+"""
+A training whose processes are killed ends in the same file as one that nobody disturbs.
+
+    restarted_training check LAUNCHER FOLDER/     starts the trainings below, and compares what they leave
+    restarted_training train KIND FILE FAULTS     is one process of a training, which the launcher starts
+
+A training learns one network (`network`) or a population (`population`) in passes, each from
+lessons of its own, and keeps a file after every pass. It goes on from the file that it finds.
+FAULTS says who ends when and how, in three letters each: the pass from 0, the rank, and one
+of the letters of `Moment`. A fault happens once, however often the group starts.
+"""
+include "../../src/native/blocks/network_owner.elisa"
+include "../../src/native/blocks/shared_files.elisa"
+include "../../src/native/populations/population_files.elisa"
+include "std:elisacore_directories.elisa"
+include "std:elisacore_processes.elisa"
+include "std:elisacore_program.elisa"
+include "std:whole_files.elisa"
+
+@link_name("kill")
+extern signal_sent(number: i32, signal: i32) -> i32
+@link_name("abort")
+extern program_aborted() -> void
+@link_name("_exit")
+extern program_left(status: i32) -> void
+
+const Networks: u64 = 4
+const Batch: usize = 6
+const Inputs: usize = 3
+const Outputs: usize = 2
+const Steps: usize = 20
+const Passes: usize = 4
+const Patience: u32 = 60000
+const OwnStatus: i32 = 7
+const LargestFile: usize = 1048576
+
+error Mishap:
+    Refused
+
+# How a process ends before its time.
+const enum Moment of u8:
+    # Killed in the middle of a pass.
+    Within = 119
+    # Killed with the pass's file half written beside the one before it.
+    Before = 98
+    # Killed once the pass's file has taken its place.
+    After = 97
+    # Ends with a status of its own.
+    Status = 115
+    # Ends by a fault of its own.
+    Panic = 112
+    # Goes on for ever.
+    Hang = 104
+
+# What one process is to train.
+struct Work:
+    population: bool
+    path: cstr
+    faults: sview
+
+# One training that `checked` starts.
+struct Trial:
+    kind: sview
+    faults: sview
+    retries: sview
+
+# Where the programs are, and the folder for the files, with a slash after its name.
+struct Place:
+    program: sview
+    launcher: sview
+    folder: sview
+
+# What the launcher says of a new try.
+const Again: sview = "starting all processes again"
+
+# Ends this process within the pass, at its third gradient, if FAULTS say so.
+handler static Faltering(work: Work, pass_number: usize, rank: u32, seen: mutable view[usize]) for BlockPauses:
+    def watched() -> BlockWatch:
+        BlockWatch.Pauses
+
+    def paused(_pause: BlockPause, _losses: mutable view[f64]) -> bool:
+        can Abort.Panic, Memory{Allocate,Release}, Blocking.IO, Unsafe.PointerCast, Thread.Sleep:
+            seen[0] <- seen[0] + 1
+            falter(work, pass_number, rank, Moment.Within) if seen[0] == 3
+        true
+
+# START and END as one name, with the zero after it that the system wants.
+def joined(start: sview, end: sview) -> darray[u8] can[Memory.Allocate, Abort.Panic]:
+    name: mutable darray[u8] = [byte for byte in start]
+    name.extend(end).push(0)
+    name
+
+def is_there(name: view[u8]) -> bool can[Abort.Panic, Unsafe.PointerCast]:
+    file_exists((&name[0]).cast[cstr])
+
+# Write a file that says nothing but that it is there.
+def marked(path: cstr) -> void can[Blocking.IO, Memory{Allocate,Release}, Unsafe.PointerCast]:
+    if fopen(path.cast[u8&], "wb") is stream:
+        _ = fclose(stream)
+
+# What a writer leaves that is killed before its file takes its place.
+def half_written(path: cstr) -> void can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe.PointerCast]:
+    name: mutable darray[u8] = PosixFile::temporary_name(path)
+    if PosixFile::create_temporary(name[:]) is stream:
+        _ = fwrite((&name[0]).cast[void&], 1, name.count, stream)
+        _ = fclose(stream)
+
+# Come to the end that the faults have for this process at this moment, unless it came to it before.
+def falter(work: Work, pass_number: usize, rank: u32, moment: Moment) -> void can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe.PointerCast, Thread.Sleep]:
+    for number in 0..<work.faults.len / 3:
+        planned = work.faults[3 * number:3 * number + 3]
+        if planned[0].usize() == 48 + pass_number and planned[1].u32() == 48 + rank and planned[2] == moment.u8():
+            mark = joined(work.path[:], planned)
+            if not is_there(mark[:]):
+                marked((&mark[0]).cast[cstr])
+                end_by(moment, work.path)
+
+def end_by(moment: Moment, path: cstr) -> void can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe.PointerCast, Thread.Sleep]:
+    match moment:
+        Moment.Status: program_left(OwnStatus)
+        Moment.Panic: program_aborted()
+        Moment.Hang: thread_sleep_usec(Patience.u64() * 1000)
+        _:
+            half_written(path) if moment == Moment.Before
+            _ = signal_sent(Program::number(), 9)
+
+# The lessons of a pass, of so many numbers in each sample. No two passes have the same.
+def wave(pass_number: usize, samples: usize, width: usize, pace: f64) -> darray[f32] can[Memory.Allocate]:
+    [(sin(pace * (place + 1000 * pass_number).f64()) * 0.5).f32() for place in 0..<Steps * samples * width]
+
+def layers() -> LayerPlan[2]:
+    [LayerPlan{outputs: 5, activation: Activation::Kind.HyperbolicTangent}, LayerPlan{outputs: Outputs.u64()}]
+
+def descent() -> Descent:
+    Descent.Adam(0.8, 0.99, 0.00000001)
+
+def network_rule() -> NetworkRule can[Abort.Panic]:
+    rows = DenseNetworks::rule_for_rows(0.0, descent())
+    NetworkRule{..rows, dt: 0.1, tau_m: 0.4, tau_r: 0.3}
+
+# Learn PASS_NUMBER with the others, and keep the network.
+def network_pass(own: mutable SharedNetwork&, seat: BlockGroups::Seat, work: Work, pass_number: usize) -> void error[SharedError] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Thread.Sleep]:
+    inputs = try SharedNetworks::frames_of(own, wave(pass_number, Batch, Inputs, 0.7)[:], Inputs)
+    targets = try SharedNetworks::frames_of(own, wave(pass_number, Batch, Outputs, 0.3)[:], Outputs)
+    rates: f64[1] = [0.02]
+    losses: mutable f64[1] = []
+    seen: mutable usize[1] = [0]
+    can BlockPauses with Faltering(work, pass_number, seat.rank, seen[:]):
+        try SharedNetworks::learn(own, seat, network_rule(), BlockRules::plain(5, 0.1), BlockLessons{rates: rates[:], inputs: inputs[:], targets: targets[:]}, losses[:], null)
+    falter(work, pass_number, seat.rank, Moment.Before)
+    try SharedNetworks::keep(own, seat, work.path)
+
+# Train one network from the file that is there, or from the beginning. The answer is the number of passes in the network.
+def network_trained(seat: BlockGroups::Seat, work: Work) -> usize error[SharedError] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Thread.Sleep]:
+    plans = layers()
+    own: mutable SharedNetwork = try SharedNetworks::made(seat, Batch.u32(), Inputs.u64(), plans[:], descent(), 3)
+    defer block:
+        SharedNetworks::ended(&own)
+    _ = |own|
+        if try SharedFiles::present(seat, work.path):
+            try SharedNetworks::go_on(&own, seat, work.path)
+        for pass_number in (SharedNetworks::counts(&own)[2].usize() / Steps)..<Passes |own|:
+            ends(work, pass_number, seat.rank)
+            try network_pass(&own, seat, work, pass_number)
+            falter(work, pass_number, seat.rank, Moment.After)
+    SharedNetworks::counts(&own)[2].usize() / Steps
+
+# The ends that need no moment of their own come before a pass.
+def ends(work: Work, pass_number: usize, rank: u32) -> void can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe.PointerCast, Thread.Sleep]:
+    for moment in [Moment.Status, Moment.Panic, Moment.Hang]:
+        falter(work, pass_number, rank, moment)
+
+# How many passes the population has learned, which every process hears of its first network.
+def passes_in(own: PopulationShare, seat: BlockGroups::Seat) -> usize error[SharedError] can[Abort.Panic, Memory.Allocate, Unsafe.PointerCast]:
+    catch SharedPopulations::network(own, seat, 0):
+        first: first.counts[2].usize() / Steps
+        error _: raise SharedError.Format
+
+def population_trained(seat: BlockGroups::Seat, work: Work) -> usize error[SharedError] can[Unsafe.PointerCast, Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Thread.Sleep]:
+    plans = layers()
+    own: mutable SharedPopulation = try SharedPopulations::loaded(seat, work.path) if (try SharedFiles::present(seat, work.path)) else try SharedPopulations::made(seat, Networks, Batch.u64(), Inputs.u64(), plans[:], descent(), 3)
+    lent = SharedPopulations::views(&own)
+    for pass_number in (try passes_in(lent, seat))..<Passes:
+        ends(work, pass_number, seat.rank)
+        # The others are in the pass while this process does not come.
+        falter(work, pass_number, seat.rank, Moment.Within)
+        _ =
+            samples = SharedPopulations::count(lent) * Batch
+            losses: mutable f64[Networks.usize()] = []
+            try SharedPopulations::trained(lent, seat, network_rule(), wave(pass_number, samples, Inputs, 0.7)[:], wave(pass_number, samples, Outputs, 0.3)[:], losses[:])
+        falter(work, pass_number, seat.rank, Moment.Before)
+        try SharedPopulations::save(lent, seat, PopulationFile.Checkpoint, work.path)
+        falter(work, pass_number, seat.rank, Moment.After)
+    try passes_in(lent, seat)
+
+# One process of a training: 0 where the network has every pass once.
+def trained(work: Work) -> i32 error[Mishap, SharedError] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Thread.Sleep]:
+    message: mutable u8[512] = []
+    group: mutable JoinedGroup[Held] =
+        catch JoinedGroups::from_environment(20, message[:]):
+            group: move group
+            error _: raise Mishap.Refused
+    defer block:
+        JoinedGroups::leave(move group)
+    passes =
+        seat = BlockGroups::seat_in(&group, message[:])
+        try population_trained(seat, work) if work.population else try network_trained(seat, work)
+    0 if passes == Passes else 5
+
+def status_of(end: ProcessEnd) -> i32:
+    match end:
+        ProcessEnd.Exited(status): status
+        ProcessEnd.Signalled(signal): 128 + signal
+
+# How often TEXT holds PART.
+def times_in(text: view[u8], part: sview) -> usize can[Abort.Panic]:
+    return 0 if text.len < part.len
+    (times + (1 if text[start:start + part.len].sview() == part else 0) for start in 0..<(text.len - part.len + 1) with times: usize = 0)
+
+# The bytes of the file NAME, or none where it cannot be read.
+def contents(name: sview) -> darray[u8] can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO]:
+    catch WholeFiles::read(name, LargestFile):
+        bytes: bytes
+        error _: []
+
+# What the launcher is told, to start the training of TRIAL that keeps the file PATH.
+def arguments_for(place: Place, trial: Trial, path: sview) -> darray[sview] can[Memory.Allocate, Abort.Panic]:
+    words: mutable darray[sview] = [place.launcher, "--processes", "3", "--retries", trial.retries]
+    words.extend([place.program, "train", trial.kind, path, trial.faults])
+    words
+
+# The path of TRIAL's file, without a zero after it.
+def path_of(place: Place, trial: Trial) -> darray[u8] can[Memory.Allocate, Abort.Panic]:
+    path: mutable darray[u8] = [byte for byte in place.folder]
+    path.extend(trial.kind).extend("-").extend(trial.faults)
+    path
+
+# Whether TRIAL ends with STATUS once the launcher has started its processes so many times again.
+def ends_with(place: Place, trial: Trial, status: i32, restarts: usize) -> bool error[Mishap] can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Thread.Sleep, Unsafe.PointerCast]:
+    path = path_of(place, trial)
+    arguments = arguments_for(place, trial, path[:].sview())
+    none: darray[EnvironmentChange] = []
+    command = ProcessCommand{arguments: arguments[:], changes: none[:], output: "", errors: "", requests: StopRequests::usual()}
+    catch ChildProcesses::answer(&command, Patience):
+        answer: status_of(answer.end) == status and times_in(answer.errors[:], Again) == restarts
+        error _: raise Mishap.Refused
+
+# Whether TRIAL has left the very file of the training that nobody disturbed, and no draft beside it.
+def left_whole(place: Place, trial: Trial) -> bool can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe.PointerCast]:
+    whole = contents(path_of(place, undisturbed(trial.kind))[:].sview())
+    path = path_of(place, trial)
+    whole.count > 0 and contents(path[:].sview())[:].sview() == whole[:].sview() and drafts(place.folder, path[Drafts::name_start(path[:]):path.count]) == 0
+
+# How many half-written files of NAME lie in FOLDER.
+def drafts(folder: sview, name: view[u8]) -> usize can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe.PointerCast]:
+    folder_name = joined(folder, "")
+    catch Directories::open((&folder_name[0]).cast[cstr]):
+        opened:
+            found = while Directories::next(&opened) is entry |found: usize = 0| -> found:
+                found <- found + 1 if entry.len == name.len + 7 and entry[0:name.len] == name.sview() and entry[name.len] == 46
+            _ = Directories::close(opened)
+            found
+        error _: 1
+
+def undisturbed(kind: sview) -> Trial:
+    Trial{kind: kind, faults: "", retries: "0"}
+
+# Whether a launcher that is asked to stop in the middle of the work does so, and starts nothing again.
+def stops_when_asked(place: Place, kind: sview) -> bool error[Mishap] can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Thread.Sleep, Unsafe.PointerCast]:
+    trial = Trial{kind: kind, faults: "10h", retries: "3"}
+    path = path_of(place, trial)
+    said = joined(path[:].sview(), "-said")[0:path.count + 5].clone()
+    arguments = arguments_for(place, trial, path[:].sview())
+    none: darray[EnvironmentChange] = []
+    command = ProcessCommand{arguments: arguments[:], changes: none[:], output: "", errors: said[:].sview(), requests: StopRequests::usual()}
+    group: ChildGroup[Held] =
+        catch ChildProcesses::group():
+            group: move group
+            error _: raise Mishap.Refused
+    defer block:
+        ChildProcesses::close(move group)
+    running: mutable Child[1] =
+        catch ChildProcesses::start(&group, &command):
+            child: [child]
+            error _: raise Mishap.Refused
+    _ = |running|
+        mark = joined(path[:].sview(), trial.faults)
+        while not is_there(mark[:]) |running|:
+            return false if ChildProcesses::first_ended(running[:], 20) != null
+    _ = signal_sent(running[0].number, 15)
+    ended = get ChildProcesses::first_ended(running[:], Patience) else return false
+    status_of(ended.end) == 128 + 15 and times_in(contents(said[:].sview())[:], Again) == 0
+
+# The number of the first trial of this KIND that fails, or nought.
+def failing(place: Place, kind: sview) -> i32 error[Mishap] can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Thread.Sleep, Unsafe.PointerCast]:
+    return 1 if not try ends_with(place, undisturbed(kind), 0, 0)
+    # Lost before there is a file, in a later pass, before and after the file takes its place, after the last pass, and twice.
+    for number, faults in lost[:].enumerate() |lost: sview[7] = ["02w", "11w", "20b", "20a", "30a", "01w20b", "11w20a"]|:
+        trial = Trial{kind: kind, faults: faults, retries: "3"}
+        return number.i32() + 2 if not (try ends_with(place, trial, 0, faults.len / 3)) or not left_whole(place, trial)
+    # What a program does wrong itself comes once.
+    return 11 if not try ends_with(place, Trial{kind: kind, faults: "10s", retries: "3"}, OwnStatus, 0)
+    return 12 if not try ends_with(place, Trial{kind: kind, faults: "11p", retries: "3"}, 128 + 6, 0)
+    return 13 if not try stops_when_asked(place, kind)
+    # More losses than tries end the command. The next one goes on from the file.
+    _ =
+        spent = Trial{kind: kind, faults: "01w11w22w", retries: "2"}
+        return 14 if not try ends_with(place, spent, 128 + 9, 2)
+        return 15 if not (try ends_with(place, spent, 0, 0)) or not left_whole(place, spent)
+    0
+
+def checked(place: Place) -> i32 error[Mishap] can[Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Thread.Sleep, Unsafe.PointerCast]:
+    for index, kind in kinds[:].enumerate() |kinds: sview[2] = ["network", "population"]|:
+        number = try failing(place, kind)
+        return 20 * index.i32() + number if number != 0
+    0
+
+def main(argc: i64, argv: mutable void&) -> i32 can[Unsafe, Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Thread.Sleep]:
+    arguments: darray[cstr] = Program::arguments(argc, argv)
+    return 2 if arguments.count < 4
+    if arguments[1] == "check":
+        catch checked(Place{program: arguments[0][:], launcher: arguments[2][:], folder: arguments[3][:]}):
+            number: return number
+            error _: return 60
+    return 2 if arguments.count != 5
+    catch trained(Work{population: arguments[2] == "population", path: arguments[3], faults: arguments[4][:]}):
+        status: status
+        error _: 30

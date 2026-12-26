@@ -1,0 +1,48 @@
+"""
+Files that a group keeps, and that rank 0 alone reads and writes. A group that was started
+again after it lost a process asks here whether there is a file to go on from.
+"""
+include "../fitting/drafts.elisa"
+include "./block_group.elisa"
+
+module SharedFiles:
+    private:
+        # What rank 0 finds.
+        const enum Presence of u8:
+            Absent = 0
+            Present = 1
+            # The file or its folder may not be looked at.
+            Hidden = 2
+
+        # What the systems say of a file, and Windows of a folder, that does not exist.
+        const NoFile: i32 = 2
+        const NoFolder: i32 = 3
+
+        def presence_of(path: cstr) -> Presence can[Memory{Allocate,Release}, Blocking.IO, Unsafe.PointerCast]:
+            if fopen(path.cast[u8&], "rb") is stream:
+                _ = fclose(stream)
+                return Presence.Present
+            reason = SystemErrors::last_error()
+            Presence.Absent if reason == NoFile or reason == NoFolder else Presence.Hidden
+
+    public:
+        """
+        Whether there is a file at PATH, as rank 0 finds it, on every process. Without
+        one a training begins at the beginning. One that is there may still be damaged,
+        which whoever reads it finds out: that is an error, and no reason to begin anew.
+        What a writer that was killed left beside the file goes. So nobody may be writing
+        the file now.
+        """
+        def present(seat: BlockGroups::Seat, path: cstr) -> bool error[SharedError] can[Abort.Panic, Memory{Allocate,Release}, Blocking.IO, Unsafe.PointerCast]:
+            requires seat.rank.usize() < seat.sockets.len
+            found: mutable u8[1] =
+                if seat.rank == 0:
+                    Drafts::removed(CommandLine::bytes(path[:]))
+                    [presence_of(path).u8()]
+                else:
+                    [0]
+            try BlockGroups::spread(seat, found[:])
+            if found[0] == Presence.Hidden.u8():
+                _ = Messages::refusal(seat.message, "rank 0 may not look at the file")
+                raise SharedError.Storage
+            found[0] == Presence.Present.u8()

@@ -159,7 +159,7 @@ build/process_checks: tests/native/process_checks.c tests/native/arguments.h tes
 	$(CC) -Wall -Wextra -Werror -O2 -Ibuild -o "$@" "$<" -lpthread
 
 # `make test-native PYTHON=` runs what needs no Python: a C group, and a trainer whose results agree with themselves.
-test-native: native ridge-library population blocks build/ridge_consumer build/group_consumer build/population_consumer build/blocks_consumer build/partners_consumer build/joined_group build/shared_networks build/shared_populations build/watched_population build/process_checks
+test-native: native ridge-library population blocks build/ridge_consumer build/group_consumer build/population_consumer build/blocks_consumer build/partners_consumer build/joined_group build/shared_networks build/shared_populations build/watched_population build/restarted_training build/process_checks
 	./build/group_consumer
 	for processes in 1 2 3 7; do "$(LAUNCHER)" --processes $$processes build/joined_group || exit 1; done
 	./build/ridge_consumer
@@ -172,8 +172,11 @@ test-native: native ridge-library population blocks build/ridge_consumer build/g
 	# Each run reads the population that the one before it wrote. There are fewer networks than the most processes.
 	rm -f build/population.checkpoint && kept=new && for processes in 4 8 2 1 3; do \
 		"$(LAUNCHER)" --processes $$processes build/shared_populations build/population.checkpoint build/population.json $$kept $(SHARED_ON) || exit 1; kept=kept; done
+	# Trainings whose processes are killed end in the file of one that nobody disturbs.
+	rm -rf build/restarted && mkdir -p build/restarted
+	./build/restarted_training check "$(LAUNCHER)" build/restarted/
 	./build/process_checks "$(LAUNCHER)" build/ridge_train "$(RIDGE_LIBRARY)"
-	for file in build/ridge_train build/ridge_consumer $(RIDGE_LIBRARY) build/group_consumer build/population_consumer build/blocks_consumer build/partners_consumer build/joined_group build/shared_networks build/shared_populations build/watched_population $(POPULATION) $(BLOCKS) $(LAUNCHER); do \
+	for file in build/ridge_train build/ridge_consumer $(RIDGE_LIBRARY) build/group_consumer build/population_consumer build/blocks_consumer build/partners_consumer build/joined_group build/shared_networks build/shared_populations build/watched_population build/restarted_training $(POPULATION) $(BLOCKS) $(LAUNCHER); do \
 		$(LINKED) "$$file" > build/linked || exit 1; \
 		if grep -i 'libpython\|Python\.framework' build/linked; then echo "$$file needs Python" >&2; exit 1; fi; \
 	done
@@ -264,7 +267,8 @@ build/shared_networks: $(call included,tests/native/shared_networks.elisa)
 build/shared_populations: $(call included,tests/native/shared_populations.elisa)
 build/watched_population: $(call included,tests/native/watched_population.elisa)
 build/joined_group: $(call included,tests/native/joined_group.elisa)
-build/joined_group build/shared_networks build/shared_populations build/watched_population: build/%: tests/native/%.elisa $(COMPILER_STAMP)
+build/restarted_training: $(call included,tests/native/restarted_training.elisa)
+build/joined_group build/shared_networks build/shared_populations build/watched_population build/restarted_training: build/%: tests/native/%.elisa $(COMPILER_STAMP)
 	mkdir -p build
 	"$(ELISAC)" -I "$(CORE)/src" -Wnever-leak=strict -fstrict-fp -O2 -emit exe \
 		$(if $(filter Darwin,$(shell uname -s 2>/dev/null)),-link "-framework Accelerate") -o "$@" "$<"

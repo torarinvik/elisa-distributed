@@ -330,7 +330,8 @@ thread of any process has called `request.set()`, where `request` is an
 `TrainingCancelled`, whose `steps` says how many steps the network has learned.
 Ctrl-C on one process ends the call on the others in the same way. Processes that pass different settings refuse to
 train, and when one is lost the others raise a `GroupError`. The network must
-then come from a checkpoint.
+then come from a checkpoint. [`--retries`](#on-one-machine) of the launcher starts
+the processes again.
 
 ### From C
 
@@ -401,6 +402,32 @@ with `AddingUp` and `Agreeing` of
 [`shared_training.elisa`](src/native/blocks/shared_training.elisa).
 [`shared_networks.elisa`](tests/native/shared_networks.elisa) among the tests is
 a complete program, which the launcher starts.
+
+#### Go on after a loss
+
+A program that keeps a checkpoint after every pass, and looks for one when it starts,
+goes on by itself when the launcher starts it again:
+
+```elisa
+own: mutable SharedNetwork = try SharedNetworks::made(seat, batch, inputs, layers[:], descent, seed)
+if try SharedFiles::present(seat, "network.blocks"):
+    try SharedNetworks::go_on(&own, seat, "network.blocks")
+for pass_number in (SharedNetworks::counts(&own)[2].usize() / steps)..<passes |own|:
+    try SharedNetworks::learn(&own, seat, network_rule, block_rule, lessons(pass_number), losses[:], null)
+    try SharedNetworks::keep(&own, seat, "network.blocks")
+```
+
+`SharedFiles::present` of [`shared_files.elisa`](src/native/blocks/shared_files.elisa)
+gives every process the answer of rank 0, and removes what a killed writer left half
+written. The network's own count of steps says which passes it has learned. So a pass
+that was interrupted is learned again from its beginning, and no pass is lost or learned
+twice: the last file has the same bytes as one from an undisturbed training on as many
+processes. A damaged file is an error, and never a reason to begin anew. A population
+does the same with `loaded` and `save`.
+[`restarted_training.elisa`](tests/native/restarted_training.elisa) among the tests kills
+processes at every one of these moments.
+
+#### A population
 
 A population whose networks are shared out is a value too, a
 `SharedPopulation`. Each process has the networks that `Shares` gives it, and
@@ -672,6 +699,26 @@ When a process fails, the launcher stops the others and exits with the
 failed process's status, and a launcher that is interrupted or terminated
 stops them first. A process that a signal ended has the status 128 plus the
 signal's number, as in a shell.
+
+With `--retries R` the launcher starts all processes again after it lost one, up to
+`R` times, and says which rank was lost, how, and which try begins:
+
+```
+launch: rank 1 was ended by signal 9; stopping the other processes
+launch: starting all processes again, try 2 of 4
+```
+
+A process counts as lost when a signal from outside ended it: 1, 2, 9 or 15, as when
+the system runs out of memory. One that ends with a status, or by a fault of its own
+such as a panic, has an error that would come again, so the launcher returns its
+status at once. The others end with a `GroupError` when one is lost, and the launcher
+looks past them for the first. It cannot do so where a shell or another wrapper stays
+between it and the program, since the wrapper turns the signal into a status. Windows
+does not tell who ended a process, so `--retries` is refused there. No launcher starts
+the processes of another machine again: that is for the cluster's own system.
+
+The processes must go on by themselves from what they have kept, as
+[Go on after a loss](#go-on-after-a-loss) shows.
 
 The launcher is written in Elisa, so no Python process waits beside the
 group. `make` puts it at `src/elisa_le_distributed/_launch`, where it also

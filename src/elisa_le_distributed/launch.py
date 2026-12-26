@@ -13,7 +13,8 @@ also finds the device it trains on in ELISA_DEVICE, which
 
 Once a process fails, the others are stopped and the launcher exits with the
 failed process's status. A launcher that is interrupted or terminated stops
-every process first. On a cluster, Slurm or Kubernetes starts the processes
+every process first. With `--retries R` it starts all processes again, up to R
+times, after a signal from outside ended one of them. On a cluster, Slurm or Kubernetes starts the processes
 instead; the README says how.
 
 The launcher itself is the Elisa program in `src/native/launch.elisa`. Run

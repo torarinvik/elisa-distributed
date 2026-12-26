@@ -2,7 +2,7 @@
 Starts several processes of one command on this machine, as one group:
 
     launch --processes N [--port PORT] [--devices A,B] [--gpu-per-process]
-           [--with PROGRAM] COMMAND ARGUMENTS...
+           [--retries R] [--with PROGRAM] COMMAND ARGUMENTS...
 
 Each process finds its place in RANK, WORLD_SIZE, LOCAL_RANK,
 LOCAL_WORLD_SIZE, MASTER_ADDR and MASTER_PORT, and with --devices its device
@@ -10,11 +10,20 @@ in ELISA_DEVICE. ELISA_GROUP_PARENT holds the launcher's own number, so that
 a process that waits for the group gives up once the launcher was killed.
 Once a process fails, the others are stopped and its status is returned. A
 launcher that is interrupted or terminated stops them first.
+
+With --retries, a group that loses a process is started again, up to R times: when
+a signal from outside ended the process, as where the system ran out of memory or
+someone killed it. The processes find the same place again, but another port unless
+--port names one, and go on from what they have kept. A process that ends with a
+status, or by a fault of its own such as a panic, has an error that would come
+again, so nothing is repeated.
+
 With --with, PROGRAM runs, and receives COMMAND as its first argument.
 
 On Windows a process cannot be asked to stop, so it is ended at once; Ctrl-C
 reaches the processes themselves too. Whatever ends the launcher there ends its
-processes with it.
+processes with it. It does not tell there whether a process was ended from outside,
+so --retries is refused.
 """
 include "std:collections.elisa"
 include "./group.elisa"
@@ -29,6 +38,8 @@ error LaunchError:
     Start
     # There is no such program as the command names.
     Command
+    # This system does not tell how a process was lost.
+    Retries
 
 struct LaunchOptions:
     processes: u32
@@ -37,10 +48,20 @@ struct LaunchOptions:
     # Names joined by commas, or nothing.
     devices: sview
     gpu_per_process: bool
+    # How often to start again after losing a process.
+    retries: u32
     # Where the program that runs the command is named among the arguments, or zero.
     program: usize
     # Where the command begins among the arguments.
     command: usize
+
+# How the processes of one try ended.
+enum GroupEnd:
+    Done
+    # The launcher was asked to stop.
+    Asked(request: i32)
+    # The process of this rank failed first.
+    Failed(rank: usize, end: ProcessEnd)
 
 module Launch:
     private:
@@ -50,12 +71,19 @@ module Launch:
         # How long the others may take to stop once one has failed.
         const StopMilliseconds: u32 = 5000
 
+        # Whether the system says of a process that something outside ended it.
+        static if ELISA_TARGET_OS_WINDOWS:
+            const TellsLosses: bool = false
+        static else:
+            const TellsLosses: bool = true
+
         def explained(reason: LaunchError) -> sview:
             match reason:
-                LaunchError.Usage | LaunchError.Help: "usage: launch --processes N [--port PORT] [--devices A,B] [--gpu-per-process] [--with PROGRAM] COMMAND ARGUMENTS...\n"
+                LaunchError.Usage | LaunchError.Help: "usage: launch --processes N [--port PORT] [--devices A,B] [--gpu-per-process] [--retries R] [--with PROGRAM] COMMAND ARGUMENTS...\n"
                 LaunchError.Port: "launch: no free port was found; name one with --port\n"
                 LaunchError.Start: "launch: a process could not be started\n"
                 LaunchError.Command: "launch: the command was not found or may not be run\n"
+                LaunchError.Retries: "launch: this system does not tell whether a process was ended from outside, so --retries cannot be given\n"
 
         def count_of(text: sview, most: u64) -> u64 error[LaunchError] can[Abort.Panic]:
             catch CommandLine::count(text, 1, most):
@@ -95,7 +123,16 @@ module Launch:
         def with_value(options: LaunchOptions, name: sview, value: sview) -> LaunchOptions error[LaunchError] can[Abort.Panic]:
             return LaunchOptions{..options, processes: (try count_of(value, 65535)).u32()} if name == "--processes"
             return LaunchOptions{..options, port: (try count_of(value, 65535)).u16()} if name == "--port"
+            return LaunchOptions{..options, retries: try retries_of(value)} if name == "--retries"
             LaunchOptions{..options, devices: try devices_of(value)}
+
+        def retries_of(value: sview) -> u32 error[LaunchError] can[Abort.Panic]:
+            retries: u32 =
+                catch CommandLine::count(value, 0, 65535):
+                    retries: retries.u32()
+                    error _: raise LaunchError.Usage
+            raise LaunchError.Retries if retries > 0 and not TellsLosses
+            retries
 
         # The options with the one that begins at `options.command` read, or as they were when none begins there.
         def advanced(options: LaunchOptions, arguments: view[cstr]) -> LaunchOptions error[LaunchError] can[Abort.Panic]:
@@ -107,7 +144,7 @@ module Launch:
                 if argument == "--with":
                     raise LaunchError.Usage if last
                     return LaunchOptions{..options, program: options.command + 1, command: options.command + 2}
-                for name in names[:] |names: sview[3] = ["--processes", "--port", "--devices"]|:
+                for name in names[:] |names: sview[4] = ["--processes", "--port", "--devices", "--retries"]|:
                     if argument == name:
                         raise LaunchError.Usage if last
                         return try with_value(LaunchOptions{..options, command: options.command + 2}, name, arguments[options.command + 1][:])
@@ -117,7 +154,7 @@ module Launch:
 
         # The launcher's own options end at the first argument that is not one of them.
         def options_of(arguments: view[cstr]) -> LaunchOptions error[LaunchError] can[Abort.Panic]:
-            none = LaunchOptions{processes: 0, port: 0, devices: "", gpu_per_process: false, program: 0, command: 1}
+            none = LaunchOptions{processes: 0, port: 0, devices: "", gpu_per_process: false, retries: 0, program: 0, command: 1}
             read = while options.command < arguments.len |options: mutable LaunchOptions = none| -> options:
                 next = try advanced(options, arguments)
                 break if next.command == options.command
@@ -153,25 +190,56 @@ module Launch:
                 ProcessEnd.Exited(status): status
                 ProcessEnd.Signalled(signal): 128 + signal
 
-        def failure_told(rank: usize, status: i32) -> void can[Memory.Allocate, Abort.Panic, Blocking.IO]:
+        # Whether a signal from outside ended the process: a hang-up, an interrupt, a kill or a request to terminate. The
+        # others come from what the program did itself.
+        def was_lost(end: ProcessEnd) -> bool:
+            match end:
+                ProcessEnd.Exited(_): false
+                ProcessEnd.Signalled(signal): signal == 1 or signal == 2 or signal == 9 or signal == 15
+
+        def failure_told(rank: usize, end: ProcessEnd) -> void can[Memory.Allocate, Abort.Panic, Blocking.IO]:
             CommandLine::said("launch: rank ")
             CommandLine::said_number(rank.u64())
-            CommandLine::said(" exited with status ")
-            CommandLine::said_number(status.u32().u64())
+            match end:
+                ProcessEnd.Exited(status):
+                    CommandLine::said(" exited with status ")
+                    CommandLine::said_number(status.u32().u64())
+                ProcessEnd.Signalled(signal):
+                    CommandLine::said(" was ended by signal ")
+                    CommandLine::said_number(signal.u32().u64())
             CommandLine::said("; stopping the other processes\n")
 
-        # The status of the first process that failed, or of a request to stop, or nought once all have succeeded.
-        def waited(workers: mutable view[Child]) -> i32 can[Global, Memory.Allocate, Abort.Panic, Blocking.IO, Thread.Sleep]:
+        def try_told(attempt: u32, retries: u32) -> void can[Memory.Allocate, Abort.Panic, Blocking.IO]:
+            CommandLine::said("launch: starting all processes again, try ")
+            CommandLine::said_number(attempt.u64() + 1)
+            CommandLine::said(" of ")
+            CommandLine::said_number(retries.u64() + 1)
+            CommandLine::said("\n")
+
+        # How much an end says of why a group failed. The others end with errors of their own once one of them is gone, so a
+        # process that was lost says most, and one that ended by a fault of its own says more than one with a status.
+        def weight(end: ProcessEnd) -> u32:
+            match end:
+                ProcessEnd.Exited(status): 1 if status != 0 else 0
+                ProcessEnd.Signalled(_): 3 if was_lost(end) else 2
+
+        # What made the group fail, where FOUND is the first failure that was seen. Whoever ended before it is found by a look at
+        # all of them.
+        def cause(workers: mutable view[Child], found: EndedChild) -> GroupEnd can[Abort.Panic, Blocking.IO]:
+            first = for index in 0..<workers.len |first: EndedChild = found, workers| -> first:
+                if ChildProcesses::ended(&workers[index]) is end:
+                    first <- EndedChild{index: index, end: end} if weight(end) > weight(first.end)
+            GroupEnd.Failed(first.index, first.end)
+
+        # Wait until all processes have succeeded, the first has failed or the launcher is asked to stop.
+        def waited(workers: mutable view[Child]) -> GroupEnd can[Global, Memory.Allocate, Abort.Panic, Blocking.IO, Thread.Sleep]:
             while ChildProcesses::any_running(workers) |workers|:
                 _ =
                     request = StopRequests::asked() can Global
-                    return 128 + request.i32() if request != StopRequest.None
+                    return GroupEnd.Asked(request.i32()) if request != StopRequest.None
                 if ChildProcesses::first_ended(workers, LookMilliseconds) is found:
-                    status = exit_status(found.end)
-                    if status != 0:
-                        failure_told(found.index, status)
-                        return status
-            0
+                    return cause(workers, found) if exit_status(found.end) != 0
+            GroupEnd.Done
 
         # The program and its arguments, after the program that runs it where there is one.
         def command_of(options: LaunchOptions, arguments: view[cstr]) -> darray[sview] can[Memory.Allocate, Abort.Panic]:
@@ -189,31 +257,55 @@ module Launch:
                 error reason: raise (LaunchError.Command if reason == ProcessError.NotFound else LaunchError.Start)
 
         # One process per rank. A request to stop that comes meanwhile is held, and `waited` finds it.
-        def run(group: ChildGroup[Held]&, options: LaunchOptions, arguments: view[cstr], port: u16, workers: mutable view[Child]) -> i32 error[LaunchError] can[Global, Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Thread.Sleep]:
+        def run(group: ChildGroup[Held]&, options: LaunchOptions, arguments: view[cstr], port: u16, requests: StopHandling, workers: mutable view[Child]) -> GroupEnd error[LaunchError] can[Global, Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Thread.Sleep]:
             _ = |workers|
-                requests = StopRequests::held() can Global
                 command: darray[sview] = command_of(options, arguments)
                 for rank in 0..<workers.len |workers|:
                     workers[rank] <- try started(group, command[:], place(options, port, rank.u32()), requests)
             waited(workers) can Global
 
-        def launched(arguments: view[cstr]) -> i32 error[LaunchError] can[Global, Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe.PointerCast, Thread.Sleep]:
-            options = try options_of(arguments)
-            port: u16 =
-                if options.port != 0:
-                    options.port
-                else:
-                    catch Ports::free(0):
-                        port: port
-                        error _: raise LaunchError.Port
+        # Start all processes and wait for them. None runs any more after the answer.
+        def tried(options: LaunchOptions, arguments: view[cstr], port: u16, requests: StopHandling) -> GroupEnd error[LaunchError] can[Global, Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Thread.Sleep]:
             workers: mutable darray[Child] = [Child{number: 0, handle: 0} for _ in 0..<options.processes.usize()]
             catch ChildProcesses::group():
                 group:
                     defer block:
                         ChildProcesses::stop(workers[:], StopMilliseconds)
                         ChildProcesses::close(move group)
-                    (try run(&group, options, arguments, port, workers[:])) can Global
+                    end = (try run(&group, options, arguments, port, requests, workers[:])) can Global
+                    match end:
+                        GroupEnd.Failed(rank, how): failure_told(rank, how)
+                        _: pass
+                    end
                 error _: raise LaunchError.Start
+
+        # The port that the options name, or a free one.
+        def port_for(options: LaunchOptions, attempt: u32) -> u16 error[LaunchError]:
+            return options.port if options.port != 0
+            catch Ports::free(attempt):
+                port: port
+                error _: raise LaunchError.Port
+
+        # The launcher's status after one more try, or nothing where a process was lost and all are to start again.
+        def finished(options: LaunchOptions, arguments: view[cstr], attempt: u32, requests: StopHandling) -> i32? error[LaunchError] can[Global, Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Thread.Sleep]:
+            match (try tried(options, arguments, try port_for(options, attempt), requests)) can Global:
+                GroupEnd.Done: 0
+                GroupEnd.Asked(request): 128 + request
+                GroupEnd.Failed(_, end):
+                    # Someone may have asked the launcher to stop while it stopped the others.
+                    _ =
+                        request = StopRequests::asked() can Global
+                        return 128 + request.i32() if request != StopRequest.None
+                    null if was_lost(end) and attempt < options.retries else exit_status(end)
+
+        def launched(arguments: view[cstr]) -> i32 error[LaunchError] can[Global, Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe.PointerCast, Thread.Sleep]:
+            options = try options_of(arguments)
+            requests = StopRequests::held() can Global
+            while true |attempt: u32 = 0|:
+                if ((try finished(options, arguments, attempt, requests)) can Global) is status:
+                    return status
+                attempt <- attempt + 1
+                try_told(attempt, options.retries)
 
     public:
         def status_of(arguments: view[cstr]) -> i32 can[Global, Memory{Allocate,Release}, Abort.Panic, Blocking.IO, Unsafe.PointerCast, Thread.Sleep]:
@@ -223,7 +315,7 @@ module Launch:
                     CommandLine::said(explained(reason))
                     when reason:
                         LaunchError.Help -> 0
-                        LaunchError.Usage -> 2
+                        LaunchError.Usage | LaunchError.Retries -> 2
                         LaunchError.Command -> NotFound
                         _ -> 1
 
