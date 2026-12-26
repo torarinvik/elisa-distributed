@@ -1,0 +1,181 @@
+"""
+A process's part of a network that a group trains, through the C interface, for a caller
+who keeps a number for it. The library has the network for the process's samples, what its
+blocks go on from and its copy on a GPU. `SharedNetworks` has the same calls in Elisa.
+
+Every process calls `elisa_shared_network_open` with the counts and cells of the same
+network for the whole batch, which `elisa_learn_network_describe` laid out, and stays
+their owner. `to_device` goes on on a device that `elisa_learn_device_open` opened, and
+`to_processor` comes back with what was learned there. All processes have theirs on the
+processor, or all on a GPU.
+
+`train` takes the frames of this process's samples, which `elisa_blocks_frames` takes out
+of a batch's, and settles by itself which samples of the batch `details` names. LOSSES
+receives the whole batch's loss of a pass at each of the rates. A watcher may be NULL, or
+sees every block as with `elisa_blocks_train_watched`. `judge` answers the whole batch's
+loss with learning off. `lend` writes where the counts and the cells lie and how many
+there are, and which samples these are: they are up to date until the next call.
+`whole` fills a network for the whole batch on every process.
+
+`keep` writes a checkpoint that `elisa_blocks_save` and Python have too, from rank 0, and
+`go_on` goes on from one on any number of processes and any device. `close` frees the
+part. The statuses are those of `blocks.elisa`, 11 with a message where the processes were
+given different networks, 52 where there is no memory, and 56 where a call on this part is
+still running.
+"""
+include "interface/network_trials.elisa"
+include "interface/owned_learners.elisa"
+include "./network_owner.elisa"
+include "./shared_calls.elisa"
+
+module SharedNetworkInterface:
+    private:
+        const Success: i32 = 0
+        const Shape: i32 = 1
+        const Running: i32 = 56
+
+        def at(network: u64) -> mutable SharedNetwork& can[Unsafe.PointerCast]:
+            Handles::at[SharedNetwork](network)
+
+        # Why a call on this part cannot begin, or 0.
+        def refusal(network: u64, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
+            return Shape if network == 0 or message.len == 0
+            Running if Handles::running(network) else Success
+
+        # The same for a call that the others are in too.
+        def refusal_in(network: u64, seat: ElisaBlockSeat&, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
+            Shape if not BlockCallers::seated(seat) else refusal(network, message)
+
+        def learned(network: u64, seat: BlockGroups::Seat, network_rule: NetworkRule, rule: BlockRule, lessons: BlockLessons, losses: mutable view[f64], watcher: ElisaBlockWatcher&?, cancelled: u32&?) -> void error[SharedError] can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+            own = at(network)
+            counts = SharedNetworks::counts(own)
+            room: mutable darray[f32] = [0.0.f32() for _ in 0..<(0 if watcher == null else BlockTraining::numbers(counts, rule, 1))]
+            can BlockPauses with Showing(watcher, room[:], HostLayers::parameters(counts)):
+                try SharedNetworks::learn(own, seat, network_rule, rule, lessons, losses, cancelled)
+
+        def filled(network: u64, seat: BlockGroups::Seat, counts: mutable view[u64], cells: mutable view[f32]) -> void error[SharedError] can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+            whole: OwnedNetwork = try SharedNetworks::whole(at(network), seat)
+            raise SharedError.Shape if counts.len != whole.counts.count or cells.len != whole.cells.count
+            counts[:] <- whole.counts[:]
+            cells[:] <- whole.cells[:]
+
+    public:
+        def open(seat: ElisaBlockSeat&, counts: mutable view[u64], cells: mutable view[f32], network: mutable view[u64], message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Memory{Allocate,Release}, Abort.Panic]:
+            return Shape if not BlockCallers::seated(seat) or message.len == 0 or network.len != 1
+            network[0] <- 0
+            catch SharedNetworks::shared_out(BlockCallers::seat_of(seat, message), DenseNetwork{counts: counts, cells: cells}):
+                own: OwnedLearners::keep[SharedNetwork](move own, network)
+                error reason: BlockCallers::agreed_on(reason)
+
+        def close(network: u64) -> i32 can[Unsafe{PointerCast,IndirectCall}, Memory.Release, Abort.Panic]:
+            return Success if network == 0
+            return Running if Handles::running(network)
+            SharedNetworks::ended(at(network))
+            Handles::release[SharedNetwork](network)
+            Success
+
+        def to_device(network: u64, device: u64, message: mutable view[u8]) -> i32 can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic]:
+            _ =
+                refused = refusal(network, message)
+                return refused if refused != Success
+            return Shape if device == 0 or at(network).copy != 0
+            catch SharedNetworks::to_device(at(network), device.uintptr(), message):
+                _: Success
+                error reason: BlockCallers::status(reason)
+
+        def to_processor(network: u64, message: mutable view[u8]) -> i32 can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic]:
+            _ =
+                refused = refusal(network, message)
+                return refused if refused != Success
+            catch SharedNetworks::to_processor(at(network), message):
+                _: Success
+                error reason: BlockCallers::status(reason)
+
+        # A watcher may call anything but what would change this part.
+        def train(network: u64, seat: ElisaBlockSeat&, rule: ElisaLearnNetworkRule&, plan: ElisaLearnBlockPlan&, details: ElisaLearnBlockDetails&, rates: view[f64], inputs: view[f32], targets: view[f32], losses: mutable view[f64], watcher: ElisaBlockWatcher&?, cancelled: u32&?, message: mutable view[u8]) -> i32 can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+            _ =
+                refused = refusal_in(network, seat, message)
+                return refused if refused != Success
+            Handles::entered(network, "elisa_shared_network_train")
+            defer block:
+                _ = Handles::left(network)
+            catch learned(network, BlockCallers::seat_of(seat, message), NetworkSettings::rule_of(rule), BlockPlans::detailed(plan, details, rule.dt), BlockLessons{rates: rates, inputs: inputs, targets: targets}, losses, watcher, cancelled):
+                _: Success
+                error reason: BlockCallers::status(reason)
+
+        def judge(network: u64, seat: ElisaBlockSeat&, rule: ElisaLearnNetworkRule&, trial: ElisaLearnNetworkTrial&, inputs: view[f32], targets: view[f32], loss: mutable f64&, message: mutable view[u8]) -> i32 can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+            _ =
+                refused = refusal_in(network, seat, message)
+                return refused if refused != Success
+            catch SharedNetworks::judge(at(network), BlockCallers::seat_of(seat, message), NetworkSettings::rule_of(rule), NetworkTrials::trial_of(trial), inputs, targets):
+                found:
+                    loss[0] <- found
+                    Success
+                error reason:
+                    BlockCallers::status(reason)
+
+        def rest(network: u64, message: mutable view[u8]) -> i32 can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+            _ =
+                refused = refusal(network, message)
+                return refused if refused != Success
+            catch SharedNetworks::rest(at(network), message):
+                _: Success
+                error reason: BlockCallers::status(reason)
+
+        def scale(network: u64, layer: u64, scale: f64, message: mutable view[u8]) -> i32 can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+            _ =
+                refused = refusal(network, message)
+                return refused if refused != Success
+            catch SharedNetworks::scale_learning(at(network), layer.usize(), scale, message):
+                _: Success
+                error reason: BlockCallers::status(reason)
+
+        def lend(network: u64, found_at: mutable view[u64], samples: mutable ElisaLearnSampleRange&, message: mutable view[u8]) -> i32 can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+            _ =
+                refused = refusal(network, message)
+                return refused if refused != Success
+            return Shape if found_at.len != 4
+            catch SharedNetworks::current(at(network), message):
+                lent:
+                    found_at[:] <- [OwnedLearners::place[u64](lent.counts), lent.counts.len.u64(), OwnedLearners::place[f32](lent.cells), lent.cells.len.u64()]
+                    samples[0] <- ElisaLearnSampleRange{first: at(network).samples.first, whole: at(network).samples.whole}
+                    Success
+                error reason:
+                    BlockCallers::status(reason)
+
+        def whole(network: u64, seat: ElisaBlockSeat&, counts: mutable view[u64], cells: mutable view[f32], message: mutable view[u8]) -> i32 can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+            _ =
+                refused = refusal_in(network, seat, message)
+                return refused if refused != Success
+            catch filled(network, BlockCallers::seat_of(seat, message), counts, cells):
+                _: Success
+                error reason: BlockCallers::agreed_on(reason)
+
+        def keep(network: u64, seat: ElisaBlockSeat&, path: cstr, message: mutable view[u8]) -> i32 can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic, Blocking.IO]:
+            _ =
+                refused = refusal_in(network, seat, message)
+                return refused if refused != Success
+            catch SharedNetworks::keep(at(network), BlockCallers::seat_of(seat, message), path):
+                _: Success
+                error reason: BlockCallers::status(reason)
+
+        def go_on(network: u64, seat: ElisaBlockSeat&, path: cstr, message: mutable view[u8]) -> i32 can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic, Blocking.IO]:
+            _ =
+                refused = refusal_in(network, seat, message)
+                return refused if refused != Success
+            catch SharedNetworks::go_on(at(network), BlockCallers::seat_of(seat, message), path):
+                _: Success
+                error reason: BlockCallers::status(reason)
+
+export fn elisa_shared_network_open(seat: ElisaBlockSeat&, counts: mutable view[u64], cells: mutable view[f32], network: mutable view[u64], message: mutable view[u8]) -> i32 = SharedNetworkInterface::open
+export fn elisa_shared_network_close(network: u64) -> i32 = SharedNetworkInterface::close
+export fn elisa_shared_network_to_device(network: u64, device: u64, message: mutable view[u8]) -> i32 = SharedNetworkInterface::to_device
+export fn elisa_shared_network_to_processor(network: u64, message: mutable view[u8]) -> i32 = SharedNetworkInterface::to_processor
+export fn elisa_shared_network_train(network: u64, seat: ElisaBlockSeat&, rule: ElisaLearnNetworkRule&, plan: ElisaLearnBlockPlan&, details: ElisaLearnBlockDetails&, rates: view[f64], inputs: view[f32], targets: view[f32], losses: mutable view[f64], watcher: ElisaBlockWatcher&?, cancelled: u32&?, message: mutable view[u8]) -> i32 = SharedNetworkInterface::train
+export fn elisa_shared_network_judge(network: u64, seat: ElisaBlockSeat&, rule: ElisaLearnNetworkRule&, trial: ElisaLearnNetworkTrial&, inputs: view[f32], targets: view[f32], loss: mutable f64&, message: mutable view[u8]) -> i32 = SharedNetworkInterface::judge
+export fn elisa_shared_network_rest(network: u64, message: mutable view[u8]) -> i32 = SharedNetworkInterface::rest
+export fn elisa_shared_network_scale(network: u64, layer: u64, scale: f64, message: mutable view[u8]) -> i32 = SharedNetworkInterface::scale
+export fn elisa_shared_network_lend(network: u64, found_at: mutable view[u64], samples: mutable ElisaLearnSampleRange&, message: mutable view[u8]) -> i32 = SharedNetworkInterface::lend
+export fn elisa_shared_network_whole(network: u64, seat: ElisaBlockSeat&, counts: mutable view[u64], cells: mutable view[f32], message: mutable view[u8]) -> i32 = SharedNetworkInterface::whole
+export fn elisa_shared_network_keep(network: u64, seat: ElisaBlockSeat&, path: cstr, message: mutable view[u8]) -> i32 = SharedNetworkInterface::keep
+export fn elisa_shared_network_go_on(network: u64, seat: ElisaBlockSeat&, path: cstr, message: mutable view[u8]) -> i32 = SharedNetworkInterface::go_on

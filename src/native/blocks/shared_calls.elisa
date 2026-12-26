@@ -44,7 +44,6 @@ module SharedCalls:
     private:
         const Success: i32 = 0
         const Shape: i32 = 1
-        const Setting: i32 = 11
         const Ended: i32 = 1
 
         def place_of(seat: ElisaBlockSeat&, samples: ElisaLearnSampleRange&, message: mutable view[u8]) -> SharedPlace can[Unsafe.PointerCast]:
@@ -92,15 +91,12 @@ module SharedCalls:
         def divided(whole: DenseNetwork, seat: BlockGroups::Seat, held_on: HeldOn, own: DenseNetwork) -> i32 can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
             catch SharedNetworks::divide(whole, seat, held_on, own):
                 _: Success
-                error reason: agreed_on(reason)
+                error reason: BlockCallers::agreed_on(reason)
 
         def joined(own: DenseNetwork, place: SharedPlace, whole: DenseNetwork) -> i32 can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
             catch SharedNetworks::join(own, place, whole):
                 _: Success
-                error reason: agreed_on(reason)
-
-        def agreed_on(reason: SharedError) -> i32:
-            Setting if reason == SharedError.Unlike else BlockCallers::status(reason)
+                error reason: BlockCallers::agreed_on(reason)
 
         def shaped(learner: BlockLearner) -> bool can[Abort.Panic]:
             catch BlockLearners::shaped(learner):
@@ -166,17 +162,9 @@ module SharedCalls:
 
         # Take this process's samples out of FRAMES of the whole batch, a step after another. Each sample has WIDTH numbers.
         def frames(frames: view[f32], width: u64, samples: ElisaLearnSampleRange&, own: mutable view[f32]) -> i32 can[Abort.Panic]:
-            _ = |own|
-                row = samples.whole.usize() * width.usize()
-                return Shape if row == 0 or frames.len == 0 or frames.len % row != 0
-                steps = frames.len / row
-                return Shape if own.len == 0 or own.len % (steps * width.usize()) != 0
-                each = own.len / steps
-                first = samples.first.usize() * width.usize()
-                return Shape if first + each > row
-                for step in 0..<steps |own|:
-                    own[step * each:(step + 1) * each] <- frames[step * row + first:step * row + first + each]
-            Success
+            catch SharedNetworks::frames_from(SampleRange{first: samples.first, whole: samples.whole}, frames, width.usize(), own):
+                _: Success
+                error _: Shape
 
         def keep(seat: ElisaBlockSeat&, samples: ElisaLearnSampleRange&, counts: mutable view[u64], cells: mutable view[f32], progress: mutable view[u64], values: mutable view[f64], invert_every: u32, path: cstr, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Memory{Allocate,Release}, Abort.Panic, Blocking.IO]:
             return Shape if not BlockCallers::seated(seat) or message.len == 0 or not shaped(learner_of(counts, cells, progress, values))

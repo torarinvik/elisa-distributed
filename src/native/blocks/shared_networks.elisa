@@ -7,7 +7,7 @@ all of them, and those that one process would have learned from the whole
 batch. A learner that keeps a calibrated boundary goes on with the same group
 until it starts anew: rank 0 alone carries what the gains are fitted from.
 """
-include "blocks/host_device.elisa"
+include "blocks/host_learning.elisa"
 include "blocks/device_learning.elisa"
 include "blocks/device_trials.elisa"
 include "networks/owned_copies.elisa"
@@ -29,15 +29,16 @@ module SharedNetworks:
             requires seat.rank.usize() < seat.sockets.len
             SharedPlace{seat: seat, samples: SampleRange{first: Shares::of(batch.u64(), seat.sockets.len.u32(), seat.rank).first.u32(), whole: batch}}
 
-        # Take a pass over the lessons at each of their rates, as `HostBlocks::trained` does. LOSSES receives the mean loss of each
-        # pass over the whole batch. All stop before the next block once CANCELLED is set on any process, and keep the blocks before
-        # it. After any other error the network is not usable on any process. Whoever watches the blocks sees them as `AddingUp` says.
-        def on_processor(learner: BlockLearner, place: SharedPlace, network_rule: NetworkRule, rule: BlockRule, lessons: BlockLessons, losses: mutable view[f64], cancelled: u32&?) -> void error[SharedError] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic, BlockPauses]:
+        # Take a pass over the lessons at each of their rates, as `HostLearnings::trained` does with what LEARNING keeps. LOSSES
+        # receives the mean loss of each pass over the whole batch. All stop before the next block once CANCELLED is set on any
+        # process, and keep the blocks before it. After any other error the network is not usable on any process. Whoever watches
+        # the blocks sees them as `AddingUp` says.
+        def on_processor(learning: mutable HostLearning&, network: DenseNetwork, place: SharedPlace, network_rule: NetworkRule, rule: BlockRule, lessons: BlockLessons, losses: mutable view[f64], cancelled: u32&?) -> void error[SharedError] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic, BlockPauses]:
             shared = BlockRule{..rule, samples: place.samples}
-            try met(place, HeldOn.Processor, learner.network.counts, network_rule, shared, steps_of(learner.network, lessons), lessons.rates)
-            room: mutable SharedRoom = SharedTraining::room(place.seat, learner.network.counts, shared, learner.progress[BlockProgress::Blocks])
+            _ = try met(place, HeldOn.Processor, network.counts, network_rule, shared, steps_of(network, lessons), lessons.rates)
+            room: mutable SharedRoom = SharedTraining::room(place.seat, network.counts, shared, learning.progress[BlockProgress::Blocks])
             run = SharedTraining::over(&room, place.seat, losses[0:0])
-            catch taught_here(run, learner, network_rule, shared, lessons, losses, cancelled):
+            catch taught_here(run, learning, network, network_rule, shared, lessons, losses, cancelled):
                 _: try SharedTraining::finished(run)
                 error reason: raise SharedTraining::failed(run, reason)
 
@@ -128,6 +129,18 @@ module SharedNetworks:
                 first <- first + samples
                 start <- start + 4 * numbers.count
 
+        # Fill OWN with a process's SAMPLES out of FRAMES for the whole batch, one step after another. Each sample has WIDTH numbers.
+        def frames_from(samples: SampleRange, frames: view[f32], width: usize, own: mutable view[f32]) -> void error[SharedError] can[Abort.Panic]:
+            row = samples.whole.usize() * width
+            raise SharedError.Shape if row == 0 or frames.len == 0 or frames.len % row != 0
+            steps = frames.len / row
+            raise SharedError.Shape if own.len == 0 or own.len % (steps * width) != 0
+            each = own.len / steps
+            first = samples.first.usize() * width
+            raise SharedError.Shape if first + each > row
+            for step in 0..<steps:
+                own[step * each:(step + 1) * each] <- frames[step * row + first:step * row + first + each]
+
         # Write the network that the processes train to the file at PATH, from rank 0, with all that a training needs to go on as if it
         # had never stopped. LEARNER has this process's samples, as a `HostLearning` keeps them or `DeviceNetworks::learned` copies them
         # from a GPU. INVERT_EVERY is that of the curvature. Every process returns once the file is there.
@@ -195,10 +208,10 @@ module SharedNetworks:
                 _: reason
                 error _: reason
 
-        def taught_here(run: SharedRun, learner: BlockLearner, network_rule: NetworkRule, rule: BlockRule, lessons: BlockLessons, losses: mutable view[f64], cancelled: u32&?) -> void error[BlockError] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic, BlockPauses]:
+        def taught_here(run: SharedRun, learning: mutable HostLearning&, network: DenseNetwork, network_rule: NetworkRule, rule: BlockRule, lessons: BlockLessons, losses: mutable view[f64], cancelled: u32&?) -> void error[BlockError] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic, BlockPauses]:
             can Cancellation with Agreeing(run, cancelled):
                 can BlockPauses with AddingUp(run):
-                    try HostBlocks::trained(learner, network_rule, rule, lessons, losses)
+                    try HostLearnings::trained(learning, network, network_rule, rule, lessons, losses)
 
         def taught_there(run: SharedRun, held: mutable DeviceNetwork&, network_rule: NetworkRule, rule: BlockRule, lessons: BlockLessons, losses: mutable view[f64], message: mutable view[u8], cancelled: u32&?) -> void error[BlockError] can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic, BlockPauses]:
             can Cancellation with Agreeing(run, cancelled):

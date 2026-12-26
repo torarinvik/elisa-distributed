@@ -9,7 +9,7 @@ one in single precision passes over, so either goes on from the other's file.
 include "./block_format.elisa"
 include "./block_share.elisa"
 
-module BlockCheckpoints:
+module TrainerCheckpoints:
     public:
         # The state of the whole batch and then its features, put together from every process's share of them. SHARES has each one's number of samples.
         def whole(seat: BlockGroups::Seat, work: GpuWork, shares: view[u64], batch: u32) -> darray[f32] error[SharedError] can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:

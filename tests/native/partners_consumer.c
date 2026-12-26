@@ -324,9 +324,100 @@ static void cut(void) {
     released(&again);
 }
 
+/* Begin a part that the library keeps, from the network for the whole batch, where this process trains. */
+static uint64_t part_of(Network *whole) {
+    ElisaBlockSeat place = seat();
+    uint64_t number = 0;
+    REQUIRE(elisa_shared_network_open(&place, whole->counts, COUNTS, whole->cells, whole->cell_count, &number, 1, message, sizeof message) == 0);
+    if (device != 0) REQUIRE(elisa_shared_network_to_device(number, device, message, sizeof message) == 0);
+    return number;
+}
+
+/* The part's cells, whose counts are those of ONE. */
+static const float *cells_of(uint64_t number, Network *one) {
+    uint64_t lent[4];
+    ElisaLearnSampleRange range;
+    REQUIRE(elisa_shared_network_lend(number, lent, 4, &range, message, sizeof message) == 0);
+    REQUIRE(lent[1] == COUNTS && lent[3] == one->cell_count && range.first == one->range.first && range.whole == BATCH);
+    REQUIRE(memcmp((const void *)(uintptr_t)lent[0], one->counts, sizeof one->counts) == 0);
+    return (const float *)(uintptr_t)lent[2];
+}
+
+/* Whether the part has learned what a network has. Elisa Learn's library may fuse a product and a sum, which this one does not. */
+static int near_to(uint64_t number, Network *one) {
+    const float *cells = cells_of(number, one);
+    for (size_t place = 0; place < one->cell_count; place++) {
+        if (!(fabsf(cells[place] - one->cells[place]) < 1e-3f)) return 0;
+    }
+    return 1;
+}
+
+/* A part that the library keeps learns as the one whose blocks this program adds up itself. */
+static void kept_by_the_library(Case *given) {
+    Network whole = made(given->moments, 0, BATCH), part = own(given->moments), together = made(given->moments, 0, BATCH);
+    ElisaBlockSeat place = seat();
+    ElisaLearnBlockDetails details = {0};
+    ElisaLearnNetworkTrial trial = {0};
+    Watch sees = {.gives_up_at = BLOCKS, .share = 1};
+    ElisaBlockWatcher watcher = {.context = &sees, .paused = looked};
+    const uint64_t number = part_of(&whole), other = part_of(&whole);
+    const size_t in = (size_t)(STEPS * part.samples * INPUTS), out = (size_t)(STEPS * part.samples * OUTPUTS);
+    float *own_inputs = calloc(in, sizeof *own_inputs), *own_targets = calloc(out, sizeof *own_targets);
+    REQUIRE(own_inputs != NULL && own_targets != NULL);
+    REQUIRE(elisa_blocks_frames(inputs, STEPS * BATCH * INPUTS, INPUTS, &part.range, own_inputs, in) == 0);
+    REQUIRE(elisa_blocks_frames(targets, STEPS * BATCH * OUTPUTS, OUTPUTS, &part.range, own_targets, out) == 0);
+    double loss, expected, before, after, again;
+    REQUIRE(elisa_shared_network_judge(number, &place, &given->rule, &trial, own_inputs, in, own_targets, out, &before, message, sizeof message) == 0);
+    for (int pass = 0; pass < 2; pass++) {
+        REQUIRE(taught(&part, given, 0, &expected, NULL, NULL) == 0);
+        REQUIRE(elisa_shared_network_train(number, &place, &given->rule, &given->plan, &details, &given->rule.eta, 1, own_inputs, in, own_targets,
+                                           out, &loss, 1, pass == 0 ? &watcher : NULL, NULL, message, sizeof message) == 0);
+        REQUIRE(fabs(loss - expected) <= 1e-4 * expected && near_to(number, &part));
+    }
+    REQUIRE(sees.seen[0] == BLOCKS);
+    REQUIRE(elisa_shared_network_judge(number, &place, &given->rule, &trial, own_inputs, in, own_targets, out, &after, message, sizeof message) == 0);
+    REQUIRE(after < before);
+    /* Another part goes on from the file, and both end in the same bits. */
+    REQUIRE(elisa_shared_network_keep(number, &place, path, message, sizeof message) == 0);
+    REQUIRE(elisa_shared_network_go_on(other, &place, path, message, sizeof message) == 0);
+    REQUIRE(taught(&part, given, 0, &expected, NULL, NULL) == 0);
+    REQUIRE(elisa_shared_network_train(number, &place, &given->rule, &given->plan, &details, &given->rule.eta, 1, own_inputs, in, own_targets, out,
+                                       &loss, 1, NULL, NULL, message, sizeof message) == 0);
+    REQUIRE(elisa_shared_network_train(other, &place, &given->rule, &given->plan, &details, &given->rule.eta, 1, own_inputs, in, own_targets, out,
+                                       &again, 1, NULL, NULL, message, sizeof message) == 0);
+    const size_t bytes = part.cell_count * sizeof *part.cells;
+    REQUIRE(loss == again && near_to(other, &part) && memcmp(cells_of(number, &part), cells_of(other, &part), bytes) == 0);
+    REQUIRE(elisa_shared_network_whole(other, &place, together.counts, COUNTS, together.cells, together.cell_count, message, sizeof message) == 0);
+    REQUIRE(together.cells[0] == cells_of(other, &part)[0] && together.counts[0] == BATCH && together.counts[2] == part.counts[2]);
+    REQUIRE(elisa_shared_network_to_processor(other, message, sizeof message) == 0);
+    REQUIRE(memcmp(cells_of(number, &part), cells_of(other, &part), bytes) == 0);
+    REQUIRE(elisa_shared_network_scale(other, 0, 0.5, message, sizeof message) == 0 && elisa_shared_network_rest(other, message, sizeof message) == 0);
+    REQUIRE(memcmp(cells_of(number, &part), cells_of(other, &part), bytes) != 0);
+    REQUIRE(elisa_shared_network_scale(other, 0, -1, message, sizeof message) == SETTING);
+    REQUIRE(elisa_shared_network_scale(other, 2, 1, message, sizeof message) == SHAPE);
+    REQUIRE(elisa_shared_network_to_device(other, 0, message, sizeof message) == SHAPE);
+    REQUIRE(elisa_shared_network_rest(0, message, sizeof message) == SHAPE);
+    REQUIRE(elisa_shared_network_close(number) == 0 && elisa_shared_network_close(other) == 0 && elisa_shared_network_close(0) == 0);
+    /* Processes that bring different networks all hear of it. */
+    uint64_t refused = 0;
+    if (rank == 1) whole.cells[0] += 1;
+    if (size > 1) {
+        REQUIRE(elisa_shared_network_open(&place, whole.counts, COUNTS, whole.cells, whole.cell_count, &refused, 1, message, sizeof message) == SETTING);
+        REQUIRE(refused == 0 && strstr((char *)message, "rank 1 differs from rank 0") != NULL);
+    }
+    free(own_inputs);
+    free(own_targets);
+    released(&whole);
+    released(&part);
+    released(&together);
+}
+
 static void tested(void) {
     cut();
-    for (size_t place = 0; place < CASES; place++) learned_together(&cases[place]);
+    for (size_t place = 0; place < CASES; place++) {
+        learned_together(&cases[place]);
+        kept_by_the_library(&cases[place]);
+    }
     watched();
     ended_together();
 }

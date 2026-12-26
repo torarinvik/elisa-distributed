@@ -227,8 +227,8 @@ rounded statistics. Only rank 0 carries the sums into the next block,
 so earlier samples count once. Replay exchanges just the loss. The
 optional `before_step` hook runs after the exchange, on every kind of device. A
 program in Elisa watches its blocks there by a handler of `BlockPauses` around
-`SharedNetworks::on_processor` or `on_device`, and one in C calls
-`elisa_blocks_train_watched`.
+`SharedNetworks::learn`, and one in C gives `elisa_shared_network_train` or
+`elisa_blocks_train_watched` its function.
 
 ```python
 from elisa_le_distributed import DataParallelNetwork, ProcessGroup
@@ -343,6 +343,12 @@ whole network back.
 [`blocks.elisa`](src/native/blocks/blocks.elisa) is the contract, and
 [`blocks_consumer.c`](tests/native/blocks_consumer.c) a complete program.
 
+`elisa_shared_network_open` cuts a process's part out of a network too, and the
+library keeps it from then on, with all that it learns, on the processor or on a
+GPU. The other functions `elisa_shared_network_*` train, judge, keep and lend it by
+its number. [`owner_interface.elisa`](src/native/blocks/owner_interface.elisa) is
+the contract.
+
 A network that Elisa Learn's library holds, on the processor or on a GPU, stays
 there. `elisa_blocks_join` meets the other processes and answers the context of an
 `ElisaLearnBlockPartner`, with which Elisa Learn's own functions train, and
@@ -355,34 +361,40 @@ samples, and `elisa_blocks_whole` puts it together again.
 
 ### From Elisa
 
-`SharedNetworks::on_processor` and `SharedNetworks::on_device` in
-[`shared_networks.elisa`](src/native/blocks/shared_networks.elisa) train a
-network of Elisa Learn's, or its copy on a GPU, with the other processes of a
-group. A process finds its place in the environment, joins, and makes the same
-network as the others for its own samples:
+A `SharedNetwork` of
+[`network_owner.elisa`](src/native/blocks/network_owner.elisa) is one process's
+part of a network that a group trains. A process finds its place in the
+environment, joins, and makes the same network as the others:
 
 ```elisa
 group: mutable JoinedGroup[Held] = try JoinedGroups::from_environment(1800, message[:])
-samples = JoinedGroups::share(&group, batch.u64())    # where they begin, and how many
-shared = SharedNetworks::place_at(BlockGroups::seat_in(&group, message[:]), batch)
-try SharedNetworks::on_processor(learner, shared, network_rule, block_rule, lessons, losses, null)
-try SharedNetworks::save(learner, shared, block_rule.curvature.invert_every, "network.blocks")
+seat = BlockGroups::seat_in(&group, message[:])
+own: mutable SharedNetwork = try SharedNetworks::made(seat, batch, inputs, layers[:], descent, seed)
+try SharedNetworks::to_device(&own, device, message[:])    # or stay on the processor
+try SharedNetworks::learn(&own, seat, network_rule, block_rule, lessons, losses[:], null)
+loss = try SharedNetworks::judge(&own, seat, network_rule, NetworkTrial{}, unseen[:], wanted[:])
+try SharedNetworks::keep(&own, seat, "network.blocks")
+SharedNetworks::ended(&own)
 JoinedGroups::leave(move group)
 ```
 
+`shared_out` begins with a network that every process has whole, such as one from
+a file. `frames_of` takes a process's samples out of the frames of a batch.
+`learn` and `judge` give every process the loss of the whole batch. `go_on` goes
+on from a file that `keep` wrote, on any number of processes, and `whole` puts the
+network together on every process. `to_processor` brings back what a GPU has
+learned, `current` shows the process's part as it is now, and `rest` and
+`scale_learning` do what they do for any network.
+
+A program that keeps the network and its learning itself calls
+[`shared_networks.elisa`](src/native/blocks/shared_networks.elisa) with its
+`SharedNetworks::place_at`: `on_processor` and `on_device` train,
+`loss_on_processor` and `loss_on_device` judge, `part_of` and `whole_of` cut a
+network and put it together, and `save` and `restore` write a checkpoint and take
+over one whose bytes `BlockFormat::read` gives to all processes.
+
 The files in [`placement/`](src/native/placement) hold a process's place, its
 share of the work and the joined group. They need nothing of Elisa Learn's.
-
-`SharedNetworks::loss_on_processor` and `loss_on_device` give every process the
-loss of the whole batch, with learning off.
-
-`SharedNetworks::part_of` gives a process its samples of a network for the whole
-batch, once all processes have shown that theirs is the same and learns on the
-same kind of device. `SharedNetworks::whole_of` puts the network together again on
-every process.
-
-`SharedNetworks::restore` fills the learners of any number of processes with a
-file that `save` wrote, whose bytes `BlockFormat::read` gives to all of them.
 
 Whoever trains by other calls that pause after each block handles their effects
 with `AddingUp` and `Agreeing` of

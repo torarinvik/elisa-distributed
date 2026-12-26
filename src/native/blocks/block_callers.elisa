@@ -21,7 +21,8 @@ struct ElisaBlockWatcher layout(c):
     # boundary keeps; and the loss. Answers 0 to go on, or anything else to end the call for all.
     paused: fn(mutable void&?, u32, u64, u64, mutable f32&, u64, u64, mutable f64&) -> i32
 
-# Shows each pause to the caller's function. ROOM is for a process alone, whose numbers nobody else asks for.
+# Shows each pause to the caller's function. ROOM is for a process alone, whose numbers nobody else asks for, and stands in where
+# a pause has none.
 handler static Showing(watcher: ElisaBlockWatcher&?, room: mutable view[f32], parameters: usize) for BlockPauses:
     def watched() -> BlockWatch:
         BlockWatch.Nobody if watcher == null else BlockWatch.Numbers(room)
@@ -33,7 +34,8 @@ handler static Showing(watcher: ElisaBlockWatcher&?, room: mutable view[f32], pa
             PauseKind.Probe: 1
             PauseKind.Replay: 2
         gradient = parameters if pause.numbers.len > 0 else 0
-        asked.paused(asked.context, kind, pause.block.u64(), pause.steps.u64(), &room[0], pause.numbers.len.u64(), gradient.u64(), &losses[0]) == 0
+        numbers = pause.numbers if pause.numbers.len > 0 else room
+        asked.paused(asked.context, kind, pause.block.u64(), pause.steps.u64(), &numbers[0], pause.numbers.len.u64(), gradient.u64(), &losses[0]) == 0
 
 module BlockCallers:
     private:
@@ -61,6 +63,10 @@ module BlockCallers:
                 SharedError.Format: Format
                 SharedError.Unlike: Parted
                 SharedError.Parted: Parted
+
+        # The status of a call in which all must agree on what they have, and not on what they do next.
+        def agreed_on(reason: SharedError) -> i32:
+            Setting if reason == SharedError.Unlike else status(reason)
 
         def seated(seat: ElisaBlockSeat&) -> bool:
             seat.size > 0 and seat.rank.u64() < seat.size and seat.timeout > 0

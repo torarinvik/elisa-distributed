@@ -2,7 +2,7 @@
 The format of a shared network's checkpoints, which is that of Elisa Learn's
 `checkpoints/files.elisa`: what describes the network and its progress, the whole
 batch's state, what the last block left for the next, what the boundary's gains are
-fitted from, and the curvature. `BlockCheckpoints` keeps a network that a caller's
+fitted from, and the curvature. `TrainerCheckpoints` keeps a network that a caller's
 device has, and `SharedCheckpoints` one of Elisa Learn's own.
 """
 include "checkpoints/files.elisa"

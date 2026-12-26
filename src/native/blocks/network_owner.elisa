@@ -1,0 +1,250 @@
+"""
+One process's part of a network that a group trains, as one value. It has the network
+for the process's samples of every batch, what its blocks go on from, and its copy on a
+GPU while there is one. Programs that keep these themselves call `shared_networks.elisa`.
+
+The part is on the processor until `to_device` copies it to a GPU, and every call then
+works where it is. All processes have theirs on the processor, or all on a GPU. They make
+the same calls in the same order, and `ended` frees the part.
+"""
+include "blocks/device_checkpoint.elisa"
+include "./shared_networks.elisa"
+
+struct SharedNetwork:
+    # The number of the network among `NetworkHandles`, or zero once the part has ended, and that of its copy among `Handles`, or
+    # zero without one.
+    network: mutable u64
+    copy: mutable u64
+    samples: SampleRange
+    # What the blocks go on from on the processor. A copy has its own.
+    learning: mutable HostLearning
+
+extend SharedNetworks:
+    public:
+        # A process's part of a network at rest for a BATCH, whose weights are drawn from SEED. They are the same on every process.
+        def made(seat: BlockGroups::Seat, batch: u32, inputs: u64, layers: view[LayerPlan], descent: Descent, seed: u64) -> SharedNetwork error[SharedError] can[Unsafe.PointerCast, Memory{Allocate,Release}, Abort.Panic]:
+            requires seat.rank.usize() < seat.sockets.len
+            own: mutable OwnedNetwork =
+                catch DenseNetworks::made(Shares::of(batch.u64(), seat.sockets.len.u32(), seat.rank).count, inputs, layers, descent, seed):
+                    own: move own
+                    error _: raise absent(seat)
+            _ = |own|
+                counts = DenseNetworks::views(&own).counts
+                digest =
+                    words: darray[u64] = [seed if place == 0 else count for place, count in counts.enumerate()]
+                    BlockGroups::digest_of(words[:])
+                _ = try BlockGroups::introduced(seat, Verdict.Fine, HeldOn.Unnamed, place_at(seat, batch).samples.first, counts[0].u32(), batch, digest[:])
+            try owned_by(move own, place_at(seat, batch).samples)
+
+        # A process's part of the network WHOLE for the whole batch, which every process passes alike and keeps.
+        def shared_out(seat: BlockGroups::Seat, whole: DenseNetwork) -> SharedNetwork error[SharedError] can[Unsafe.PointerCast, Memory{Allocate,Release}, Abort.Panic]:
+            requires seat.rank.usize() < seat.sockets.len
+            own: OwnedNetwork = try part_of(whole, seat, HeldOn.Unnamed)
+            try owned_by(move own, place_at(seat, whole.counts[0].u32()).samples)
+
+        # Go on on a device that `GpuLibrary::open` opened. The part stays on the processor where that fails, and MESSAGE says why.
+        def to_device(own: mutable SharedNetwork&, device: uintptr, message: mutable view[u8]) -> void error[SharedError] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic]:
+            requires own.copy == 0
+            copy =
+                catch DeviceNetworks::lent(own.network, device, message):
+                    copy: copy
+                    error reason: raise BlockGroups::error_of(reason)
+            # A copy of a network that has learned nothing in blocks begins on its own.
+            if any number in own.learning.progress where number != 0:
+                catch DeviceNetworks::learning_written(DeviceNetworks::lying_at(copy), own.learning.progress[:], own.learning.values[:], message):
+                    _: pass
+                    error reason:
+                        DeviceNetworks::released(copy)
+                        raise BlockGroups::error_of(reason)
+            own.copy <- copy
+
+        # Go on on the processor with all that the copy has learned, and let go of the copy.
+        def to_processor(own: mutable SharedNetwork&, message: mutable view[u8]) -> void error[SharedError] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic]:
+            return if own.copy == 0
+            replace(&own.learning, try learning_there(own, message))
+            DeviceNetworks::released(own.copy)
+            own.copy <- 0
+
+        # The network for this process's samples with all that it has learned. The numbers stay where they are until the part moves,
+        # goes on from a file or is freed. What a copy learns later shows once this is asked again.
+        def current(own: SharedNetwork&, message: mutable view[u8]) -> DenseNetwork error[SharedError] can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+            catch DeviceNetworks::up_to_date(own.network, message):
+                network: DenseNetworks::views(network)
+                error _: raise SharedError.Device
+
+        # The shape of the network for this process's samples, and the steps that it has taken.
+        def counts(own: SharedNetwork&) -> view[u64] can[Unsafe.PointerCast, Abort.Panic]:
+            lying_here(own).counts
+
+        # Take a pass over the lessons at each of their rates. They have the frames of this process's samples, which `frames_of`
+        # takes out of those of a batch. LOSSES receives the whole batch's mean loss of each pass. All stop before the next block
+        # once CANCELLED is set on any process, and keep the blocks before it. After any other error during the pass the part must
+        # go on from a file. Whoever handles `BlockPauses` sees every block as `AddingUp` says.
+        def learn(own: mutable SharedNetwork&, seat: BlockGroups::Seat, network_rule: NetworkRule, rule: BlockRule, lessons: BlockLessons, losses: mutable view[f64], cancelled: u32&?) -> void error[SharedError] can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic, BlockPauses]:
+            place = SharedPlace{seat: seat, samples: own.samples}
+            if own.copy != 0:
+                try on_device(DeviceNetworks::lying_at(own.copy), place, network_rule, rule, lessons, losses, seat.message, cancelled)
+            else:
+                try on_processor(&own.learning, lying_here(own), place, network_rule, rule, lessons, losses, cancelled)
+
+        # The mean loss over the whole batch with learning off, on every process, from the frames of each one's samples.
+        def judge(own: SharedNetwork&, seat: BlockGroups::Seat, rule: NetworkRule, trial: NetworkTrial, inputs: view[f32], targets: view[f32]) -> f64 error[SharedError] can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+            return try loss_on_device(DeviceNetworks::lying_at(own.copy), seat, rule, trial, inputs, targets, seat.message) if own.copy != 0
+            try loss_on_processor(lying_here(own), seat, rule, trial, inputs, targets)
+
+        # Start a new trajectory on every sample. The weights, and all that the blocks have learned, stay.
+        def rest(own: mutable SharedNetwork&, message: mutable view[u8]) -> void error[SharedError] can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+            if own.copy != 0:
+                catch DeviceNetworks::rested(DeviceNetworks::lying_at(own.copy), message):
+                    _: return
+                    error reason: raise BlockGroups::error_of(reason)
+            HostLearnings::follow_on(&own.learning, false)
+            catch DenseNetworks::rest(lying_here(own)):
+                _: pass
+                error _: raise SharedError.Shape
+
+        # Have a layer learn at SCALE times the rate from now on, which every process must do alike.
+        def scale_learning(own: mutable SharedNetwork&, layer: usize, scale: f64, message: mutable view[u8]) -> void error[SharedError] can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+            if own.copy != 0:
+                catch DeviceNetworks::scaled(DeviceNetworks::lying_at(own.copy), layer, scale.f32(), message):
+                    _: return
+                    error reason: raise BlockGroups::error_of(reason)
+            catch DenseNetworks::scale_learning(lying_here(own), layer, scale):
+                _: pass
+                error reason: raise (SharedError.Setting if reason == NetworkError.Setting else SharedError.Shape)
+
+        # The network for the whole batch, put together from every process's part, on all of them.
+        def whole(own: SharedNetwork&, seat: BlockGroups::Seat) -> OwnedNetwork error[SharedError] can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+            network = try present(own, seat)
+            try whole_of(network, SharedPlace{seat: seat, samples: own.samples})
+
+        # Write the network to the file at PATH, from rank 0, with all that it needs to go on as if it had never stopped. Every
+        # process returns once the file is there.
+        def keep(own: mutable SharedNetwork&, seat: BlockGroups::Seat, path: cstr) -> void error[SharedError] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic, Blocking.IO]:
+            place = SharedPlace{seat: seat, samples: own.samples}
+            network = try present(own, seat)
+            if own.copy == 0:
+                try save(HostLearnings::learner(&own.learning, network), place, own.learning.curvature.invert_every, path)
+                return
+            learning: mutable HostLearning =
+                catch learning_there(own, seat.message):
+                    learning: move learning
+                    error reason: raise told(seat, reason)
+            try save(HostLearnings::learner(&learning, network), place, learning.curvature.invert_every, path)
+
+        # Go on from a file that `keep` wrote for a network of these layers and this batch, on any number of processes and any
+        # device. Only rank 0 reads it. A file that does not fit changes nothing on any process.
+        def go_on(own: mutable SharedNetwork&, seat: BlockGroups::Seat, path: cstr) -> void error[SharedError] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic, Blocking.IO]:
+            bytes = try BlockFormat::read(seat, path)
+            network: mutable OwnedNetwork = try with_moments(own, seat, BlockFormat::moments_in(bytes[:]))
+            progress: mutable darray[u64] = [0 for _ in 0..<BlockProgress::Count]
+            values: mutable darray[f64] = [0.0 for _ in 0..<SharedCheckpoints::values_in(network.counts[:], bytes[:])]
+            _ = |network, progress, values|
+                learner = BlockLearner{network: DenseNetworks::views(&network), progress: progress[:], values: values[:]}
+                try restore(learner, SharedPlace{seat: seat, samples: own.samples}, bytes[:])
+            try taken_over(own, move network, progress[:], values[:], seat.message)
+
+        # This process's samples of FRAMES for the whole batch, one step after another, where each sample has WIDTH numbers.
+        def frames_of(own: SharedNetwork&, frames: view[f32], width: usize) -> darray[f32] error[SharedError] can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+            taken: mutable darray[f32] =
+                row = own.samples.whole.usize() * width
+                raise SharedError.Shape if row == 0 or frames.len % row != 0
+                [0.0.f32() for _ in 0..<frames.len / row * counts(own)[0].usize() * width]
+            try frames_from(own.samples, frames, width, taken[:])
+            taken
+
+        # Free the network, with whatever its copy has learned. The part takes no call after that but this one.
+        def ended(own: mutable SharedNetwork&) -> void can[Unsafe{PointerCast,IndirectCall}, Memory.Release, Abort.Panic]:
+            if own.copy != 0:
+                DeviceNetworks::released(own.copy)
+            if own.network != 0:
+                freed(own.network)
+            own.copy <- 0
+            own.network <- 0
+
+    private:
+        def owned_by(network: OwnedNetwork, samples: SampleRange) -> SharedNetwork error[SharedError] can[Unsafe.PointerCast, Memory{Allocate,Release}, Abort.Panic]:
+            learning: HostLearning =
+                catch HostLearnings::fresh(network.counts[:], 1):
+                    learning: move learning
+                    error reason: raise BlockGroups::error_of(reason)
+            catch NetworkHandles::held(move network):
+                number: SharedNetwork{network: number, copy: 0, samples: samples, learning: move learning}
+                error _: raise SharedError.Device
+
+        # The network's numbers on the processor, which may be behind those of a copy.
+        def lying_here(own: SharedNetwork&) -> DenseNetwork can[Unsafe.PointerCast, Abort.Panic]:
+            DenseNetworks::views(NetworkHandles::network(own.network))
+
+        # `current` for a call that the others are in too, who hear where it fails.
+        def present(own: SharedNetwork&, seat: BlockGroups::Seat) -> DenseNetwork error[SharedError] can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+            catch current(own, seat.message):
+                network: network
+                error reason: raise told(seat, reason)
+
+        # Tell the others that this process cannot take part, for REASON.
+        def told(seat: BlockGroups::Seat, reason: SharedError) -> SharedError can[Unsafe.PointerCast, Memory.Allocate, Abort.Panic]:
+            _ = absent(seat)
+            reason
+
+        def freed(network: u64) -> void can[Unsafe.PointerCast, Memory.Release]:
+            catch NetworkHandles::release(network):
+                _: pass
+                error _: pass
+
+        def replace(place: mutable HostLearning&, learning: HostLearning) -> void:
+            _ = |place|
+                former: HostLearning = move place[0]
+                destroy former
+            place[0] <- move learning
+
+        # What the copy's blocks go on from, as the processor would, and by the rule that the copy's curvature has settled.
+        def learning_there(own: SharedNetwork&, message: mutable view[u8]) -> HostLearning error[SharedError] can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+            network = try current(own, message)
+            held = DeviceNetworks::lying_at(own.copy)
+            catch brought_here(held, network, message):
+                learning:
+                    learning.curvature <- held.learning.curvature
+                    move learning
+                error reason: raise BlockGroups::error_of(reason)
+
+        def brought_here(held: mutable DeviceNetwork&, network: DenseNetwork, message: mutable view[u8]) -> HostLearning error[BlockError] can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+            progress: mutable darray[u64] = [0 for _ in 0..<BlockProgress::Count]
+            values: mutable darray[f64] = [0.0 for _ in 0..<(try DeviceNetworks::learning_values(held))]
+            try DeviceNetworks::learning_read(held, progress[:], values[:], message)
+            try HostLearnings::from(BlockLearner{network: network, progress: progress[:], values: values[:]})
+
+        # The network as it is now, with room for at least so many moments, in memory of its own.
+        def with_moments(own: SharedNetwork&, seat: BlockGroups::Seat, moments: u64) -> OwnedNetwork error[SharedError] can[Unsafe{PointerCast,IndirectCall}, Memory.Allocate, Abort.Panic]:
+            network = try present(own, seat)
+            catch DenseNetworks::remembering(NetworkHandles::network(own.network), moments if moments > network.counts[4] else network.counts[4]):
+                wider: move wider
+                error _: raise absent(seat)
+
+        # Go on where NETWORK is, and from what a block learner of it has, wherever the part is.
+        def taken_over(own: mutable SharedNetwork&, network: OwnedNetwork, progress: mutable view[u64], values: mutable view[f64], message: mutable view[u8]) -> void error[SharedError] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic]:
+            taken: mutable OwnedNetwork = move network
+            learner = BlockLearner{network: DenseNetworks::views(&taken), progress: progress, values: values}
+            if own.copy != 0:
+                catch sent_there(own, learner, message):
+                    _: return
+                    error reason: raise BlockGroups::error_of(reason)
+            catch HostLearnings::from(learner):
+                learning: replace(&own.learning, move learning)
+                error reason: raise BlockGroups::error_of(reason)
+            catch NetworkHandles::replace(own.network, move taken):
+                former: freed(former)
+                error _: raise SharedError.Running
+
+        def sent_there(own: SharedNetwork&, learner: BlockLearner, message: mutable view[u8]) -> void error[BlockError] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic]:
+            held = DeviceNetworks::lying_at(own.copy)
+            _ =
+                former = try DeviceNetworks::remembered(held, learner.network.counts[4], message)
+                if former != 0:
+                    freed(former)
+            _ =
+                network = lying_here(own)
+                network.counts[:] <- learner.network.counts
+                network.cells[:] <- learner.network.cells
+            try DeviceNetworks::sent(held, message)
+            try DeviceNetworks::learning_written(held, learner.progress, learner.values, message)

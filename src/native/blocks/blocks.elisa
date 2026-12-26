@@ -40,8 +40,10 @@ one on the devices of any number of processes. `saved` says what a file holds:
 its layers, batch, moments and folded gradients. `collect` gives every process
 the network's current parts in the arrays of Elisa Learn's library.
 
-A network that Elisa Learn's library holds needs none of these: `shared_calls.elisa`
-lists the functions that add up its blocks and keep its checkpoints.
+A program that wants no arrays of its own leaves everything to the library:
+`owner_interface.elisa` has the functions. A network that Elisa Learn's library holds
+needs none of these either: `shared_calls.elisa` lists the functions that add up its
+blocks and keep its checkpoints.
 
 The statuses are Elisa Learn's: 0 for success, 1 for arrays that do not fit, 5
 for cancelled, 6 for a file that could not be read or written, 7 for one that
@@ -60,6 +62,7 @@ include "./shared_training.elisa"
 include "./block_share.elisa"
 include "./block_checkpoint.elisa"
 include "./shared_calls.elisa"
+include "./owner_interface.elisa"
 
 # What a call tells its caller of the blocks taken so far.
 struct Account:
@@ -336,7 +339,7 @@ module BlockInterface:
                 words = progress_words(progress)
                 try begun(share, seat, plan, shaped(share, plan), words[:])
             room: mutable BlockShares::ShareRoom = BlockShares::resting(share, progress)
-            try BlockCheckpoints::save(seat, BlockShares::at_rest(&room, share), progress, shares[:], plan.batch, path)
+            try TrainerCheckpoints::save(seat, BlockShares::at_rest(&room, share), progress, shares[:], plan.batch, path)
 
         def resumed_by_all(share: BlockShares::Share, seat: BlockGroups::Seat, plan: ElisaBlockPlan&, progress: mutable ElisaBlockProgress&, path: cstr) -> void error[SharedError] can[Unsafe{PointerCast,IndirectCall}, Memory{Allocate,Release}, Abort.Panic, Blocking.IO]:
             _ =
@@ -345,7 +348,7 @@ module BlockInterface:
             restored =
                 bytes = try BlockFormat::read(seat, path)
                 room: mutable BlockShares::ShareRoom = BlockShares::resting(share, progress)
-                catch BlockCheckpoints::restore(seat, BlockShares::at_rest(&room, share), progress, plan.first_sample, plan.batch, bytes[:]):
+                catch TrainerCheckpoints::restore(seat, BlockShares::at_rest(&room, share), progress, plan.first_sample, plan.batch, bytes[:]):
                     _: Success
                     error reason: BlockCallers::status(reason)
             # One network on some devices and another on the rest would be worse than none.
@@ -364,7 +367,7 @@ module BlockInterface:
                     words = progress_words(progress)
                     try begun(share, seat, plan, shaped(share, plan) if fitting and BlockStates::count(layers[:], share.samples) == BlockStates::count(share.layers, share.samples) else Shape, words[:])
                 room: mutable BlockShares::ShareRoom = BlockShares::resting(share, progress)
-                try BlockCheckpoints::whole(seat, BlockShares::at_rest(&room, share), shares[:], plan.batch)
+                try TrainerCheckpoints::whole(seat, BlockShares::at_rest(&room, share), shares[:], plan.batch)
             BlockStates::to_cells(counts, cells, layers[:], state[:])
             counts[2] <- progress.steps
             counts[3] <- progress.adam_steps
